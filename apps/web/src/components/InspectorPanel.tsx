@@ -25,6 +25,12 @@ import {
 import { useState } from "react";
 
 import { api } from "../api";
+import {
+  architectureLayerLabels,
+  designStatusLabels,
+  localizeFileAction,
+  localizeRevisionReason,
+} from "../localization";
 import { useWorkspaceStore } from "../store";
 import type {
   DesignScope,
@@ -32,6 +38,7 @@ import type {
   NodeKind,
   Project,
 } from "../types";
+import { getArchitectureLayer } from "../utils/layout";
 
 const nodeKinds: Array<{ value: NodeKind; label: string }> = [
   { value: "system", label: "系统" },
@@ -107,7 +114,8 @@ export function InspectorPanel({
     onError: (error) => message.error(error.message),
   });
   const redesignMutation = useMutation({
-    mutationFn: () => api.redesign(scope!.id, instruction),
+    mutationFn: (requestedInstruction?: string) =>
+      api.redesign(scope!.id, requestedInstruction ?? instruction),
     onSuccess: setPreview,
     onError: (error) => message.error(error.message),
   });
@@ -116,7 +124,7 @@ export function InspectorPanel({
       api.saveGraph(scope!.id, {
         nodes: preview!.nodes,
         edges: preview!.edges,
-        reason: `AI redesign: ${instruction}`,
+        reason: `AI 重设计：${instruction}`,
       }),
     onSuccess: () => {
       setPreview(undefined);
@@ -227,7 +235,7 @@ export function InspectorPanel({
     <aside className="inspector">
       <div className="inspector-title">
         属性与助手
-        <Tag>{scope.status}</Tag>
+        <Tag>{designStatusLabels[scope.status]}</Tag>
       </div>
       {!hasProvider && (
         <Alert
@@ -264,6 +272,11 @@ export function InspectorPanel({
             <Descriptions.Item label="可继续细化">
               {selectedNode.has_children ? "是" : "尚未标记"}
             </Descriptions.Item>
+            {scope.depth === 0 && (
+              <Descriptions.Item label="架构层">
+                {architectureLayerLabels[getArchitectureLayer(selectedNode)]}
+              </Descriptions.Item>
+            )}
           </Descriptions>
         </section>
       ) : (
@@ -284,7 +297,7 @@ export function InspectorPanel({
           icon={<ExperimentOutlined />}
           loading={redesignMutation.isPending}
           disabled={!hasProvider || !instruction.trim()}
-          onClick={() => redesignMutation.mutate()}
+          onClick={() => redesignMutation.mutate(undefined)}
         >
           生成变更预览
         </Button>
@@ -373,7 +386,9 @@ export function InspectorPanel({
               ]}
             >
               <List.Item.Meta
-                title={`v${revision.revision} · ${revision.reason}`}
+                title={`v${revision.revision} · ${localizeRevisionReason(
+                  revision.reason,
+                )}`}
                 description={`${revision.snapshot.nodes.length} 个节点 · ${new Date(
                   revision.created_at,
                 ).toLocaleString()}`}
@@ -400,7 +415,7 @@ export function InspectorPanel({
             <strong>文件变更</strong>
             {implementation.plan.files.map((file) => (
               <div className="file-change" key={file.path}>
-                <Tag>{file.action}</Tag>{file.path}
+                <Tag>{localizeFileAction(file.action)}</Tag>{file.path}
               </div>
             ))}
             <strong>验证命令</strong>

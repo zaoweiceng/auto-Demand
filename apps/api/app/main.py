@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import update
@@ -9,6 +9,7 @@ from app import models  # noqa: F401
 from app.config import get_settings
 from app.db import SessionLocal, create_schema, migrate_schema
 from app.events import event_bus
+from app.locale import current_locale
 from app.models import ImplementationRun, Job, JobStatus
 from app.routers import designs, implementations, projects, settings
 
@@ -25,7 +26,7 @@ async def lifespan(_: FastAPI):
             .where(Job.status == JobStatus.running)
             .values(
                 status=JobStatus.interrupted,
-                message="Interrupted by application restart",
+                message="应用重启导致任务中断",
             )
         )
         db.execute(
@@ -50,6 +51,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def capture_ui_language(request: Request, call_next):
+    language = request.headers.get("accept-language", "zh-CN").split(",")[0]
+    token = current_locale.set(language)
+    try:
+        return await call_next(request)
+    finally:
+        current_locale.reset(token)
 
 for router in (
     settings.router,

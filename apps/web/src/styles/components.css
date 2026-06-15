@@ -52,11 +52,26 @@
 }
 
 .semantic-node__depth {
-  margin-left: auto;
   padding: 2px 5px;
   color: #6668bb;
   background: #eeeeff;
   border-radius: 4px;
+}
+
+.semantic-node__layer {
+  margin-left: auto;
+  padding: 2px 6px;
+  color: #475569;
+  font-size: 8px;
+  letter-spacing: 0;
+  text-transform: none;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+}
+
+.semantic-node__layer + .semantic-node__depth {
+  margin-left: 0;
 }
 
 .semantic-node__title {
@@ -109,6 +124,31 @@
   border: 1px solid #dce0e8;
   border-radius: 9px;
   box-shadow: 0 5px 18px rgba(30, 39, 60, 0.09);
+}
+
+.architecture-legend {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 12px;
+  color: #64748b;
+  font-size: 10px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid #dfe5ef;
+  border-radius: 999px;
+  box-shadow: 0 4px 14px rgba(71, 85, 105, 0.08);
+}
+
+.architecture-legend span {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  white-space: nowrap;
+}
+
+.architecture-legend b {
+  color: #a5adbb;
+  font-weight: 500;
 }
 
 .inspector-title {

@@ -87,7 +87,7 @@ def update_provider(
 ) -> ProviderRead:
     provider = db.get(ProviderConfig, provider_id)
     if not provider:
-        raise HTTPException(404, "Provider not found")
+        raise HTTPException(404, "未找到模型配置")
     provider.name = payload.name
     provider.base_url = str(payload.base_url).rstrip("/")
     provider.model_name = payload.model_name
@@ -107,7 +107,7 @@ def update_provider(
 def remove_provider(provider_id: str, db: Session = Depends(get_db)) -> None:
     provider = db.get(ProviderConfig, provider_id)
     if not provider:
-        raise HTTPException(404, "Provider not found")
+        raise HTTPException(404, "未找到模型配置")
     delete_api_key(provider.secret_ref)
     db.delete(provider)
     db.commit()

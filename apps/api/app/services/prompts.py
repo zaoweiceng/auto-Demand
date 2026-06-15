@@ -1,40 +1,55 @@
-PRODUCT_DESIGNER = """You are a senior product architect working in a progressive design mode.
-Be specific, internally consistent, and implementation-oriented. Do not invent unnecessary
-features. Design only the requested level of detail; deeper components will be expanded later."""
+PRODUCT_DESIGNER = """你是一名资深产品与软件架构师，采用渐进式设计模式工作。
+所有展示给用户的名称、说明、摘要、计划、边标签和错误描述必须使用{language}；
+只有代码标识符、协议名、库名和必要的技术术语可以保留英文。
+设计必须具体、内部一致、可实施，不增加无关功能。只设计当前要求的层级，
+更深层组件将在用户确认后按需展开。"""
 
-BRIEF_PROMPT = """Create a rigorous project brief from the following intake.
-Project: {name}
-Goal: {goal}
-Description: {description}
-Repository context: {repository}
-Clarify goals, users, requirements, constraints, risks, and observable acceptance criteria."""
+BRIEF_PROMPT = """请根据以下信息生成严谨的项目简报。
+项目名称：{name}
+项目目标：{goal}
+项目介绍：{description}
+仓库上下文：{repository}
+明确目标用户、功能需求、非功能需求、约束、风险和可观察的验收标准。
+所有面向用户的内容使用{language}。"""
 
-PLAN_PROMPT = """Create a phased implementation plan for this project brief:
+PLAN_PROMPT = """请根据以下项目简报生成分阶段实施计划：
 {brief}
-The plan must establish architecture before component implementation and include validation for
-each phase. Keep it technology-agnostic unless the brief or repository already constrains it."""
+计划必须先建立整体架构，再进入组件实现，并为每个阶段提供验证方式。
+除非简报或仓库已经限定技术栈，否则保持技术中立。所有内容使用{language}。"""
 
-ARCHITECTURE_PROMPT = """Design only the top-level architecture for this project.
-Project brief: {brief}
-Plan: {plan}
-Use stable short node keys. Provide 4-10 semantic nodes and dependency edges. Mark nodes that can
-be expanded with has_children=true. Positions should use x/y values on a left-to-right canvas."""
+ARCHITECTURE_PROMPT = """请只设计该项目的顶层软件架构：
+项目简报：{brief}
+实施计划：{plan}
 
-CHILD_ARCHITECTURE_PROMPT = """Design the immediate internal architecture of this component.
-Project brief: {brief}
-Parent component: {component}
-Do not repeat the whole system and do not descend more than one level. At implementation depth,
-details may include interfaces, function signatures, data types, errors, and test obligations."""
+顶层结果必须是一张软件架构图，而不是业务步骤图或顺序流程图：
+1. 节点表示可部署单元或主要系统边界，例如 Web/移动客户端、前端应用、API 网关、
+   后端服务、异步任务、数据库、缓存和外部平台。
+2. 对 Web 项目必须一眼看出是否采用前后端分离架构，并明确客户端、服务端、
+   数据层和外部依赖之间的边界。
+3. 不要在顶层罗列同一服务内部的功能模块、处理步骤或函数；这些内容留到下一层细化。
+4. 提供 4-9 个语义节点。关系边表示调用协议、数据访问或事件依赖，不表示执行先后。
+5. details 中为每个节点填写 architecture_layer，值使用 client、gateway、backend、
+   data 或 external；并填写 architecture_role 的中文说明。
+6. 使用稳定且简短的英文 node key。可继续细化的节点设置 has_children=true。
+7. 所有名称、描述和边标签使用{language}。节点之间必须留有明显空隙。"""
 
-REDESIGN_PROMPT = """Revise this architecture according to the user's instruction.
-Current architecture: {architecture}
-Instruction: {instruction}
-Preserve stable node keys for unchanged concepts and preserve useful manual details."""
+CHILD_ARCHITECTURE_PROMPT = """请设计该组件下一层的内部架构。
+项目简报：{brief}
+父组件：{component}
+不要重复整个系统，也不要一次深入超过一层。节点表示内部子组件、接口或数据边界，
+不要把算法步骤画成流程图。到实现层时，details 可包含接口、函数签名、数据类型、
+错误处理和测试要求。所有面向用户的名称与说明使用{language}，节点之间保留明显空隙。"""
 
-IMPLEMENTATION_PROMPT = """Create a safe implementation plan for the approved design scope.
-Project: {project}
-Repository context: {repository}
-Approved design: {design}
-List file operations as objects with path, action (create/update), and a complete content string.
-Keep each file concise. Commands must be non-interactive verification commands only. Never include
-destructive commands, privilege escalation, remote shell commands, or writes outside the project."""
+REDESIGN_PROMPT = """请按照用户指令修改当前架构。
+当前架构：{architecture}
+用户指令：{instruction}
+未变化的概念保留稳定 node key，并保留有价值的人工编辑。顶层设计仍须保持清晰的
+客户端、服务端、数据层和外部依赖边界，不得退化为流程图。所有面向用户内容使用{language}。"""
+
+IMPLEMENTATION_PROMPT = """请为已确认的设计范围生成安全的实现计划。
+项目：{project}
+仓库上下文：{repository}
+已确认设计：{design}
+文件操作对象必须包含 path、action（create/update）和完整 content。
+每个文件保持精简。命令只能是非交互式验证命令。禁止破坏性命令、提权、远程 shell
+和项目目录之外的写入。summary、测试说明和面向用户的描述使用{language}。"""

@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.locale import ui_language_name
 from app.models import (
     Approval,
     DesignEdge,
@@ -43,30 +44,35 @@ def active_provider(db: Session) -> ProviderConfig:
         .order_by(ProviderConfig.updated_at.desc())
     )
     if not provider:
-        raise ValueError("Configure an active model provider first")
+        raise ValueError("请先配置并启用大模型服务")
     return provider
 
 
 async def create_intake(db: Session, project: Project) -> tuple[BriefContent, PlanContent]:
     client = OpenAICompatibleClient(active_provider(db))
+    language = ui_language_name()
     repository = (
         json.dumps(project.scan_summary or {}, ensure_ascii=False)[:30_000]
         if project.share_repository_context
-        else "Repository context was not authorized for model access."
+        else "用户未授权向模型发送仓库上下文。"
     )
     brief = await client.complete_json(
-        system=PRODUCT_DESIGNER,
+        system=PRODUCT_DESIGNER.format(language=language),
         prompt=BRIEF_PROMPT.format(
             name=project.name,
             goal=project.goal,
             description=project.description,
             repository=repository,
+            language=language,
         ),
         schema=BriefContent,
     )
     plan = await client.complete_json(
-        system=PRODUCT_DESIGNER,
-        prompt=PLAN_PROMPT.format(brief=brief.model_dump_json()),
+        system=PRODUCT_DESIGNER.format(language=language),
+        prompt=PLAN_PROMPT.format(
+            brief=brief.model_dump_json(),
+            language=language,
+        ),
         schema=PlanContent,
     )
     brief_revision = next_revision(db, ProjectBriefRevision, project.id)
@@ -108,10 +114,10 @@ def latest_content(
         .order_by(model.revision.desc())
     )
     if not row:
-        raise ValueError("Generate the project brief and plan first")
+        raise ValueError("请先生成项目简报和实施计划")
     content = getattr(row, "content", None)
     if not isinstance(content, dict):
-        raise ValueError("Stored project content is invalid")
+        raise ValueError("保存的项目内容无效")
     return content
 
 
@@ -125,14 +131,16 @@ async def generate_scope(
         DesignStatus.approved,
         DesignStatus.implemented,
     }:
-        raise ValueError("Approve the parent scope before generating child design")
+        raise ValueError("请先确认父级设计，再生成下一层设计")
     brief = latest_content(db, ProjectBriefRevision, project.id)
     plan = latest_content(db, ProjectPlanRevision, project.id)
     client = OpenAICompatibleClient(active_provider(db))
+    language = ui_language_name()
     if parent and source_node:
         prompt = CHILD_ARCHITECTURE_PROMPT.format(
             brief=json.dumps(brief, ensure_ascii=False),
             component=json.dumps(node_snapshot(source_node), ensure_ascii=False),
+            language=language,
         )
         name = source_node.label
         depth = parent.depth + 1
@@ -140,11 +148,12 @@ async def generate_scope(
         prompt = ARCHITECTURE_PROMPT.format(
             brief=json.dumps(brief, ensure_ascii=False),
             plan=json.dumps(plan, ensure_ascii=False),
+            language=language,
         )
         name = project.name
         depth = 0
     architecture = await client.complete_json(
-        system=PRODUCT_DESIGNER,
+        system=PRODUCT_DESIGNER.format(language=language),
         prompt=prompt,
         schema=ArchitecturePayload,
     )
@@ -158,8 +167,9 @@ async def generate_scope(
     )
     db.add(scope)
     db.flush()
+    position_generated_nodes(architecture.nodes, is_root=parent is None)
     replace_graph(db, scope, architecture.nodes, architecture.edges)
-    save_revision(db, scope, "generated")
+    save_revision(db, scope, "模型生成")
     if source_node:
         source_node.has_children = True
     db.commit()
@@ -254,8 +264,63 @@ def replace_graph(
         )
 
 
+def position_generated_nodes(nodes: list[NodePayload], *, is_root: bool) -> None:
+    if not nodes:
+        return
+    if not is_root:
+        for index, node in enumerate(nodes):
+            node.position = {
+                "x": 80 + (index % 3) * 360,
+                "y": 100 + (index // 3) * 210,
+            }
+        return
+
+    layer_order = ["client", "gateway", "backend", "data", "external"]
+    grouped: dict[str, list[NodePayload]] = {layer: [] for layer in layer_order}
+    for node in nodes:
+        raw_layer = str(
+            node.details.get("architecture_layer")
+            or node.details.get("layer")
+            or ""
+        ).lower()
+        layer = normalize_architecture_layer(raw_layer, node.kind)
+        node.details["architecture_layer"] = layer
+        grouped[layer].append(node)
+    visible_layers = [layer for layer in layer_order if grouped[layer]]
+    for column, layer in enumerate(visible_layers):
+        for row, node in enumerate(grouped[layer]):
+            node.position = {"x": 80 + column * 390, "y": 100 + row * 220}
+
+
+def normalize_architecture_layer(raw_layer: str, kind: str) -> str:
+    aliases = {
+        "frontend": "client",
+        "front-end": "client",
+        "ui": "client",
+        "api": "gateway",
+        "server": "backend",
+        "service": "backend",
+        "database": "data",
+        "storage": "data",
+        "integration": "external",
+    }
+    if raw_layer in {"client", "gateway", "backend", "data", "external"}:
+        return raw_layer
+    if raw_layer in aliases:
+        return aliases[raw_layer]
+    return {
+        "system": "client",
+        "interface": "gateway",
+        "service": "backend",
+        "component": "backend",
+        "data": "data",
+        "storage": "data",
+        "external": "external",
+    }.get(kind, "backend")
+
+
 def update_scope(db: Session, scope: DesignScope, update: ScopeGraphUpdate) -> DesignScope:
-    save_revision(db, scope, f"before: {update.reason}")
+    save_revision(db, scope, f"修改前：{update.reason}")
     scope.revision += 1
     scope.status = DesignStatus.awaiting_approval
     scope.viewport = update.viewport
@@ -289,7 +354,7 @@ def approve_scope(db: Session, scope: DesignScope, note: str = "") -> DesignScop
         DesignStatus.draft,
         DesignStatus.stale,
     }:
-        raise ValueError(f"Scope cannot be approved from status {scope.status.value}")
+        raise ValueError(f"当前状态无法确认设计：{scope.status.value}")
     stale_child = db.scalar(
         select(DesignScope).where(
             DesignScope.parent_scope_id == scope.id,
@@ -297,7 +362,7 @@ def approve_scope(db: Session, scope: DesignScope, note: str = "") -> DesignScop
         )
     )
     if stale_child:
-        raise ValueError("Review stale child scopes before approving this scope")
+        raise ValueError("请先检查并确认已过期的子级设计")
     scope.status = DesignStatus.approved
     db.add(Approval(scope_id=scope.id, revision=scope.revision, note=note))
     db.commit()
@@ -307,7 +372,7 @@ def approve_scope(db: Session, scope: DesignScope, note: str = "") -> DesignScop
 
 def can_implement(db: Session, scope: DesignScope) -> tuple[bool, str]:
     if scope.status != DesignStatus.approved:
-        return False, "The selected scope is not approved"
+        return False, "所选设计层级尚未确认"
     queue = deque([scope.id])
     while queue:
         parent_id = queue.popleft()
@@ -316,7 +381,7 @@ def can_implement(db: Session, scope: DesignScope) -> tuple[bool, str]:
         ).all()
         for child in children:
             if child.status not in {DesignStatus.approved, DesignStatus.implemented}:
-                return False, f"Child scope '{child.name}' is not approved"
+                return False, f"子级设计“{child.name}”尚未确认"
             queue.append(child.id)
     return True, ""
 
@@ -329,14 +394,17 @@ async def redesign_scope(
     apply: bool,
 ) -> ArchitecturePayload:
     client = OpenAICompatibleClient(active_provider(db))
+    language = ui_language_name()
     architecture = await client.complete_json(
-        system=PRODUCT_DESIGNER,
+        system=PRODUCT_DESIGNER.format(language=language),
         prompt=REDESIGN_PROMPT.format(
             architecture=json.dumps(graph_snapshot(scope), ensure_ascii=False),
             instruction=instruction,
+            language=language,
         ),
         schema=ArchitecturePayload,
     )
+    position_generated_nodes(architecture.nodes, is_root=scope.depth == 0)
     if apply:
         update_scope(
             db,
@@ -345,7 +413,7 @@ async def redesign_scope(
                 nodes=architecture.nodes,
                 edges=architecture.edges,
                 viewport=scope.viewport,
-                reason=f"AI redesign: {instruction}",
+                reason=f"AI 重设计：{instruction}",
             ),
         )
     return architecture

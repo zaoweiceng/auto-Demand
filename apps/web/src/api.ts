@@ -9,6 +9,7 @@ import type {
   Provider,
   ScopeGraph,
 } from "./types";
+import i18n from "./i18n";
 
 const API = "/api/v1";
 
@@ -26,6 +27,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     ...options,
     headers: {
       "Content-Type": "application/json",
+      "Accept-Language": i18n.language || "zh-CN",
       ...options?.headers,
     },
   });

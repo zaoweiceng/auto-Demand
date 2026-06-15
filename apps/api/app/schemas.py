@@ -173,7 +173,7 @@ class ScopeGraphUpdate(BaseModel):
     nodes: list[NodePayload]
     edges: list[EdgePayload]
     viewport: dict[str, Any] | None = None
-    reason: str = "manual edit"
+    reason: str = "人工编辑"
 
 
 class GenerateScopeRequest(BaseModel):

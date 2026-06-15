@@ -22,7 +22,7 @@ def test_path_must_stay_inside_project(tmp_path: Path):
     root = tmp_path / "project"
     root.mkdir()
     assert ensure_within(root, root / "src" / "main.py") == root / "src" / "main.py"
-    with pytest.raises(ValueError, match="escapes"):
+    with pytest.raises(ValueError, match="超出了项目目录"):
         ensure_within(root, root / ".." / "secret.txt")
 
 
@@ -49,5 +49,5 @@ def test_plan_enforces_line_limit():
         commands=[],
         tests=[],
     )
-    with pytest.raises(ValueError, match="300-line"):
+    with pytest.raises(ValueError, match="300 行"):
         validate_plan(plan)

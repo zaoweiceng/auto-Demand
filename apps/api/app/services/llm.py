@@ -30,13 +30,13 @@ def extract_json(text: str) -> dict:
         start = stripped.find("{")
         end = stripped.rfind("}")
         if start < 0 or end <= start:
-            raise ModelResponseError("Model response did not contain a JSON object") from None
+            raise ModelResponseError("模型响应中未包含 JSON 对象") from None
         try:
             value = json.loads(stripped[start : end + 1])
         except json.JSONDecodeError as exc:
-            raise ModelResponseError(f"Invalid JSON response: {exc}") from exc
+            raise ModelResponseError(f"模型返回了无效 JSON：{exc}") from exc
     if not isinstance(value, dict):
-        raise ModelResponseError("Model response must be a JSON object")
+        raise ModelResponseError("模型响应必须是 JSON 对象")
     return value
 
 
@@ -44,7 +44,7 @@ class OpenAICompatibleClient:
     def __init__(self, provider: ProviderConfig) -> None:
         api_key = get_api_key(provider.secret_ref)
         if not api_key:
-            raise ModelConfigurationError("API key is unavailable; save the provider again")
+            raise ModelConfigurationError("API Key 不可用，请重新保存模型配置")
         self.base_url = provider.base_url.rstrip("/")
         self.model = provider.model_name
         self.api_key = api_key
@@ -104,4 +104,4 @@ class OpenAICompatibleClient:
                 except (KeyError, TypeError, ValidationError, ModelResponseError) as exc:
                     last_error = str(exc)
                     messages.append({"role": "assistant", "content": str(content)})
-        raise ModelResponseError(last_error or "The model did not return a valid response")
+        raise ModelResponseError(last_error or "模型未返回有效响应")

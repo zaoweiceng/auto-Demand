@@ -66,10 +66,10 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> Pro
     path = path.resolve()
     if payload.kind == "existing":
         if not path.is_dir():
-            raise HTTPException(400, "Existing project directory does not exist")
+            raise HTTPException(400, "要导入的项目目录不存在")
     else:
         if path.exists() and any(path.iterdir()):
-            raise HTTPException(409, "New project directory is not empty")
+            raise HTTPException(409, "新项目目录不是空目录")
         path.mkdir(parents=True, exist_ok=True)
         if not (path / ".git").exists():
             run_git(path, "init")
@@ -93,7 +93,7 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> Pro
 def read_project(project_id: str, db: Session = Depends(get_db)) -> Project:
     project = db.get(Project, project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     return project
 
 
@@ -105,7 +105,7 @@ def update_project(
 ) -> Project:
     project = db.get(Project, project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     for key, value in payload.model_dump(exclude_none=True).items():
         setattr(project, key, value)
     db.commit()
@@ -117,7 +117,7 @@ def update_project(
 def delete_project(project_id: str, db: Session = Depends(get_db)) -> None:
     project = db.get(Project, project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     db.delete(project)
     db.commit()
 
@@ -126,13 +126,13 @@ def delete_project(project_id: str, db: Session = Depends(get_db)) -> None:
 async def generate_intake(project_id: str, db: Session = Depends(get_db)) -> Job:
     project = db.get(Project, project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     job = Job(
         project_id=project.id,
         kind="intake",
         status=JobStatus.running,
         progress=10,
-        message="Refining project requirements",
+        message="正在细化项目需求",
     )
     db.add(job)
     db.commit()
@@ -140,12 +140,12 @@ async def generate_intake(project_id: str, db: Session = Depends(get_db)) -> Job
         brief, plan = await create_intake(db, project)
         job.status = JobStatus.completed
         job.progress = 100
-        job.message = "Project brief and plan generated"
+        job.message = "项目简报与实施计划已生成"
         job.result = {"brief": brief.model_dump(), "plan": plan.model_dump()}
     except Exception as exc:
         job.status = JobStatus.failed
         job.error = str(exc)
-        job.message = "Project intake failed"
+        job.message = "项目需求细化失败"
     db.commit()
     db.refresh(job)
     await event_bus.publish(
@@ -187,7 +187,7 @@ def list_project_scopes(project_id: str, db: Session = Depends(get_db)) -> list[
 def project_git_status(project_id: str, db: Session = Depends(get_db)) -> dict:
     project = db.get(Project, project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     return git_status(Path(project.path))
 
 
@@ -198,7 +198,7 @@ def list_directories(
 ) -> list[DirectoryEntry]:
     root = Path(path).expanduser().resolve() if path else projects_root(db)
     if not root.is_dir():
-        raise HTTPException(404, "Directory not found")
+        raise HTTPException(404, "未找到目录")
     return [
         DirectoryEntry(
             name=entry.name,

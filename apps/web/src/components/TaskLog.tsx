@@ -1,6 +1,7 @@
 import { CheckCircleOutlined, CloseCircleOutlined, LoadingOutlined } from "@ant-design/icons";
 import { Progress, Tag } from "antd";
 
+import { jobStatusLabels, localizeTaskMessage } from "../localization";
 import type { Job } from "../types";
 
 interface Props {
@@ -27,7 +28,7 @@ export function TaskLog({ jobs, open }: Props) {
               )}
             </span>
             <div>
-              <strong>{job.message || job.kind}</strong>
+              <strong>{localizeTaskMessage(job.message, job.kind)}</strong>
               {job.error && <small>{job.error}</small>}
             </div>
             <Progress
@@ -36,7 +37,7 @@ export function TaskLog({ jobs, open }: Props) {
               status={job.status === "failed" ? "exception" : undefined}
               showInfo={false}
             />
-            <Tag>{job.status}</Tag>
+            <Tag>{jobStatusLabels[job.status]}</Tag>
           </article>
         ))
       )}

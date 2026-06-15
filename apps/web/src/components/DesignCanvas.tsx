@@ -26,9 +26,17 @@ import { App, Button, Empty, Space, Tag, Tooltip } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api";
+import {
+  architectureLayerLabels,
+  designStatusLabels,
+} from "../localization";
 import { useWorkspaceStore } from "../store";
 import type { DesignNode, DesignScope, ScopeGraph } from "../types";
-import { layoutGraph } from "../utils/layout";
+import {
+  hasCrowdedNodes,
+  layoutArchitecture,
+  layoutGraph,
+} from "../utils/layout";
 import {
   SemanticNode,
   type SemanticFlowNode,
@@ -71,6 +79,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   const [viewport, setViewport] = useState<Viewport>();
   const history = useRef<Array<{ nodes: SemanticFlowNode[]; edges: Edge[] }>>([]);
   const copiedNode = useRef<DesignNode | undefined>(undefined);
+  const autoLayoutRevision = useRef<string | undefined>(undefined);
 
   const graphQuery = useQuery({
     queryKey: ["graph", scopeId],
@@ -103,7 +112,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
 
   useEffect(() => {
     if (!graphQuery.data) return;
-    const baseNodes = flowNodes(graphQuery.data).map((node) => {
+    let baseNodes = flowNodes(graphQuery.data).map((node) => {
       const source = graphQuery.data.nodes.find((item) => item.node_key === node.id);
       const isExpanded = source ? expanded.has(source.id) : false;
       return isExpanded
@@ -114,6 +123,16 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
           }
         : node;
     });
+    const baseEdges = flowEdges(graphQuery.data);
+    const revisionKey = `${graphQuery.data.scope.id}:${graphQuery.data.scope.revision}`;
+    if (
+      graphQuery.data.scope.depth === 0 &&
+      autoLayoutRevision.current !== revisionKey &&
+      hasCrowdedNodes(baseNodes)
+    ) {
+      baseNodes = layoutArchitecture(baseNodes, baseEdges);
+      autoLayoutRevision.current = revisionKey;
+    }
     const nestedNodes: SemanticFlowNode[] = [];
     const nestedEdges: Edge[] = [];
     childQueriesRef.current.forEach((query, queryIndex) => {
@@ -145,7 +164,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
       });
     });
     setNodes([...baseNodes, ...nestedNodes]);
-    setEdges([...flowEdges(graphQuery.data), ...nestedEdges]);
+    setEdges([...baseEdges, ...nestedEdges]);
   }, [
     childDataVersion,
     childScopes,
@@ -235,7 +254,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
             kind: "dependency",
           })),
         viewport,
-        reason: "canvas edit",
+        reason: "画布编辑",
       });
     },
     onSuccess: () => {
@@ -378,7 +397,11 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
               icon={<ApartmentOutlined />}
               onClick={() => {
                 remember();
-                setNodes((current) => layoutGraph(current, edges));
+                setNodes((current) =>
+                  graphQuery.data?.scope.depth === 0
+                    ? layoutArchitecture(current, edges)
+                    : layoutGraph(current, edges),
+                );
               }}
             />
           </Tooltip>
@@ -396,8 +419,20 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
         </Space>
       </Panel>
       <Panel position="top-right">
-        {graphQuery.data && <Tag>{graphQuery.data.scope.status}</Tag>}
+        {graphQuery.data && (
+          <Tag>{designStatusLabels[graphQuery.data.scope.status]}</Tag>
+        )}
       </Panel>
+      {graphQuery.data?.scope.depth === 0 && (
+        <Panel position="bottom-center" className="architecture-legend">
+          {Object.values(architectureLayerLabels).map((label, index) => (
+            <span key={label}>
+              {index > 0 && <b>→</b>}
+              {label}
+            </span>
+          ))}
+        </Panel>
+      )}
     </ReactFlow>
   );
 }

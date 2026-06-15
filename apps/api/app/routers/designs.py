@@ -31,7 +31,7 @@ router = APIRouter(tags=["design"])
 def get_scope_or_404(db: Session, scope_id: str) -> DesignScope:
     scope = db.get(DesignScope, scope_id)
     if not scope:
-        raise HTTPException(404, "Design scope not found")
+        raise HTTPException(404, "未找到设计层级")
     return scope
 
 
@@ -39,7 +39,7 @@ def get_scope_or_404(db: Session, scope_id: str) -> DesignScope:
 async def generate_root_scope(project_id: str, db: Session = Depends(get_db)) -> DesignScope:
     project = db.get(Project, project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     existing = db.scalar(
         select(DesignScope).where(
             DesignScope.project_id == project_id,
@@ -63,9 +63,9 @@ async def generate_child_scope(
     parent = get_scope_or_404(db, scope_id)
     project = db.get(Project, parent.project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     if not payload.source_node_key:
-        raise HTTPException(400, "source_node_key is required for child scopes")
+        raise HTTPException(400, "生成子级设计时必须指定来源节点")
     node = db.scalar(
         select(DesignNode).where(
             DesignNode.scope_id == parent.id,
@@ -73,7 +73,7 @@ async def generate_child_scope(
         )
     )
     if not node:
-        raise HTTPException(404, "Source node not found")
+        raise HTTPException(404, "未找到来源节点")
     existing = db.scalar(
         select(DesignScope).where(
             DesignScope.parent_scope_id == parent.id,
@@ -134,7 +134,7 @@ async def redesign(
     scope = get_scope_or_404(db, scope_id)
     project = db.get(Project, scope.project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     try:
         return await redesign_scope(db, project, scope, payload.instruction, payload.apply)
     except ValueError as exc:
@@ -170,7 +170,7 @@ def restore_revision(
     scope = get_scope_or_404(db, scope_id)
     revision = db.get(DesignRevision, revision_id)
     if not revision or revision.scope_id != scope.id:
-        raise HTTPException(404, "Revision not found")
+        raise HTTPException(404, "未找到设计版本")
     snapshot = revision.snapshot
     nodes = [
         NodePayload(

@@ -37,10 +37,10 @@ async def preview(
 ) -> ImplementationRun:
     scope = db.get(DesignScope, payload.scope_id)
     if not scope:
-        raise HTTPException(404, "Design scope not found")
+        raise HTTPException(404, "未找到设计层级")
     project = db.get(Project, scope.project_id)
     if not project:
-        raise HTTPException(404, "Project not found")
+        raise HTTPException(404, "未找到项目")
     try:
         return await preview_implementation(db, project, scope)
     except ValueError as exc:
@@ -54,9 +54,9 @@ def approve_implementation(
 ) -> ImplementationRun:
     run = db.get(ImplementationRun, payload.run_id)
     if not run:
-        raise HTTPException(404, "Implementation run not found")
+        raise HTTPException(404, "未找到实现任务")
     if run.status not in {JobStatus.queued, JobStatus.failed}:
-        raise HTTPException(409, "Implementation is already running or completed")
+        raise HTTPException(409, "实现任务已在运行或已经完成")
     run.status = JobStatus.queued
     db.commit()
     launch(run.id)
@@ -70,9 +70,9 @@ def retry_implementation(
 ) -> ImplementationRun:
     run = db.get(ImplementationRun, run_id)
     if not run:
-        raise HTTPException(404, "Implementation run not found")
+        raise HTTPException(404, "未找到实现任务")
     if run.status != JobStatus.failed:
-        raise HTTPException(409, "Only failed runs can be retried")
+        raise HTTPException(409, "只有失败的实现任务可以重试")
     run.status = JobStatus.queued
     db.commit()
     launch(run.id)
@@ -86,7 +86,7 @@ def read_implementation(
 ) -> ImplementationRun:
     run = db.get(ImplementationRun, run_id)
     if not run:
-        raise HTTPException(404, "Implementation run not found")
+        raise HTTPException(404, "未找到实现任务")
     return run
 
 
@@ -105,15 +105,15 @@ def list_jobs(
 def cancel_job(job_id: str, db: Session = Depends(get_db)) -> Job:
     job = db.get(Job, job_id)
     if not job:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "未找到任务")
     if job.status not in {JobStatus.queued, JobStatus.running}:
-        raise HTTPException(409, "Job is no longer cancellable")
+        raise HTTPException(409, "该任务当前无法取消")
     for run_id, task in tuple(running_tasks.items()):
         run = db.get(ImplementationRun, run_id)
         if run and run.job_id == job.id:
             task.cancel()
             run.status = JobStatus.cancelled
     job.status = JobStatus.cancelled
-    job.message = "Cancelled by user"
+    job.message = "用户已取消任务"
     db.commit()
     return job

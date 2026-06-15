@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import SessionLocal
 from app.events import event_bus
+from app.locale import ui_language_name
 from app.models import (
     CommandRun,
     DesignScope,
@@ -70,8 +71,9 @@ async def preview_implementation(
         raise ValueError(reason)
     repository = scan_repository(Path(project.path), max_files=300)
     client = OpenAICompatibleClient(active_provider(db))
+    language = ui_language_name()
     plan = await client.complete_json(
-        system=PRODUCT_DESIGNER,
+        system=PRODUCT_DESIGNER.format(language=language),
         prompt=IMPLEMENTATION_PROMPT.format(
             project=json.dumps(
                 {
@@ -83,6 +85,7 @@ async def preview_implementation(
             ),
             repository=json.dumps(repository, ensure_ascii=False)[:40_000],
             design=json.dumps(graph_snapshot(scope), ensure_ascii=False),
+            language=language,
         ),
         schema=ImplementationPlan,
     )
@@ -104,30 +107,30 @@ def validate_plan(plan: ImplementationPlan) -> None:
     total_lines = 0
     for operation in plan.files:
         if operation.get("action") not in {"create", "update"}:
-            raise ValueError("Only create and update file operations are allowed")
+            raise ValueError("文件操作只允许新建或修改")
         path = str(operation.get("path", ""))
         if not path or Path(path).is_absolute():
-            raise ValueError(f"Invalid relative file path: {path}")
+            raise ValueError(f"无效的相对文件路径：{path}")
         content = operation.get("content")
         if not isinstance(content, str):
-            raise ValueError(f"File operation for {path} must contain complete content")
+            raise ValueError(f"文件操作必须包含完整内容：{path}")
         total_lines += len(content.splitlines())
     if total_lines > 300:
-        raise ValueError("Implementation plan exceeds the 300-line operation limit")
+        raise ValueError("实现计划超过单次 300 行的修改限制")
     for command in plan.commands:
         validate_command(command)
 
 
 def validate_command(command: str) -> list[str]:
     if any(token in command for token in ("&&", "||", ";", "|", ">", "<", "`", "$(")):
-        raise ValueError(f"Shell operators are not allowed: {command}")
+        raise ValueError(f"命令中不允许使用 Shell 组合操作符：{command}")
     argv = shlex.split(command)
     if not argv or argv[0] not in ALLOWED_COMMANDS:
-        raise ValueError(f"Command is not allowed: {command}")
+        raise ValueError(f"不允许执行该命令：{command}")
     if any(part in BLOCKED_TOKENS for part in argv):
-        raise ValueError(f"Command contains a blocked operation: {command}")
+        raise ValueError(f"命令包含被禁止的操作：{command}")
     if argv[:2] == ["git", "clean"] or argv[:2] == ["git", "reset"]:
-        raise ValueError(f"Destructive Git command is not allowed: {command}")
+        raise ValueError(f"不允许执行破坏性 Git 命令：{command}")
     return argv
 
 
@@ -145,7 +148,7 @@ async def execute_implementation(run_id: str) -> None:
             kind="implementation",
             status=JobStatus.running,
             progress=5,
-            message="Preparing project workspace",
+            message="正在准备项目工作区",
         )
         db.add(job)
         db.flush()
@@ -160,7 +163,7 @@ async def execute_implementation(run_id: str) -> None:
             run.status = JobStatus.cancelled
             scope.status = DesignStatus.approved
             job.status = JobStatus.cancelled
-            job.message = "Implementation cancelled"
+            job.message = "实现任务已取消"
             db.commit()
             await publish_job(job)
             raise
@@ -169,7 +172,7 @@ async def execute_implementation(run_id: str) -> None:
             scope.status = DesignStatus.failed
             job.status = JobStatus.failed
             job.error = str(exc)
-            job.message = "Implementation failed"
+            job.message = "组件实现失败"
             db.commit()
             await publish_job(job)
 
@@ -184,7 +187,7 @@ async def _execute(
     root = Path(project.path).resolve()
     status = git_status(root)
     if status["is_repository"] and status["dirty"]:
-        raise ValueError("Project working tree must be clean before implementation")
+        raise ValueError("实现前必须保持项目 Git 工作区干净")
     branch = ensure_git_branch(root, project.slug)
     project.git_branch = branch
     plan = ImplementationPlan.model_validate(run.plan)
@@ -194,7 +197,7 @@ async def _execute(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(operation["content"])
     job.progress = 45
-    job.message = "Files written; running validation"
+    job.message = "文件已写入，正在执行验证"
     db.commit()
     await publish_job(job)
     for command in plan.commands:
@@ -208,14 +211,14 @@ async def _execute(
             )
         )
         if result["exit_code"] != 0:
-            raise RuntimeError(f"Command failed: {command}\n{result['output'][-2000:]}")
+            raise RuntimeError(f"验证命令执行失败：{command}\n{result['output'][-2000:]}")
     sha = commit_changes(root, f"feat: implement {scope.name}")
     db.add(GitCheckpoint(implementation_id=run.id, commit_sha=sha, branch=branch))
     run.status = JobStatus.completed
     scope.status = DesignStatus.implemented
     job.status = JobStatus.completed
     job.progress = 100
-    job.message = "Implementation completed"
+    job.message = "组件实现与验证已完成"
     job.result = {"commit_sha": sha, "branch": branch}
     db.commit()
     await publish_job(job)
@@ -247,7 +250,7 @@ async def run_command(root: Path, command: str) -> dict[str, Any]:
     except TimeoutError:
         process.kill()
         await process.wait()
-        raise RuntimeError(f"Command timed out: {command}") from None
+        raise RuntimeError(f"命令执行超时：{command}") from None
     text = output.decode(errors="replace")[-settings.max_command_output :]
     return {"exit_code": process.returncode, "output": text}
 

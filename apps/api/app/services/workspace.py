@@ -43,7 +43,7 @@ def ensure_within(root: Path, candidate: Path) -> Path:
     try:
         resolved.relative_to(resolved_root)
     except ValueError as exc:
-        raise ValueError(f"Path escapes project directory: {candidate}") from exc
+        raise ValueError(f"路径超出了项目目录范围：{candidate}") from exc
     return resolved
 
 
