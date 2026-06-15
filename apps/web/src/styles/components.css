@@ -229,12 +229,12 @@
   align-items: center;
   gap: 10px;
   min-height: 34px;
-  color: #c7cbd7;
+  color: #475467;
   font-size: 11px;
 }
 
 .task-row__icon {
-  color: #7777ed;
+  color: #6366f1;
 }
 
 .task-row strong,
@@ -248,14 +248,14 @@
 .task-row small {
   max-width: 560px;
   margin-top: 2px;
-  color: #d87878;
+  color: #c2415d;
 }
 
 .task-log__empty {
   display: grid;
   place-content: center;
   height: 100%;
-  color: #636b7e;
+  color: #98a2b3;
   font-size: 11px;
 }
 
@@ -276,9 +276,10 @@
 .implementation-preview pre {
   padding: 10px;
   overflow-x: auto;
-  color: #dce1ed;
+  color: #344054;
   font-size: 11px;
-  background: #191d28;
+  background: #f3f5f9;
+  border: 1px solid #e1e6ee;
   border-radius: 6px;
 }
 

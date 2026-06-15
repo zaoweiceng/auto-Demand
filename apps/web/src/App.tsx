@@ -21,7 +21,7 @@ export default function App() {
   useEventStream();
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [logOpen, setLogOpen] = useState(true);
+  const [logOpen, setLogOpen] = useState(false);
   const selectedProjectId = useWorkspaceStore((state) => state.selectedProjectId);
   const selectedScopeId = useWorkspaceStore((state) => state.selectedScopeId);
   const jobs = useWorkspaceStore((state) => state.jobs);

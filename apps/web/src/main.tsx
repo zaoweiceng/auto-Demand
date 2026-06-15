@@ -19,9 +19,13 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       theme={{
         algorithm: theme.defaultAlgorithm,
         token: {
-          colorPrimary: "#5b5bd6",
-          colorInfo: "#5b5bd6",
-          borderRadius: 8,
+          colorPrimary: "#6366f1",
+          colorInfo: "#6366f1",
+          colorBgBase: "#f8fafc",
+          colorBgContainer: "#ffffff",
+          colorBorder: "#dfe4ec",
+          colorText: "#263244",
+          borderRadius: 10,
           motion: false,
           fontFamily:
             'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',

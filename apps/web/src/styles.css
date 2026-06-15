@@ -1,8 +1,8 @@
 @import "./styles/components.css";
 
 :root {
-  color: #172033;
-  background: #eef0f5;
+  color: #263244;
+  background: #f4f7fb;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
@@ -16,6 +16,9 @@ body,
 #root {
   width: 100%;
   height: 100%;
+  min-width: 100vw;
+  min-height: 100vh;
+  min-height: 100dvh;
   margin: 0;
   overflow: hidden;
 }
@@ -32,16 +35,20 @@ textarea {
     "sidebar topbar topbar"
     "sidebar canvas inspector"
     "sidebar log log";
-  grid-template-columns: 252px minmax(0, 1fr) 330px;
-  grid-template-rows: 56px minmax(0, 1fr) 0;
-  width: 100%;
-  height: 100%;
-  background: #f2f3f7;
+  grid-template-columns: 252px minmax(0, 1fr) 340px;
+  grid-template-rows: 60px minmax(0, 1fr) 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #f4f7fb;
   transition: grid-template-rows 180ms ease;
 }
 
 .workspace--with-log {
-  grid-template-rows: 56px minmax(0, 1fr) 176px;
+  grid-template-rows: 60px minmax(0, 1fr) 148px;
 }
 
 .project-sidebar {
@@ -49,11 +56,11 @@ textarea {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  color: #e8eaf2;
+  color: #344054;
   background:
-    radial-gradient(circle at 10% 0%, rgba(99, 102, 241, 0.25), transparent 28%),
-    #111522;
-  border-right: 1px solid #282d3d;
+    radial-gradient(circle at 8% 0%, rgba(129, 140, 248, 0.14), transparent 28%),
+    #f8faff;
+  border-right: 1px solid #dfe5ef;
 }
 
 .brand {
@@ -62,7 +69,8 @@ textarea {
   gap: 11px;
   height: 64px;
   padding: 0 16px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.7);
+  border-bottom: 1px solid #e4e9f1;
 }
 
 .brand__mark {
@@ -75,7 +83,7 @@ textarea {
   font-size: 17px;
   background: linear-gradient(145deg, #7777ed, #4f46c6);
   border-radius: 9px;
-  box-shadow: 0 8px 24px rgba(79, 70, 198, 0.35);
+  box-shadow: 0 8px 20px rgba(79, 70, 198, 0.2);
 }
 
 .brand strong,
@@ -84,13 +92,14 @@ textarea {
 }
 
 .brand strong {
+  color: #293248;
   font-size: 14px;
   letter-spacing: 0.2px;
 }
 
 .brand span {
   margin-top: 1px;
-  color: #858ca0;
+  color: #8993a6;
   font-size: 10px;
 }
 
@@ -100,7 +109,7 @@ textarea {
   justify-content: space-between;
   height: 42px;
   padding: 0 12px 0 16px;
-  color: #8e95a8;
+  color: #78849a;
   font-weight: 600;
   font-size: 11px;
   letter-spacing: 0.08em;
@@ -109,12 +118,12 @@ textarea {
 
 .sidebar-heading .ant-btn,
 .sidebar-heading .anticon {
-  color: #8e95a8;
+  color: #78849a;
 }
 
 .sidebar-heading--scopes {
   margin-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-top: 1px solid #e7ebf2;
 }
 
 .project-list {
@@ -124,7 +133,7 @@ textarea {
 }
 
 .project-list .ant-empty-description {
-  color: #697084;
+  color: #98a2b3;
   font-size: 12px;
 }
 
@@ -150,15 +159,15 @@ textarea {
 
 .project-item:hover,
 .project-item.is-active {
-  background: rgba(255, 255, 255, 0.07);
+  background: #eef1ff;
 }
 
 .project-item.is-active {
-  box-shadow: inset 3px 0 #7777ed;
+  box-shadow: inset 3px 0 #6366f1;
 }
 
 .project-item > .anticon {
-  color: #7777ed;
+  color: #6366f1;
   font-size: 16px;
 }
 
@@ -175,13 +184,13 @@ textarea {
 }
 
 .project-item strong {
-  color: #e6e8ef;
+  color: #344054;
   font-size: 13px;
 }
 
 .project-item small {
   margin-top: 3px;
-  color: #767d90;
+  color: #98a2b3;
   font-size: 10px;
 }
 
@@ -199,15 +208,15 @@ textarea {
   gap: 6px;
   min-height: 34px;
   padding-right: 8px;
-  color: #9ba1b2;
+  color: #667085;
   font-size: 12px;
   border-radius: 6px;
 }
 
 .scope-item:hover,
 .scope-item.is-active {
-  color: white;
-  background: rgba(255, 255, 255, 0.06);
+  color: #4338ca;
+  background: #eef1ff;
 }
 
 .scope-item span {
@@ -217,13 +226,13 @@ textarea {
 }
 
 .scope-item small {
-  color: #656c7e;
+  color: #98a2b3;
   font-size: 9px;
 }
 
 .scope-tree__empty {
   padding: 10px 8px;
-  color: #656c7e;
+  color: #98a2b3;
   font-size: 11px;
   line-height: 1.6;
 }
@@ -234,14 +243,15 @@ textarea {
   gap: 10px;
   min-height: 48px;
   padding: 0 18px;
-  color: #8e95a8;
+  color: #667085;
   font-size: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: #f9fbff;
+  border-top: 1px solid #e4e9f1;
 }
 
 .settings-button:hover {
-  color: white;
-  background: rgba(255, 255, 255, 0.04);
+  color: #4338ca;
+  background: #eef1ff;
 }
 
 .topbar {
@@ -250,8 +260,8 @@ textarea {
   align-items: center;
   justify-content: space-between;
   padding: 0 14px 0 8px;
-  background: rgba(255, 255, 255, 0.96);
-  border-bottom: 1px solid #dfe2e9;
+  background: rgba(255, 255, 255, 0.98);
+  border-bottom: 1px solid #e1e6ee;
   box-shadow: 0 1px 5px rgba(24, 31, 48, 0.04);
   z-index: 5;
 }
@@ -291,7 +301,8 @@ textarea {
   position: relative;
   min-width: 0;
   min-height: 0;
-  background: #f8f9fb;
+  overflow: hidden;
+  background: #f7f9fc;
 }
 
 .canvas-area > .react-flow {
@@ -311,8 +322,8 @@ textarea {
   min-height: 0;
   padding: 16px;
   overflow-y: auto;
-  background: white;
-  border-left: 1px solid #dfe2e9;
+  background: #fbfcfe;
+  border-left: 1px solid #e1e6ee;
 }
 
 .inspector--welcome {
@@ -327,6 +338,7 @@ textarea {
   grid-area: log;
   padding: 10px 14px;
   overflow-y: auto;
-  background: #171b27;
-  border-top: 1px solid #303646;
+  background: #f8faff;
+  border-top: 1px solid #dfe5ef;
+  box-shadow: 0 -4px 16px rgba(71, 85, 105, 0.06);
 }
