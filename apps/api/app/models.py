@@ -1,6 +1,6 @@
-import enum
 import uuid
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import JSON, Boolean, DateTime, Enum, ForeignKey, Integer, String, Text
@@ -17,7 +17,7 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-class DesignStatus(str, enum.Enum):
+class DesignStatus(StrEnum):
     draft = "draft"
     awaiting_approval = "awaiting_approval"
     approved = "approved"
@@ -27,7 +27,7 @@ class DesignStatus(str, enum.Enum):
     failed = "failed"
 
 
-class JobStatus(str, enum.Enum):
+class JobStatus(StrEnum):
     queued = "queued"
     running = "running"
     completed = "completed"
