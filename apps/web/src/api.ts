@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   ArchitecturePreview,
+  DesignRevision,
   DesignScope,
   ImplementationRun,
   Job,
@@ -120,6 +121,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ instruction, apply }),
     }),
+  revisions: (scopeId: string) =>
+    request<DesignRevision[]>(`/scopes/${scopeId}/revisions`),
+  restoreRevision: (scopeId: string, revisionId: string) =>
+    request<ScopeGraph>(
+      `/scopes/${scopeId}/revisions/${revisionId}/restore`,
+      { method: "POST" },
+    ),
   previewImplementation: (scope_id: string) =>
     request<ImplementationRun>("/implementations/preview", {
       method: "POST",

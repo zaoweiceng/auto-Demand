@@ -2,6 +2,7 @@ import {
   CheckOutlined,
   CodeOutlined,
   ExperimentOutlined,
+  HistoryOutlined,
   NodeIndexOutlined,
   RobotOutlined,
 } from "@ant-design/icons";
@@ -13,6 +14,7 @@ import {
   Descriptions,
   Divider,
   Input,
+  List,
   Modal,
   Select,
   Space,
@@ -65,11 +67,17 @@ export function InspectorPanel({
   const setScope = useWorkspaceStore((state) => state.setScope);
   const [instruction, setInstruction] = useState("");
   const [implementation, setImplementation] = useState<ImplementationRun>();
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   const intakeQuery = useQuery({
     queryKey: ["intake", project?.id],
     queryFn: () => api.latestIntake(project!.id),
     enabled: Boolean(project),
+  });
+  const revisionsQuery = useQuery({
+    queryKey: ["revisions", scope?.id],
+    queryFn: () => api.revisions(scope!.id),
+    enabled: Boolean(scope && historyOpen),
   });
   const intakeMutation = useMutation({
     mutationFn: () => api.intake(project!.id),
@@ -130,6 +138,18 @@ export function InspectorPanel({
       message.success("实现任务已启动");
       setImplementation(undefined);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const restoreMutation = useMutation({
+    mutationFn: (revisionId: string) =>
+      api.restoreRevision(scope!.id, revisionId),
+    onSuccess: () => {
+      setHistoryOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["graph", scope?.id] });
+      void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
+      void queryClient.invalidateQueries({ queryKey: ["revisions", scope?.id] });
+      message.success("历史版本已恢复为新的待确认版本");
     },
     onError: (error) => message.error(error.message),
   });
@@ -291,6 +311,13 @@ export function InspectorPanel({
       <div className="inspector-actions">
         <Button
           block
+          icon={<HistoryOutlined />}
+          onClick={() => setHistoryOpen(true)}
+        >
+          版本历史
+        </Button>
+        <Button
+          block
           icon={<CheckOutlined />}
           loading={approveMutation.isPending}
           disabled={scope.status === "approved" || scope.status === "implemented"}
@@ -315,6 +342,46 @@ export function InspectorPanel({
           预览组件实现
         </Button>
       </div>
+
+      <Modal
+        title="设计版本历史"
+        open={historyOpen}
+        footer={null}
+        onCancel={() => setHistoryOpen(false)}
+      >
+        <List
+          loading={revisionsQuery.isLoading}
+          dataSource={revisionsQuery.data ?? []}
+          locale={{ emptyText: "尚无历史版本" }}
+          renderItem={(revision) => (
+            <List.Item
+              actions={[
+                <Button
+                  key="restore"
+                  size="small"
+                  loading={restoreMutation.isPending}
+                  onClick={() =>
+                    modal.confirm({
+                      title: `恢复版本 v${revision.revision}？`,
+                      content: "当前设计会先保存，再以所选快照创建一个新的待确认版本。",
+                      onOk: () => restoreMutation.mutateAsync(revision.id),
+                    })
+                  }
+                >
+                  恢复
+                </Button>,
+              ]}
+            >
+              <List.Item.Meta
+                title={`v${revision.revision} · ${revision.reason}`}
+                description={`${revision.snapshot.nodes.length} 个节点 · ${new Date(
+                  revision.created_at,
+                ).toLocaleString()}`}
+              />
+            </List.Item>
+          )}
+        />
+      </Modal>
 
       <Modal
         title="确认组件实现"

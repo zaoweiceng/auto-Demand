@@ -70,6 +70,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   const toggleExpanded = useWorkspaceStore((state) => state.toggleExpanded);
   const [viewport, setViewport] = useState<Viewport>();
   const history = useRef<Array<{ nodes: SemanticFlowNode[]; edges: Edge[] }>>([]);
+  const copiedNode = useRef<DesignNode | undefined>(undefined);
 
   const graphQuery = useQuery({
     queryKey: ["graph", scopeId],
@@ -172,6 +173,43 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
     });
     history.current = history.current.slice(-30);
   }, [edges, nodes]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey)) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input, textarea, [contenteditable='true']")) return;
+      if (event.key.toLowerCase() === "c" && selectedNode?.scope_id === scopeId) {
+        copiedNode.current = structuredClone(selectedNode);
+      }
+      if (event.key.toLowerCase() === "v" && copiedNode.current) {
+        event.preventDefault();
+        remember();
+        const source = copiedNode.current;
+        const key = `${source.node_key}-copy-${Date.now()}`;
+        const clone: DesignNode = {
+          ...structuredClone(source),
+          id: key,
+          node_key: key,
+          label: `${source.label} 副本`,
+          position: { x: source.position.x + 40, y: source.position.y + 40 },
+          has_children: false,
+        };
+        setNodes((current) => [
+          ...current,
+          {
+            id: key,
+            type: "semantic",
+            position: clone.position,
+            data: { designNode: clone },
+          },
+        ]);
+        setNode(clone);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [remember, scopeId, selectedNode, setNode, setNodes]);
 
   const saveMutation = useMutation({
     mutationFn: () => {

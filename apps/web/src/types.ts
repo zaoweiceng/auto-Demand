@@ -158,3 +158,15 @@ export interface ImplementationRun {
   created_at: string;
   updated_at: string;
 }
+
+export interface DesignRevision {
+  id: string;
+  revision: number;
+  reason: string;
+  snapshot: {
+    name: string;
+    nodes: NodePayload[];
+    edges: EdgePayload[];
+  };
+  created_at: string;
+}
