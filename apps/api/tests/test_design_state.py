@@ -149,39 +149,76 @@ def test_graph_updates_preserve_node_identity(db):
     assert scope.nodes[0].has_children is True
 
 
-def test_top_level_nodes_are_positioned_by_architecture_layer():
+def test_top_level_nodes_are_positioned_as_layered_containers():
     nodes = [
         NodePayload(
-            key="web",
+            key="access_layer",
+            kind="system",
+            label="访问层",
+            details={"architecture_role": "layer"},
+        ),
+        NodePayload(
+            key="service_layer",
+            kind="system",
+            label="服务层",
+            details={"architecture_role": "layer"},
+        ),
+        NodePayload(
+            key="web_app",
             kind="component",
             label="前端应用",
-            details={"architecture_layer": "client"},
+            parent_node_id="access_layer",
+            details={"architecture_role": "module"},
         ),
         NodePayload(
-            key="api",
-            kind="interface",
-            label="API 网关",
-            details={"architecture_layer": "gateway"},
+            key="admin_app",
+            kind="component",
+            label="管理端",
+            parent_node_id="access_layer",
+            details={"architecture_role": "module"},
         ),
         NodePayload(
-            key="service",
+            key="chat_service",
             kind="service",
             label="后端服务",
-            details={"architecture_layer": "backend"},
-        ),
-        NodePayload(
-            key="db",
-            kind="storage",
-            label="业务数据库",
-            details={"architecture_layer": "data"},
+            parent_node_id="service_layer",
+            details={"architecture_role": "module"},
         ),
     ]
 
     position_generated_nodes(nodes, is_root=True)
 
-    x_positions = [node.position["x"] for node in nodes]
-    assert x_positions == sorted(x_positions)
-    assert all(
-        right - left >= 350
-        for left, right in zip(x_positions, x_positions[1:], strict=False)
+    assert nodes[0].position == {"x": 80, "y": 80}
+    assert nodes[1].position["x"] == 80
+    assert nodes[1].position["y"] > nodes[0].position["y"]
+    assert nodes[2].position == {"x": 48, "y": 122}
+    assert nodes[3].position == {"x": 306, "y": 122}
+    assert nodes[4].position == {"x": 48, "y": 122}
+
+
+def test_top_level_graph_can_be_saved_without_edges(db):
+    item = project(db)
+    scope = DesignScope(project_id=item.id, name="root")
+    db.add(scope)
+    db.commit()
+
+    update_scope(
+        db,
+        scope,
+        ScopeGraphUpdate(
+            nodes=[
+                NodePayload(
+                    key="access_layer",
+                    kind="system",
+                    label="访问层",
+                    details={"architecture_role": "layer"},
+                    position={"x": 80, "y": 80},
+                )
+            ],
+            edges=[],
+            reason="分层调整",
+        ),
     )
+
+    assert scope.edges == []
+    assert scope.nodes[0].details["architecture_role"] == "layer"

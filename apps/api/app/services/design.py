@@ -167,8 +167,9 @@ async def generate_scope(
     )
     db.add(scope)
     db.flush()
-    position_generated_nodes(architecture.nodes, is_root=parent is None)
-    replace_graph(db, scope, architecture.nodes, architecture.edges)
+    is_root = parent is None
+    position_generated_nodes(architecture.nodes, is_root=is_root)
+    replace_graph(db, scope, architecture.nodes, [] if is_root else architecture.edges)
     save_revision(db, scope, "模型生成")
     if source_node:
         source_node.has_children = True
@@ -275,21 +276,62 @@ def position_generated_nodes(nodes: list[NodePayload], *, is_root: bool) -> None
             }
         return
 
-    layer_order = ["client", "gateway", "backend", "data", "external"]
-    grouped: dict[str, list[NodePayload]] = {layer: [] for layer in layer_order}
+    normalize_root_architecture(nodes)
+    layers = [
+        node
+        for node in nodes
+        if node.details.get("architecture_role") == "layer"
+    ]
+    modules_by_layer: dict[str, list[NodePayload]] = {
+        layer.key: [] for layer in layers
+    }
     for node in nodes:
-        raw_layer = str(
-            node.details.get("architecture_layer")
-            or node.details.get("layer")
-            or ""
-        ).lower()
-        layer = normalize_architecture_layer(raw_layer, node.kind)
-        node.details["architecture_layer"] = layer
-        grouped[layer].append(node)
-    visible_layers = [layer for layer in layer_order if grouped[layer]]
-    for column, layer in enumerate(visible_layers):
-        for row, node in enumerate(grouped[layer]):
-            node.position = {"x": 80 + column * 390, "y": 100 + row * 220}
+        if node.details.get("architecture_role") != "module":
+            continue
+        if node.parent_node_id in modules_by_layer:
+            modules_by_layer[node.parent_node_id].append(node)
+
+    current_y = 80
+    for layer in layers:
+        layer.position = {"x": 80, "y": current_y}
+        modules = modules_by_layer[layer.key]
+        for module_index, module in enumerate(modules_by_layer[layer.key]):
+            module.position = {
+                "x": 48 + (module_index % 3) * 258,
+                "y": 122 + (module_index // 3) * 128,
+            }
+        rows = max(1, (len(modules) + 2) // 3)
+        current_y += 122 + rows * 128 + 60
+
+
+def normalize_root_architecture(nodes: list[NodePayload]) -> None:
+    by_key = {node.key: node for node in nodes}
+    layers = [
+        node
+        for node in nodes
+        if node.details.get("architecture_role") == "layer"
+        and not node.parent_node_id
+    ]
+    if not layers:
+        layers = [node for node in nodes if not node.parent_node_id]
+    if not layers and nodes:
+        layers = [nodes[0]]
+
+    layer_keys = {node.key for node in layers}
+    first_layer_key = layers[0].key if layers else None
+    for node in layers:
+        node.parent_node_id = None
+        node.details["architecture_role"] = "layer"
+        node.details.setdefault("architecture_role_description", "架构分层容器")
+        node.has_children = True
+
+    for node in nodes:
+        if node.key in layer_keys:
+            continue
+        if node.parent_node_id not in by_key or node.parent_node_id not in layer_keys:
+            node.parent_node_id = first_layer_key
+        node.details["architecture_role"] = "module"
+        node.details.setdefault("architecture_role_description", "层内组件或功能模块")
 
 
 def normalize_architecture_layer(raw_layer: str, kind: str) -> str:
@@ -405,6 +447,8 @@ async def redesign_scope(
         schema=ArchitecturePayload,
     )
     position_generated_nodes(architecture.nodes, is_root=scope.depth == 0)
+    if scope.depth == 0:
+        architecture.edges = []
     if apply:
         update_scope(
             db,

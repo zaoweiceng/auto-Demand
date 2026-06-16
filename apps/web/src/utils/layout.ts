@@ -1,11 +1,16 @@
 import dagre from "dagre";
 import type { Edge, Node } from "@xyflow/react";
 
-import type { ArchitectureLayer } from "../localization";
+import type { ArchitectureLayer, ArchitectureRole } from "../localization";
 import type { DesignNode } from "../types";
 
 const NODE_WIDTH = 230;
 const NODE_HEIGHT = 120;
+const LAYER_WIDTH = 820;
+const LAYER_TOP_PADDING = 122;
+const LAYER_ROW_HEIGHT = 128;
+const LAYER_COLUMN_GAP = 258;
+const LAYER_VERTICAL_GAP = 60;
 const LAYER_ORDER: ArchitectureLayer[] = [
   "client",
   "gateway",
@@ -46,6 +51,16 @@ export function getArchitectureLayer(node: DesignNode): ArchitectureLayer {
   }[node.kind] as ArchitectureLayer;
 }
 
+export function getArchitectureRole(node: DesignNode): ArchitectureRole {
+  const raw = String(node.details.architecture_role ?? "").toLowerCase();
+  if (raw === "layer" || raw === "module") return raw;
+  return "module";
+}
+
+export function isArchitectureLayerNode(node: DesignNode): boolean {
+  return getArchitectureRole(node) === "layer";
+}
+
 export function hasCrowdedNodes<T extends Node>(nodes: T[]): boolean {
   const baseNodes = nodes.filter((node) => !node.parentId);
   return baseNodes.some((node, index) =>
@@ -57,36 +72,51 @@ export function hasCrowdedNodes<T extends Node>(nodes: T[]): boolean {
   );
 }
 
-export function layoutArchitecture<T extends Node>(
-  nodes: T[],
-  edges: Edge[],
-): T[] {
+export function layoutArchitecture<T extends Node>(nodes: T[]): T[] {
   const semanticNodes = nodes.filter((node) => {
     const data = node.data as { designNode?: DesignNode };
     return !node.parentId && Boolean(data.designNode);
   });
-  const layers = new Map<ArchitectureLayer, T[]>();
-  semanticNodes.forEach((node) => {
+  const layers = semanticNodes.filter((node) =>
+    isArchitectureLayerNode((node.data as { designNode: DesignNode }).designNode),
+  );
+  const fallbackLayer = layers[0];
+  const modulesByLayer = new Map<string, T[]>();
+  nodes.forEach((node) => {
     const designNode = (node.data as { designNode: DesignNode }).designNode;
-    const layer = getArchitectureLayer(designNode);
-    layers.set(layer, [...(layers.get(layer) ?? []), node]);
+    if (!designNode || isArchitectureLayerNode(designNode)) return;
+    const layerKey = designNode.parent_node_id ?? fallbackLayer?.id;
+    if (!layerKey) return;
+    modulesByLayer.set(layerKey, [...(modulesByLayer.get(layerKey) ?? []), node]);
   });
-  const visibleLayers = LAYER_ORDER.filter((layer) => layers.has(layer));
-  if (visibleLayers.length <= 1) return layoutGraph(nodes, edges);
 
   const positions = new Map<string, { x: number; y: number }>();
-  visibleLayers.forEach((layer, column) => {
-    (layers.get(layer) ?? []).forEach((node, row) => {
-      positions.set(node.id, {
-        x: 80 + column * 390,
-        y: 100 + row * 220,
+  let currentY = 80;
+  layers.forEach((layer) => {
+    positions.set(layer.id, { x: 80, y: currentY });
+    const modules = modulesByLayer.get(layer.id) ?? [];
+    modules.forEach((module, index) => {
+      positions.set(module.id, {
+        x: 48 + (index % 3) * LAYER_COLUMN_GAP,
+        y: LAYER_TOP_PADDING + Math.floor(index / 3) * LAYER_ROW_HEIGHT,
       });
     });
+    const rows = Math.max(1, Math.ceil(modules.length / 3));
+    currentY += LAYER_TOP_PADDING + rows * LAYER_ROW_HEIGHT + LAYER_VERTICAL_GAP;
   });
   return nodes.map((node) => ({
     ...node,
     position: positions.get(node.id) ?? node.position,
   }));
+}
+
+export function architectureLayerHeight(moduleCount: number): number {
+  const rows = Math.max(1, Math.ceil(moduleCount / 3));
+  return LAYER_TOP_PADDING + rows * LAYER_ROW_HEIGHT + 32;
+}
+
+export function architectureLayerWidth(): number {
+  return LAYER_WIDTH;
 }
 
 export function layoutGraph<T extends Node>(

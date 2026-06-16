@@ -22,6 +22,15 @@ pnpm dev
 The web app runs at `http://127.0.0.1:5173` and proxies API requests to the
 FastAPI server at `http://127.0.0.1:8000`.
 
+You can also use the local one-click scripts:
+
+```bash
+pnpm start:dev
+pnpm stop:dev
+```
+
+The scripts write PIDs and logs under `.autodemand/`.
+
 ## Tests
 
 ```bash

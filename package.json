@@ -6,6 +6,8 @@
     "dev": "concurrently -n api,web -c blue,magenta \"pnpm dev:api\" \"pnpm dev:web\"",
     "dev:api": "uv run --project apps/api uvicorn app.main:app --reload --host 127.0.0.1 --port 8000",
     "dev:web": "pnpm --dir apps/web dev",
+    "start:dev": "bash scripts/start-dev.sh",
+    "stop:dev": "bash scripts/stop-dev.sh",
     "build": "pnpm --dir apps/web build",
     "test": "pnpm --dir apps/web test && uv run --project apps/api pytest",
     "lint": "pnpm --dir apps/web lint && uv run --project apps/api ruff check ."
@@ -14,4 +16,3 @@
     "concurrently": "^9.2.1"
   }
 }
-

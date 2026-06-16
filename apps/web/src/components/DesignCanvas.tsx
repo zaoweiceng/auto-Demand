@@ -26,14 +26,15 @@ import { App, Button, Empty, Space, Tag, Tooltip } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api";
-import {
-  architectureLayerLabels,
-  designStatusLabels,
-} from "../localization";
+import { designStatusLabels } from "../localization";
 import { useWorkspaceStore } from "../store";
 import type { DesignNode, DesignScope, ScopeGraph } from "../types";
 import {
+  architectureLayerHeight,
+  architectureLayerWidth,
+  getArchitectureRole,
   hasCrowdedNodes,
+  isArchitectureLayerNode,
   layoutArchitecture,
   layoutGraph,
 } from "../utils/layout";
@@ -45,12 +46,50 @@ import {
 const nodeTypes = { semantic: SemanticNode };
 
 function flowNodes(graph: ScopeGraph): SemanticFlowNode[] {
-  return graph.nodes.map((node) => ({
-    id: node.node_key,
-    type: "semantic",
-    position: node.position,
-    data: { designNode: node },
-  }));
+  if (graph.scope.depth !== 0) {
+    return graph.nodes.map((node) => ({
+      id: node.node_key,
+      type: "semantic",
+      position: node.position,
+      data: { designNode: node },
+    }));
+  }
+
+  const nodeKeys = new Set(graph.nodes.map((node) => node.node_key));
+  const moduleCounts = new Map<string, number>();
+  graph.nodes.forEach((node) => {
+    if (node.parent_node_id) {
+      moduleCounts.set(node.parent_node_id, (moduleCounts.get(node.parent_node_id) ?? 0) + 1);
+    }
+  });
+  return [...graph.nodes]
+    .sort((left, right) => {
+      const leftRole = getArchitectureRole(left);
+      const rightRole = getArchitectureRole(right);
+      if (leftRole === rightRole) return 0;
+      return leftRole === "layer" ? -1 : 1;
+    })
+    .map((node) => {
+      const isModule = getArchitectureRole(node) === "module";
+      const parentId = isModule && node.parent_node_id && nodeKeys.has(node.parent_node_id)
+        ? node.parent_node_id
+        : undefined;
+      const isLayer = !parentId && isArchitectureLayerNode(node);
+      return {
+        id: node.node_key,
+        type: "semantic",
+        parentId,
+        extent: parentId ? "parent" as const : undefined,
+        position: node.position,
+        data: { designNode: node, compact: true },
+        style: isLayer
+          ? {
+              width: architectureLayerWidth(),
+              height: architectureLayerHeight(moduleCounts.get(node.node_key) ?? 0),
+            }
+          : undefined,
+      };
+    });
 }
 
 function flowEdges(graph: ScopeGraph): Edge[] {
@@ -109,6 +148,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
     .join(":");
   const [nodes, setNodes, onNodesChange] = useNodesState<SemanticFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  const isRootScope = graphQuery.data?.scope.depth === 0;
 
   useEffect(() => {
     if (!graphQuery.data) return;
@@ -123,14 +163,16 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
           }
         : node;
     });
-    const baseEdges = flowEdges(graphQuery.data);
+    const baseEdges = graphQuery.data.scope.depth === 0
+      ? []
+      : flowEdges(graphQuery.data);
     const revisionKey = `${graphQuery.data.scope.id}:${graphQuery.data.scope.revision}`;
     if (
       graphQuery.data.scope.depth === 0 &&
       autoLayoutRevision.current !== revisionKey &&
       hasCrowdedNodes(baseNodes)
     ) {
-      baseNodes = layoutArchitecture(baseNodes, baseEdges);
+      baseNodes = layoutArchitecture(baseNodes);
       autoLayoutRevision.current = revisionKey;
     }
     const nestedNodes: SemanticFlowNode[] = [];
@@ -179,11 +221,26 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
     setNodes((current) =>
       current.map((node) =>
         node.data.designNode.id === selectedNode.id
-          ? { ...node, data: { ...node.data, designNode: selectedNode } }
+          ? {
+              ...node,
+              parentId: isRootScope && !isArchitectureLayerNode(selectedNode)
+                ? selectedNode.parent_node_id
+                : undefined,
+              extent: isRootScope && !isArchitectureLayerNode(selectedNode)
+                ? "parent"
+                : undefined,
+              data: { ...node.data, designNode: selectedNode },
+              style: isRootScope && isArchitectureLayerNode(selectedNode)
+                ? {
+                    ...(node.style ?? {}),
+                    width: architectureLayerWidth(),
+                  }
+                : node.style,
+            }
           : node,
       ),
     );
-  }, [selectedNode, setNodes]);
+  }, [isRootScope, selectedNode, setNodes]);
 
   const remember = useCallback(() => {
     history.current.push({
@@ -232,7 +289,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
 
   const saveMutation = useMutation({
     mutationFn: () => {
-      const baseNodes = nodes.filter((node) => !node.parentId);
+      const baseNodes = nodes.filter((node) => !node.id.includes("::"));
       const baseIds = new Set(baseNodes.map((node) => node.id));
       return api.saveGraph(scopeId!, {
         nodes: baseNodes.map((node) => ({
@@ -242,17 +299,21 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
           description: node.data.designNode.description,
           details: node.data.designNode.details,
           position: node.position,
-          parent_node_id: node.data.designNode.parent_node_id,
+          parent_node_id: isRootScope
+            ? node.parentId ?? node.data.designNode.parent_node_id
+            : node.data.designNode.parent_node_id,
           has_children: node.data.designNode.has_children,
         })),
-        edges: edges
-          .filter((edge) => baseIds.has(edge.source) && baseIds.has(edge.target))
-          .map((edge) => ({
-            source: edge.source,
-            target: edge.target,
-            label: String(edge.label ?? ""),
-            kind: "dependency",
-          })),
+        edges: isRootScope
+          ? []
+          : edges
+              .filter((edge) => baseIds.has(edge.source) && baseIds.has(edge.target))
+              .map((edge) => ({
+                source: edge.source,
+                target: edge.target,
+                label: String(edge.label ?? ""),
+                kind: "dependency",
+              })),
         viewport,
         reason: "画布编辑",
       });
@@ -314,27 +375,65 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   };
 
   const onConnect = (connection: Connection) => {
+    if (isRootScope) {
+      message.info("顶层架构图只表达分层和模块归属，不需要连线");
+      return;
+    }
     remember();
     setEdges((current) => addEdge({ ...connection, type: "smoothstep" }, current));
   };
 
   const addNode = () => {
     remember();
-    const key = `component-${Date.now()}`;
+    const selectedIsLayer = selectedNode && isArchitectureLayerNode(selectedNode);
+    const createModule = Boolean(isRootScope && selectedIsLayer);
+    const key = `${createModule ? "module" : isRootScope ? "layer" : "component"}-${Date.now()}`;
+    const moduleCount = createModule
+      ? nodes.filter((node) => node.data.designNode.parent_node_id === selectedNode?.node_key).length
+      : 0;
     const designNode: DesignNode = {
       id: key,
       scope_id: scopeId!,
       node_key: key,
-      kind: "component",
-      label: "新组件",
+      kind: isRootScope && !createModule ? "system" : "component",
+      label: createModule ? "新模块" : isRootScope ? "新架构层" : "新组件",
       description: "请在右侧属性面板补充说明",
-      details: {},
-      position: { x: 120, y: 120 },
-      has_children: false,
+      details: {
+        architecture_role: createModule ? "module" : isRootScope ? "layer" : "module",
+      },
+      position: createModule
+        ? {
+            x: 48 + (moduleCount % 3) * 258,
+            y: 122 + Math.floor(moduleCount / 3) * 128,
+          }
+        : { x: 120, y: 120 + nodes.filter((node) => !node.parentId).length * 180 },
+      parent_node_id: createModule ? selectedNode?.node_key : undefined,
+      has_children: true,
     };
     setNodes((current) => [
-      ...current,
-      { id: key, type: "semantic", position: designNode.position, data: { designNode } },
+      ...current.map((node) =>
+        createModule && node.id === selectedNode?.node_key
+          ? {
+              ...node,
+              style: {
+                ...(node.style ?? {}),
+                width: architectureLayerWidth(),
+                height: architectureLayerHeight(moduleCount + 1),
+              },
+            }
+          : node,
+      ),
+      {
+        id: key,
+        type: "semantic",
+        parentId: createModule ? selectedNode?.node_key : undefined,
+        extent: createModule ? "parent" : undefined,
+        position: designNode.position,
+        data: { designNode, compact: Boolean(isRootScope) },
+        style: isRootScope && !createModule
+          ? { width: architectureLayerWidth(), height: architectureLayerHeight(0) }
+          : undefined,
+      },
     ]);
     setNode(designNode);
   };
@@ -342,11 +441,17 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   const deleteSelected = () => {
     if (!selectedNode) return;
     remember();
-    setNodes((current) => current.filter((node) => node.id !== selectedNode.node_key));
+    const removed = new Set([selectedNode.node_key]);
+    if (isRootScope && isArchitectureLayerNode(selectedNode)) {
+      nodes
+        .filter((node) => node.data.designNode.parent_node_id === selectedNode.node_key)
+        .forEach((node) => removed.add(node.id));
+    }
+    setNodes((current) => current.filter((node) => !removed.has(node.id)));
     setEdges((current) =>
       current.filter(
         (edge) =>
-          edge.source !== selectedNode.node_key && edge.target !== selectedNode.node_key,
+          !removed.has(edge.source) && !removed.has(edge.target),
       ),
     );
     setNode(undefined);
@@ -378,7 +483,9 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
       <MiniMap position="bottom-left" pannable zoomable />
       <Panel position="top-left" className="canvas-toolbar">
         <Space size={4}>
-          <Tooltip title="新增组件"><Button icon={<PlusOutlined />} onClick={addNode} /></Tooltip>
+          <Tooltip title={isRootScope ? "新增层 / 模块" : "新增组件"}>
+            <Button icon={<PlusOutlined />} onClick={addNode} />
+          </Tooltip>
           <Tooltip title="删除选中"><Button icon={<DeleteOutlined />} disabled={!selectedNode} onClick={deleteSelected} /></Tooltip>
           <Tooltip title="撤销">
             <Button
@@ -399,7 +506,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
                 remember();
                 setNodes((current) =>
                   graphQuery.data?.scope.depth === 0
-                    ? layoutArchitecture(current, edges)
+                    ? layoutArchitecture(current)
                     : layoutGraph(current, edges),
                 );
               }}
@@ -423,16 +530,6 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
           <Tag>{designStatusLabels[graphQuery.data.scope.status]}</Tag>
         )}
       </Panel>
-      {graphQuery.data?.scope.depth === 0 && (
-        <Panel position="bottom-center" className="architecture-legend">
-          {Object.values(architectureLayerLabels).map((label, index) => (
-            <span key={label}>
-              {index > 0 && <b>→</b>}
-              {label}
-            </span>
-          ))}
-        </Panel>
-      )}
     </ReactFlow>
   );
 }

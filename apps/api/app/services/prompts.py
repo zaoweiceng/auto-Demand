@@ -17,21 +17,26 @@ PLAN_PROMPT = """请根据以下项目简报生成分阶段实施计划：
 计划必须先建立整体架构，再进入组件实现，并为每个阶段提供验证方式。
 除非简报或仓库已经限定技术栈，否则保持技术中立。所有内容使用{language}。"""
 
-ARCHITECTURE_PROMPT = """请只设计该项目的顶层软件架构：
+ARCHITECTURE_PROMPT = """请只设计该项目的顶层分层架构容器图：
 项目简报：{brief}
 实施计划：{plan}
 
-顶层结果必须是一张软件架构图，而不是业务步骤图或顺序流程图：
-1. 节点表示可部署单元或主要系统边界，例如 Web/移动客户端、前端应用、API 网关、
-   后端服务、异步任务、数据库、缓存和外部平台。
-2. 对 Web 项目必须一眼看出是否采用前后端分离架构，并明确客户端、服务端、
-   数据层和外部依赖之间的边界。
-3. 不要在顶层罗列同一服务内部的功能模块、处理步骤或函数；这些内容留到下一层细化。
-4. 提供 4-9 个语义节点。关系边表示调用协议、数据访问或事件依赖，不表示执行先后。
-5. details 中为每个节点填写 architecture_layer，值使用 client、gateway、backend、
-   data 或 external；并填写 architecture_role 的中文说明。
-6. 使用稳定且简短的英文 node key。可继续细化的节点设置 has_children=true。
-7. 所有名称、描述和边标签使用{language}。节点之间必须留有明显空隙。"""
+顶层结果必须像“系统分层结构图”，用于让开发人员判断架构分层、职责边界和模块划分是否合理；
+不要画请求链路、数据流、调用顺序、依赖箭头或底层交互。
+
+输出要求：
+1. edges 必须返回空数组 []。
+2. 生成 3-7 个“层”节点，每个层节点 details.architecture_role 必须是 "layer"。
+   层表示访问层、应用层、服务层、数据层、基础设施层、安全层、工具层等架构边界。
+3. 每个层下面生成 2-6 个“模块”节点，每个模块 details.architecture_role 必须是 "module"，
+   并通过 parent_node_id 指向所属层节点的 key。
+4. 模块表示组件、功能模块、服务、存储、外部依赖或接口边界；不要细化到函数、参数、
+   具体请求步骤或数据库字段。
+5. details 可包含 architecture_layer 和 architecture_role_description，用于说明该节点的架构意义。
+6. 层节点使用稳定简短英文 key，例如 access_layer、service_layer；模块 key 也必须稳定简短。
+7. 可继续细化的模块设置 has_children=true；层节点通常也可 has_children=true。
+8. 节点 label 使用短标题，避免长句；详细职责写入 description 或 details，供右侧属性面板查看。
+9. 所有名称和描述使用{language}，必要技术名词可保留英文。"""
 
 CHILD_ARCHITECTURE_PROMPT = """请设计该组件下一层的内部架构。
 项目简报：{brief}
@@ -43,8 +48,9 @@ CHILD_ARCHITECTURE_PROMPT = """请设计该组件下一层的内部架构。
 REDESIGN_PROMPT = """请按照用户指令修改当前架构。
 当前架构：{architecture}
 用户指令：{instruction}
-未变化的概念保留稳定 node key，并保留有价值的人工编辑。顶层设计仍须保持清晰的
-客户端、服务端、数据层和外部依赖边界，不得退化为流程图。所有面向用户内容使用{language}。"""
+未变化的概念保留稳定 node key，并保留有价值的人工编辑。
+如果当前层是顶层分层架构图，则必须继续保持“层 + 层内模块”的容器图表达：
+顶层 edges 返回空数组 []，不要生成请求链路、调用顺序或数据流。所有面向用户内容使用{language}。"""
 
 IMPLEMENTATION_PROMPT = """请为已确认的设计范围生成安全的实现计划。
 项目：{project}

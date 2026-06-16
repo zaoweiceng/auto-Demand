@@ -27,6 +27,7 @@ import { useState } from "react";
 import { api } from "../api";
 import {
   architectureLayerLabels,
+  architectureRoleLabels,
   designStatusLabels,
   localizeFileAction,
   localizeRevisionReason,
@@ -38,7 +39,11 @@ import type {
   NodeKind,
   Project,
 } from "../types";
-import { getArchitectureLayer } from "../utils/layout";
+import {
+  getArchitectureLayer,
+  getArchitectureRole,
+  isArchitectureLayerNode,
+} from "../utils/layout";
 
 const nodeKinds: Array<{ value: NodeKind; label: string }> = [
   { value: "system", label: "系统" },
@@ -85,6 +90,11 @@ export function InspectorPanel({
     queryKey: ["revisions", scope?.id],
     queryFn: () => api.revisions(scope!.id),
     enabled: Boolean(scope && historyOpen),
+  });
+  const graphQuery = useQuery({
+    queryKey: ["graph", scope?.id],
+    queryFn: () => api.graph(scope!.id),
+    enabled: Boolean(scope && scope.depth === 0),
   });
   const intakeMutation = useMutation({
     mutationFn: () => api.intake(project!.id),
@@ -161,6 +171,23 @@ export function InspectorPanel({
     },
     onError: (error) => message.error(error.message),
   });
+  const isRootScope = scope?.depth === 0;
+  const layerOptions = (graphQuery.data?.nodes ?? [])
+    .filter((node) => isArchitectureLayerNode(node))
+    .map((node) => ({ value: node.node_key, label: node.label }));
+  const selectedRole = selectedNode ? getArchitectureRole(selectedNode) : undefined;
+  const setArchitectureRole = (role: "layer" | "module") => {
+    if (!selectedNode) return;
+    const nextDetails = { ...selectedNode.details, architecture_role: role };
+    updateNode({
+      details: nextDetails,
+      parent_node_id: role === "layer"
+        ? undefined
+        : selectedNode.parent_node_id
+          ?? layerOptions.find((option) => option.value !== selectedNode.node_key)?.value,
+      has_children: true,
+    });
+  };
 
   if (!project) {
     return (
@@ -259,6 +286,32 @@ export function InspectorPanel({
             options={nodeKinds}
             onChange={(kind) => updateNode({ kind })}
           />
+          {isRootScope && selectedRole && (
+            <>
+              <label>架构角色</label>
+              <Select
+                value={selectedRole}
+                options={[
+                  { value: "layer", label: architectureRoleLabels.layer },
+                  { value: "module", label: architectureRoleLabels.module },
+                ]}
+                onChange={setArchitectureRole}
+              />
+              {selectedRole === "module" && (
+                <>
+                  <label>所属层</label>
+                  <Select
+                    value={selectedNode.parent_node_id}
+                    options={layerOptions.filter(
+                      (option) => option.value !== selectedNode.node_key,
+                    )}
+                    placeholder="选择模块所属架构层"
+                    onChange={(parent_node_id) => updateNode({ parent_node_id })}
+                  />
+                </>
+              )}
+            </>
+          )}
           <label>职责说明</label>
           <Input.TextArea
             rows={5}
@@ -273,8 +326,10 @@ export function InspectorPanel({
               {selectedNode.has_children ? "是" : "尚未标记"}
             </Descriptions.Item>
             {scope.depth === 0 && (
-              <Descriptions.Item label="架构层">
-                {architectureLayerLabels[getArchitectureLayer(selectedNode)]}
+              <Descriptions.Item label="架构层级">
+                {selectedRole === "layer"
+                  ? architectureRoleLabels.layer
+                  : architectureLayerLabels[getArchitectureLayer(selectedNode)]}
               </Descriptions.Item>
             )}
           </Descriptions>

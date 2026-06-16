@@ -65,12 +65,19 @@ export type ArchitectureLayer =
   | "data"
   | "external";
 
+export type ArchitectureRole = "layer" | "module";
+
 export const architectureLayerLabels: Record<ArchitectureLayer, string> = {
   client: "客户端 / 前端",
   gateway: "接口边界",
   backend: "服务端",
   data: "数据层",
   external: "外部依赖",
+};
+
+export const architectureRoleLabels: Record<ArchitectureRole, string> = {
+  layer: "架构层",
+  module: "组件 / 功能模块",
 };
 
 export function localizeRevisionReason(reason: string): string {
