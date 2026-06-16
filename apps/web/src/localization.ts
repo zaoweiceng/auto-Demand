@@ -23,6 +23,7 @@ export const jobKindLabels: Record<string, string> = {
   intake: "需求细化",
   implementation: "组件实现",
   design: "架构设计",
+  operation: "操作记录",
 };
 
 const taskMessageLabels: Record<string, string> = {

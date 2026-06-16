@@ -142,4 +142,16 @@ export const api = {
     }),
   jobs: (projectId?: string) =>
     request<Job[]>(`/jobs${projectId ? `?project_id=${projectId}` : ""}`),
+  logOperation: (payload: {
+    project_id?: string;
+    kind?: string;
+    status?: Job["status"];
+    message: string;
+    error?: string;
+    result?: unknown;
+  }) =>
+    request<Job>("/jobs/log", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

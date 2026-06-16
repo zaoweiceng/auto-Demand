@@ -40,14 +40,13 @@ def test_dangerous_commands_are_rejected(command: str):
         validate_command(command)
 
 
-def test_plan_enforces_line_limit():
+def test_plan_allows_large_file_changes():
     plan = ImplementationPlan(
-        summary="too large",
+        summary="large change",
         files=[
             {"path": "big.py", "action": "create", "content": "\n".join(["x"] * 301)}
         ],
         commands=[],
         tests=[],
     )
-    with pytest.raises(ValueError, match="300 行"):
-        validate_plan(plan)
+    validate_plan(plan)

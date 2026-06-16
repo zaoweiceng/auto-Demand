@@ -15,6 +15,7 @@ import { ProjectSidebar } from "./components/ProjectSidebar";
 import { SettingsModal } from "./components/SettingsModal";
 import { TaskLog } from "./components/TaskLog";
 import { useEventStream } from "./hooks/useEventStream";
+import { recordOperation } from "./operationLog";
 import { useWorkspaceStore } from "./store";
 
 export default function App() {
@@ -107,7 +108,14 @@ export default function App() {
                   <button
                     className="breadcrumb-button"
                     type="button"
-                    onClick={() => setScope(item.id)}
+                    onClick={() => {
+                      setScope(item.id);
+                      recordOperation({
+                        projectId: selectedProjectId,
+                        message: `已通过面包屑切换到设计层级：${item.name}`,
+                        result: { scope_id: item.id },
+                      });
+                    }}
                   >
                     {item.name}
                   </button>

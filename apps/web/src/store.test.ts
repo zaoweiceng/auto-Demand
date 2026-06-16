@@ -72,4 +72,20 @@ describe("workspace store", () => {
     expect(useWorkspaceStore.getState().jobs).toHaveLength(1);
     expect(useWorkspaceStore.getState().jobs[0].status).toBe("completed");
   });
+
+  it("keeps operation records in the task list", () => {
+    useWorkspaceStore.getState().upsertJob({
+      id: "operation",
+      project_id: "project-id",
+      kind: "operation",
+      status: "completed",
+      progress: 100,
+      message: "画布设计已保存",
+    });
+
+    expect(useWorkspaceStore.getState().jobs[0]).toMatchObject({
+      kind: "operation",
+      message: "画布设计已保存",
+    });
+  });
 });

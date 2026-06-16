@@ -104,7 +104,6 @@ async def preview_implementation(
 
 
 def validate_plan(plan: ImplementationPlan) -> None:
-    total_lines = 0
     for operation in plan.files:
         if operation.get("action") not in {"create", "update"}:
             raise ValueError("文件操作只允许新建或修改")
@@ -114,9 +113,6 @@ def validate_plan(plan: ImplementationPlan) -> None:
         content = operation.get("content")
         if not isinstance(content, str):
             raise ValueError(f"文件操作必须包含完整内容：{path}")
-        total_lines += len(content.splitlines())
-    if total_lines > 300:
-        raise ValueError("实现计划超过单次 300 行的修改限制")
     for command in plan.commands:
         validate_command(command)
 

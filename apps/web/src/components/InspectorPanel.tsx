@@ -32,6 +32,7 @@ import {
   localizeFileAction,
   localizeRevisionReason,
 } from "../localization";
+import { recordOperation } from "../operationLog";
 import { useWorkspaceStore } from "../store";
 import type {
   DesignScope,
@@ -101,9 +102,24 @@ export function InspectorPanel({
     onSuccess: (job) => {
       if (job.status === "failed") message.error(job.error || "需求细化失败");
       else message.success("项目简报与计划已生成");
+      recordOperation({
+        projectId: project?.id,
+        status: job.status === "failed" ? "failed" : "completed",
+        message: job.status === "failed" ? "需求细化失败" : "项目简报与计划已生成",
+        error: job.error,
+        result: { job_id: job.id },
+      });
       void queryClient.invalidateQueries({ queryKey: ["intake", project?.id] });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: project?.id,
+        status: "failed",
+        message: "需求细化请求失败",
+        error: error.message,
+      });
+    },
   });
   const rootMutation = useMutation({
     mutationFn: () => api.generateRoot(project!.id),
@@ -111,8 +127,21 @@ export function InspectorPanel({
       setScope(created.id);
       void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
       message.success("顶层架构已生成");
+      recordOperation({
+        projectId: project?.id,
+        message: "顶层架构已生成",
+        result: { scope_id: created.id },
+      });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: project?.id,
+        status: "failed",
+        message: "生成顶层架构失败",
+        error: error.message,
+      });
+    },
   });
   const approveMutation = useMutation({
     mutationFn: () => api.approveScope(scope!.id),
@@ -120,14 +149,44 @@ export function InspectorPanel({
       message.success("当前设计已确认");
       void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
       void queryClient.invalidateQueries({ queryKey: ["graph", scope?.id] });
+      recordOperation({
+        projectId: project?.id,
+        message: "当前设计已确认",
+        result: { scope_id: scope?.id },
+      });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: project?.id,
+        status: "failed",
+        message: "确认当前设计失败",
+        error: error.message,
+        result: { scope_id: scope?.id },
+      });
+    },
   });
   const redesignMutation = useMutation({
     mutationFn: (requestedInstruction?: string) =>
       api.redesign(scope!.id, requestedInstruction ?? instruction),
-    onSuccess: setPreview,
-    onError: (error) => message.error(error.message),
+    onSuccess: (previewResult) => {
+      setPreview(previewResult);
+      recordOperation({
+        projectId: project?.id,
+        message: "已生成自然语言变更预览",
+        result: { scope_id: scope?.id, nodes: previewResult.nodes.length },
+      });
+    },
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: project?.id,
+        status: "failed",
+        message: "生成自然语言变更预览失败",
+        error: error.message,
+        result: { scope_id: scope?.id },
+      });
+    },
   });
   const applyPreviewMutation = useMutation({
     mutationFn: () =>
@@ -142,13 +201,43 @@ export function InspectorPanel({
       void queryClient.invalidateQueries({ queryKey: ["graph", scope?.id] });
       void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
       message.success("重设计已应用，受影响的子设计已标记过期");
+      recordOperation({
+        projectId: project?.id,
+        message: "自然语言重设计已应用",
+        result: { scope_id: scope?.id },
+      });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: project?.id,
+        status: "failed",
+        message: "应用自然语言重设计失败",
+        error: error.message,
+        result: { scope_id: scope?.id },
+      });
+    },
   });
   const implementationMutation = useMutation({
     mutationFn: () => api.previewImplementation(scope!.id),
-    onSuccess: setImplementation,
-    onError: (error) => message.error(error.message),
+    onSuccess: (run) => {
+      setImplementation(run);
+      recordOperation({
+        projectId: project?.id,
+        message: "组件实现计划已生成",
+        result: { scope_id: scope?.id, run_id: run.id },
+      });
+    },
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: project?.id,
+        status: "failed",
+        message: "生成组件实现计划失败",
+        error: error.message,
+        result: { scope_id: scope?.id },
+      });
+    },
   });
   const approveImplementation = useMutation({
     mutationFn: () => api.approveImplementation(implementation!.id),
@@ -156,8 +245,22 @@ export function InspectorPanel({
       message.success("实现任务已启动");
       setImplementation(undefined);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      recordOperation({
+        projectId: project?.id,
+        message: "组件实现任务已批准启动",
+        result: { scope_id: scope?.id },
+      });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: project?.id,
+        status: "failed",
+        message: "批准组件实现失败",
+        error: error.message,
+        result: { scope_id: scope?.id },
+      });
+    },
   });
   const restoreMutation = useMutation({
     mutationFn: (revisionId: string) =>
@@ -168,8 +271,22 @@ export function InspectorPanel({
       void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
       void queryClient.invalidateQueries({ queryKey: ["revisions", scope?.id] });
       message.success("历史版本已恢复为新的待确认版本");
+      recordOperation({
+        projectId: project?.id,
+        message: "已恢复设计历史版本",
+        result: { scope_id: scope?.id },
+      });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: project?.id,
+        status: "failed",
+        message: "恢复设计历史版本失败",
+        error: error.message,
+        result: { scope_id: scope?.id },
+      });
+    },
   });
   const isRootScope = scope?.depth === 0;
   const layerOptions = (graphQuery.data?.nodes ?? [])

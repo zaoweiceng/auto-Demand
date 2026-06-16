@@ -3,6 +3,7 @@ import { Alert, App, Checkbox, Form, Input, Modal, Radio } from "antd";
 import { useEffect } from "react";
 
 import { api } from "../api";
+import { recordOperation } from "../operationLog";
 import { useWorkspaceStore } from "../store";
 
 interface Values {
@@ -30,12 +31,25 @@ export function NewProjectModal({ open, defaultRoot, onClose }: Props) {
     mutationFn: (values: Values) => api.createProject(values),
     onSuccess: (project) => {
       message.success("项目已创建");
+      recordOperation({
+        projectId: project.id,
+        message: project.kind === "existing" ? "已导入项目" : "已创建项目",
+        result: { project_id: project.id, name: project.name, path: project.path },
+      });
       setProject(project.id);
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       form.resetFields();
       onClose();
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: null,
+        status: "failed",
+        message: "创建或导入项目失败",
+        error: error.message,
+      });
+    },
   });
 
   useEffect(() => {

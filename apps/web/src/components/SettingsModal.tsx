@@ -3,6 +3,7 @@ import { Alert, App, Form, Input, Modal, Tabs } from "antd";
 import { useEffect } from "react";
 
 import { api } from "../api";
+import { recordOperation } from "../operationLog";
 import type { AppSettings, Provider } from "../types";
 
 interface Props {
@@ -22,9 +23,18 @@ export function SettingsModal({ open, settings, provider, onClose }: Props) {
       api.saveSettings(values.default_projects_root),
     onSuccess: () => {
       message.success("系统配置已保存");
+      recordOperation({ projectId: null, message: "系统项目目录配置已保存" });
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: null,
+        status: "failed",
+        message: "系统项目目录配置保存失败",
+        error: error.message,
+      });
+    },
   });
   const providerMutation = useMutation({
     mutationFn: (values: {
@@ -35,10 +45,19 @@ export function SettingsModal({ open, settings, provider, onClose }: Props) {
     }) => api.saveProvider({ ...values, id: provider?.id }),
     onSuccess: () => {
       message.success("模型配置已保存");
+      recordOperation({ projectId: null, message: "大模型配置已保存" });
       void queryClient.invalidateQueries({ queryKey: ["providers"] });
       providerForm.setFieldValue("api_key", "");
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        projectId: null,
+        status: "failed",
+        message: "大模型配置保存失败",
+        error: error.message,
+      });
+    },
   });
 
   useEffect(() => {

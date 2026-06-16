@@ -202,6 +202,15 @@ class JobRead(ORMModel):
     updated_at: datetime
 
 
+class OperationLogWrite(BaseModel):
+    project_id: str | None = None
+    kind: str = "operation"
+    status: JobStatus = JobStatus.completed
+    message: str = Field(min_length=1, max_length=500)
+    error: str | None = None
+    result: Any | None = None
+
+
 class ImplementationPlan(BaseModel):
     summary: str
     files: list[dict[str, Any]]

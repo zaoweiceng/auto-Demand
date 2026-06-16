@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.events import event_bus
 from app.models import (
     DesignScope,
     ImplementationRun,
@@ -17,6 +18,7 @@ from app.schemas import (
     ImplementationPreviewRequest,
     ImplementationRunRead,
     JobRead,
+    OperationLogWrite,
 )
 from app.services.implementation import execute_implementation, preview_implementation
 
@@ -99,6 +101,30 @@ def list_jobs(
     if project_id:
         statement = statement.where(Job.project_id == project_id)
     return list(db.scalars(statement).all())
+
+
+@router.post("/jobs/log", response_model=JobRead)
+async def create_operation_log(
+    payload: OperationLogWrite,
+    db: Session = Depends(get_db),
+) -> Job:
+    if payload.project_id and not db.get(Project, payload.project_id):
+        raise HTTPException(404, "未找到项目")
+    job = Job(
+        project_id=payload.project_id,
+        kind=payload.kind,
+        status=payload.status,
+        progress=100 if payload.status == JobStatus.completed else 0,
+        message=payload.message,
+        error=payload.error,
+        result=payload.result,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    serialized = JobRead.model_validate(job).model_dump(mode="json")
+    await event_bus.publish({"type": "job.updated", "job": serialized})
+    return job
 
 
 @router.post("/jobs/{job_id}/cancel", response_model=JobRead)

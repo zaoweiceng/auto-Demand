@@ -6,6 +6,7 @@ import {
 } from "@ant-design/icons";
 import { Badge, Button, Empty, Tooltip } from "antd";
 
+import { recordOperation } from "../operationLog";
 import { useWorkspaceStore } from "../store";
 import type { DesignScope, Project } from "../types";
 
@@ -68,7 +69,13 @@ export function ProjectSidebar({
               className={`project-item ${
                 selectedProjectId === project.id ? "is-active" : ""
               }`}
-              onClick={() => setProject(project.id)}
+              onClick={() => {
+                setProject(project.id);
+                recordOperation({
+                  projectId: project.id,
+                  message: `已切换到项目：${project.name}`,
+                });
+              }}
             >
               <FolderOpenOutlined />
               <span>
@@ -94,7 +101,14 @@ export function ProjectSidebar({
                   selectedScopeId === scope.id ? "is-active" : ""
                 }`}
                 style={{ paddingLeft: 14 + scope.depth * 16 }}
-                onClick={() => setScope(scope.id)}
+                onClick={() => {
+                  setScope(scope.id);
+                  recordOperation({
+                    projectId: selectedProjectId,
+                    message: `已切换到设计层级：${scope.name}`,
+                    result: { scope_id: scope.id, revision: scope.revision },
+                  });
+                }}
               >
                 <Badge color={statusColors[scope.status]} />
                 <span title={scope.name}>{scope.name}</span>
@@ -114,4 +128,3 @@ export function ProjectSidebar({
     </aside>
   );
 }
-

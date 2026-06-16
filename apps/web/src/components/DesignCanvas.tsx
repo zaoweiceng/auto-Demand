@@ -27,6 +27,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api";
 import { designStatusLabels } from "../localization";
+import { recordOperation } from "../operationLog";
 import { useWorkspaceStore } from "../store";
 import type { DesignNode, DesignScope, ScopeGraph } from "../types";
 import {
@@ -281,6 +282,10 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
           },
         ]);
         setNode(clone);
+        recordOperation({
+          message: `已粘贴节点副本：${clone.label}`,
+          result: { scope_id: scopeId, node_key: clone.node_key },
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -320,10 +325,22 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
     },
     onSuccess: () => {
       message.success("设计已保存，待重新确认");
+      recordOperation({
+        message: "画布设计已保存",
+        result: { scope_id: scopeId },
+      });
       void queryClient.invalidateQueries({ queryKey: ["graph", scopeId] });
       void queryClient.invalidateQueries({ queryKey: ["scopes"] });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        status: "failed",
+        message: "画布设计保存失败",
+        error: error.message,
+        result: { scope_id: scopeId },
+      });
+    },
   });
 
   const childMutation = useMutation({
@@ -341,8 +358,19 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
       else if (!useWorkspaceStore.getState().expandedNodeKeys.has(variables.node.id)) {
         toggleExpanded(variables.node.id);
       }
+      recordOperation({
+        message: `已生成子级设计：${variables.node.label}`,
+        result: { scope_id: scope.id, source_node_key: variables.node.node_key },
+      });
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+      recordOperation({
+        status: "failed",
+        message: "生成子级设计失败",
+        error: error.message,
+      });
+    },
   });
 
   const findChild = (node: DesignNode) =>
@@ -353,7 +381,13 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
 
   const openChild: NodeMouseHandler<SemanticFlowNode> = (_, node) => {
     const child = findChild(node.data.designNode);
-    if (child) setScope(child.id);
+    if (child) {
+      setScope(child.id);
+      recordOperation({
+        message: `已进入子级设计：${node.data.designNode.label}`,
+        result: { scope_id: child.id, source_node_key: node.data.designNode.node_key },
+      });
+    }
     else
       childMutation.mutate({
         node: node.data.designNode,
@@ -365,7 +399,13 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   const expandSelected = () => {
     if (!selectedNode) return;
     const child = findChild(selectedNode);
-    if (child) toggleExpanded(selectedNode.id);
+    if (child) {
+      toggleExpanded(selectedNode.id);
+      recordOperation({
+        message: `已切换原地展开：${selectedNode.label}`,
+        result: { scope_id: child.id, node_key: selectedNode.node_key },
+      });
+    }
     else
       childMutation.mutate({
         node: selectedNode,
@@ -377,10 +417,15 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   const onConnect = (connection: Connection) => {
     if (isRootScope) {
       message.info("顶层架构图只表达分层和模块归属，不需要连线");
+      recordOperation({ message: "已拦截顶层架构连线操作" });
       return;
     }
     remember();
     setEdges((current) => addEdge({ ...connection, type: "smoothstep" }, current));
+    recordOperation({
+      message: "已新增节点关系线",
+      result: { scope_id: scopeId, source: connection.source, target: connection.target },
+    });
   };
 
   const addNode = () => {
@@ -436,6 +481,10 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
       },
     ]);
     setNode(designNode);
+    recordOperation({
+      message: `已新增${createModule ? "模块" : isRootScope ? "架构层" : "组件"}：${designNode.label}`,
+      result: { scope_id: scopeId, node_key: designNode.node_key },
+    });
   };
 
   const deleteSelected = () => {
@@ -455,6 +504,10 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
       ),
     );
     setNode(undefined);
+    recordOperation({
+      message: `已删除节点：${selectedNode.label}`,
+      result: { scope_id: scopeId, node_key: selectedNode.node_key },
+    });
   };
 
   if (!scopeId) {
@@ -495,6 +548,10 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
                 if (previous) {
                   setNodes(previous.nodes);
                   setEdges(previous.edges);
+                  recordOperation({
+                    message: "已撤销上一步画布操作",
+                    result: { scope_id: scopeId },
+                  });
                 }
               }}
             />
@@ -509,6 +566,10 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
                     ? layoutArchitecture(current)
                     : layoutGraph(current, edges),
                 );
+                recordOperation({
+                  message: "已执行画布自动布局",
+                  result: { scope_id: scopeId },
+                });
               }}
             />
           </Tooltip>

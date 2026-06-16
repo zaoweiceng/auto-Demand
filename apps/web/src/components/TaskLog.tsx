@@ -16,7 +16,7 @@ export function TaskLog({ jobs, open }: Props) {
       {jobs.length === 0 ? (
         <div className="task-log__empty">任务日志会显示在这里</div>
       ) : (
-        jobs.slice(0, 8).map((job) => (
+        jobs.map((job) => (
           <article key={job.id} className="task-row">
             <span className="task-row__icon">
               {job.status === "completed" ? (
