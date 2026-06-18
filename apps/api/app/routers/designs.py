@@ -144,7 +144,11 @@ async def approve(
             latest_technology(db, scope.project_id, require_approved=True)
         approved = approve_scope(db, scope, payload.note)
         if payload.recursive:
-            create_expansion(db, approved)
+            create_expansion(
+                db,
+                approved,
+                auto_approve_descendants=approved.depth > 0,
+            )
         return approved
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc

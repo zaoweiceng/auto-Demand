@@ -200,7 +200,25 @@ export interface SharedResource {
   id: string;
   project_id: string;
   stable_key: string;
-  category: "function" | "interface" | "api" | "type" | "variable" | "other";
+  category:
+    | "function"
+    | "interface"
+    | "api"
+    | "type"
+    | "variable"
+    | "external_api"
+    | "external_grpc"
+    | "external_graphql"
+    | "external_websocket"
+    | "external_webhook"
+    | "external_message_queue"
+    | "external_database"
+    | "external_cache"
+    | "external_object_storage"
+    | "external_file_transfer"
+    | "external_function"
+    | "external_sdk"
+    | "other";
   name: string;
   signature: string;
   description: string;
@@ -220,6 +238,7 @@ export interface DesignExpansion {
   status: JobStatus;
   max_depth: number;
   node_limit: number;
+  auto_approve_descendants: boolean;
   processed_nodes: number;
   generated_scopes: number;
   failed_branches: Array<Record<string, unknown>>;

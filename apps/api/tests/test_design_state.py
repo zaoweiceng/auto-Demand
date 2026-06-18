@@ -1,13 +1,15 @@
-from app.models import DesignNode, DesignScope, DesignStatus, Project
+from app.models import DesignNode, DesignScope, DesignStatus, Project, SharedResource
 from app.routers.projects import scope_display_metadata, unique_display_scopes
 from app.schemas import ArchitecturePayload, EdgePayload, NodePayload, ScopeGraphUpdate
 from app.services.design import (
+    approve_descendant_scopes,
     approve_scope,
     can_implement,
     canonical_child_source,
     inherit_contained_nodes,
     position_generated_nodes,
     replace_graph,
+    sync_shared_resources_from_scope,
     update_scope,
 )
 
@@ -113,6 +115,71 @@ def test_implementation_requires_recursive_approval(db):
     allowed, reason = can_implement(db, root)
     assert allowed
     assert reason == ""
+
+
+def test_non_root_confirmation_can_approve_all_descendants(db):
+    item = project(db)
+    branch = DesignScope(
+        project_id=item.id,
+        name="service",
+        depth=1,
+        status=DesignStatus.approved,
+    )
+    db.add(branch)
+    db.flush()
+    child = DesignScope(
+        project_id=item.id,
+        parent_scope_id=branch.id,
+        name="component",
+        depth=2,
+        status=DesignStatus.awaiting_approval,
+    )
+    db.add(child)
+    db.flush()
+    grandchild = DesignScope(
+        project_id=item.id,
+        parent_scope_id=child.id,
+        name="function group",
+        depth=3,
+        status=DesignStatus.stale,
+    )
+    db.add(grandchild)
+    db.commit()
+
+    approved = approve_descendant_scopes(db, branch.id)
+
+    assert approved == 2
+    assert child.status == DesignStatus.approved
+    assert grandchild.status == DesignStatus.approved
+
+
+def test_shared_catalog_merges_same_design_resource_across_scopes(db):
+    item = project(db)
+    root = DesignScope(project_id=item.id, name="项目", depth=0)
+    child = DesignScope(project_id=item.id, name="客户端层", depth=1)
+    db.add_all([root, child])
+    db.flush()
+    for scope in (root, child):
+        scope.nodes.append(
+            DesignNode(
+                node_key="mobile_app",
+                kind="interface",
+                label="移动应用",
+                description="面向 iOS 和 Android 的客户端。",
+                details={},
+                position={"x": 0, "y": 0},
+            )
+        )
+    db.commit()
+
+    sync_shared_resources_from_scope(db, root)
+    sync_shared_resources_from_scope(db, child)
+    db.commit()
+
+    resources = db.query(SharedResource).all()
+    assert len(resources) == 1
+    assert resources[0].name == "移动应用"
+    assert set(resources[0].details["providers"]) == {"项目", "客户端层"}
 
 
 def test_graph_updates_preserve_node_identity(db):

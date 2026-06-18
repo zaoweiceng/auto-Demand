@@ -1,8 +1,9 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from app.schemas import ImplementationPlan
+from app.schemas import ImplementationPlan, SharedResourceWrite
 from app.services.implementation import validate_command, validate_plan
 from app.services.llm import ModelResponseError, extract_json
 from app.services.workspace import ensure_within
@@ -92,3 +93,80 @@ def test_plan_rejects_flat_root_source_structure():
 
     with pytest.raises(ValueError, match="项目根目录"):
         validate_plan(plan)
+
+
+def test_external_grpc_requires_complete_invocation_contract():
+    resource = SharedResourceWrite(
+        category="external_grpc",
+        name="计费服务",
+        details={
+            "location": "dns:///billing.example.com:443",
+            "grpc_service": "billing.v1.BillingService",
+            "grpc_method": "CalculateTotal",
+            "proto_contract": "rpc CalculateTotal(Request) returns (Response);",
+            "call_instructions": "创建 TLS Channel，设置 deadline，调用方法并处理状态码。",
+        },
+    )
+    assert resource.details["grpc_method"] == "CalculateTotal"
+
+    with pytest.raises(ValidationError, match="服务名和方法名"):
+        SharedResourceWrite(
+            category="external_grpc",
+            name="不完整服务",
+            details={
+                "location": "dns:///billing.example.com:443",
+                "proto_contract": "service BillingService {}",
+                "call_instructions": "调用服务。",
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    ("category", "details", "message"),
+    [
+        (
+            "external_message_queue",
+            {
+                "location": "kafka://broker:9092",
+                "call_instructions": "发布 JSON 消息。",
+            },
+            "Topic、Queue 或 Subject",
+        ),
+        (
+            "external_object_storage",
+            {
+                "location": "s3://",
+                "call_instructions": "使用 SDK 上传对象。",
+            },
+            "Bucket 或 Container",
+        ),
+        (
+            "external_sdk",
+            {
+                "location": "npm",
+                "call_instructions": "初始化客户端后调用。",
+            },
+            "SDK 包名",
+        ),
+    ],
+)
+def test_external_integrations_require_protocol_specific_contracts(
+    category: str,
+    details: dict,
+    message: str,
+):
+    with pytest.raises(ValidationError, match=message):
+        SharedResourceWrite(category=category, name="外部能力", details=details)
+
+
+def test_external_integration_rejects_plaintext_secret():
+    with pytest.raises(ValidationError, match="不要保存密码"):
+        SharedResourceWrite(
+            category="external_api",
+            name="订单接口",
+            details={
+                "location": "https://api.example.com/orders",
+                "call_instructions": "发送 POST 请求。",
+                "api_key": "plain-secret",
+            },
+        )

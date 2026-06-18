@@ -9,7 +9,13 @@ import {
 } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Breadcrumb, Button, Tooltip } from "antd";
-import { useEffect, useMemo, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 
 import { api } from "./api";
 import { DesignCanvas } from "./components/DesignCanvas";
@@ -24,6 +30,14 @@ import { TaskLog } from "./components/TaskLog";
 import { useEventStream } from "./hooks/useEventStream";
 import { recordOperation } from "./operationLog";
 import { useWorkspaceStore } from "./store";
+import {
+  clampPanelSize,
+  loadPanelSize,
+  savePanelSize,
+  type PanelSizeKey,
+} from "./utils/panelSizing";
+
+type WorkspaceStyle = CSSProperties & Record<`--${string}`, string>;
 
 export default function App() {
   useEventStream();
@@ -34,6 +48,11 @@ export default function App() {
     "execution" | "queue" | "tasks" | "runtime"
   >();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(() => loadPanelSize("sidebar"));
+  const [inspectorWidth, setInspectorWidth] = useState(() =>
+    loadPanelSize("inspector"),
+  );
+  const [bottomHeight, setBottomHeight] = useState(() => loadPanelSize("bottom"));
   const selectedProjectId = useWorkspaceStore((state) => state.selectedProjectId);
   const selectedScopeId = useWorkspaceStore((state) => state.selectedScopeId);
   const jobs = useWorkspaceStore((state) => state.jobs);
@@ -217,12 +236,100 @@ export default function App() {
       });
     },
   });
+  const resizePanel = (
+    key: PanelSizeKey,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) => {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const initial =
+      key === "sidebar"
+        ? sidebarWidth
+        : key === "inspector"
+          ? inspectorWidth
+          : bottomHeight;
+    const cursor = key === "bottom" ? "row-resize" : "col-resize";
+    document.body.classList.add("is-resizing-panel");
+    document.body.style.cursor = cursor;
+    const update = (moveEvent: PointerEvent) => {
+      const delta =
+        key === "sidebar"
+          ? moveEvent.clientX - startX
+          : key === "inspector"
+            ? startX - moveEvent.clientX
+            : startY - moveEvent.clientY;
+      const requested = clampPanelSize(key, initial + delta);
+      const canvasMinimumWidth = 420;
+      const next =
+        key === "sidebar"
+          ? clampPanelSize(
+              key,
+              Math.min(
+                requested,
+                window.innerWidth - inspectorWidth - canvasMinimumWidth,
+              ),
+            )
+          : key === "inspector"
+            ? clampPanelSize(
+                key,
+                Math.min(
+                  requested,
+                  window.innerWidth -
+                    (sidebarCollapsed ? 0 : sidebarWidth) -
+                    canvasMinimumWidth,
+                ),
+              )
+            : clampPanelSize(
+                key,
+                Math.min(requested, window.innerHeight - 260),
+              );
+      if (key === "sidebar") setSidebarWidth(next);
+      else if (key === "inspector") setInspectorWidth(next);
+      else setBottomHeight(next);
+    };
+    const finish = () => {
+      document.body.classList.remove("is-resizing-panel");
+      document.body.style.cursor = "";
+      window.removeEventListener("pointermove", update);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+    window.addEventListener("pointermove", update);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  };
+  const resizeWithKeyboard = (
+    key: PanelSizeKey,
+    direction: -1 | 1,
+  ) => {
+    const step = 16 * direction;
+    if (key === "sidebar") setSidebarWidth((value) => clampPanelSize(key, value + step));
+    else if (key === "inspector") {
+      setInspectorWidth((value) => clampPanelSize(key, value + step));
+    } else {
+      setBottomHeight((value) => clampPanelSize(key, value + step));
+    }
+  };
+
+  useEffect(() => savePanelSize("sidebar", sidebarWidth), [sidebarWidth]);
+  useEffect(() => savePanelSize("inspector", inspectorWidth), [inspectorWidth]);
+  useEffect(() => savePanelSize("bottom", bottomHeight), [bottomHeight]);
+
+  const workspaceStyle: WorkspaceStyle = {
+    "--sidebar-width": `${sidebarWidth}px`,
+    "--inspector-width": `${inspectorWidth}px`,
+    "--bottom-height": `${bottomHeight}px`,
+    "--visible-sidebar-width": sidebarCollapsed ? "0px" : `${sidebarWidth}px`,
+    "--visible-bottom-height": bottomOpen ? `${bottomHeight}px` : "0px",
+  };
 
   return (
     <div
       className={`workspace ${bottomOpen ? "workspace--with-log" : ""} ${
         sidebarCollapsed ? "workspace--sidebar-collapsed" : ""
       }`}
+      style={workspaceStyle}
     >
       <ProjectSidebar
         projects={projects}
@@ -337,9 +444,48 @@ export default function App() {
         }}
         onSettings={() => setSettingsOpen(true)}
       />
+      {!sidebarCollapsed && (
+        <div
+          className="panel-resizer panel-resizer--sidebar"
+          role="separator"
+          aria-label="调整左侧项目面板宽度"
+          aria-orientation="vertical"
+          tabIndex={0}
+          onPointerDown={(event) => resizePanel("sidebar", event)}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowLeft") resizeWithKeyboard("sidebar", -1);
+            if (event.key === "ArrowRight") resizeWithKeyboard("sidebar", 1);
+          }}
+        />
+      )}
+      <div
+        className="panel-resizer panel-resizer--inspector"
+        role="separator"
+        aria-label="调整右侧属性面板宽度"
+        aria-orientation="vertical"
+        tabIndex={0}
+        onPointerDown={(event) => resizePanel("inspector", event)}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowLeft") resizeWithKeyboard("inspector", 1);
+          if (event.key === "ArrowRight") resizeWithKeyboard("inspector", -1);
+        }}
+      />
       {bottomOpen && (
-        <section className="bottom-workbench">
-          <div className="bottom-workbench__tabs">
+        <>
+          <div
+            className="panel-resizer panel-resizer--bottom"
+            role="separator"
+            aria-label="调整底部工作台高度"
+            aria-orientation="horizontal"
+            tabIndex={0}
+            onPointerDown={(event) => resizePanel("bottom", event)}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowUp") resizeWithKeyboard("bottom", 1);
+              if (event.key === "ArrowDown") resizeWithKeyboard("bottom", -1);
+            }}
+          />
+          <section className="bottom-workbench">
+            <div className="bottom-workbench__tabs">
             {[
               ["execution", "执行"],
               ["queue", `队列 ${queueCount}`],
@@ -362,8 +508,8 @@ export default function App() {
             >
               ×
             </button>
-          </div>
-          <div className="bottom-workbench__content">
+            </div>
+            <div className="bottom-workbench__content">
             {activeBottomTab === "execution" && (
               <ExecutionPanel
                 jobs={jobs}
@@ -395,8 +541,9 @@ export default function App() {
             {activeBottomTab === "runtime" && (
               <RuntimePanel projectId={selectedProjectId} />
             )}
-          </div>
-        </section>
+            </div>
+          </section>
+        </>
       )}
       <NewProjectModal
         open={projectModalOpen}

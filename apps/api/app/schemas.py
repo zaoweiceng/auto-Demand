@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
 from app.models import DesignStatus, JobStatus
 
@@ -278,7 +278,26 @@ class ImplementationQueueUpdate(BaseModel):
 
 class SharedResourceWrite(BaseModel):
     stable_key: str | None = None
-    category: Literal["function", "interface", "api", "type", "variable", "other"]
+    category: Literal[
+        "function",
+        "interface",
+        "api",
+        "type",
+        "variable",
+        "external_api",
+        "external_grpc",
+        "external_graphql",
+        "external_websocket",
+        "external_webhook",
+        "external_message_queue",
+        "external_database",
+        "external_cache",
+        "external_object_storage",
+        "external_file_transfer",
+        "external_function",
+        "external_sdk",
+        "other",
+    ]
     name: str = Field(min_length=1, max_length=250)
     signature: str = ""
     description: str = ""
@@ -286,6 +305,79 @@ class SharedResourceWrite(BaseModel):
     source: str = "manual"
     implementation_status: Literal["planned", "implemented"] = "planned"
     details: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_external_invocation(self) -> "SharedResourceWrite":
+        if not self.category.startswith("external_"):
+            return self
+        location = str(self.details.get("location", "")).strip()
+        call_instructions = str(self.details.get("call_instructions", "")).strip()
+        if not location:
+            raise ValueError("外部能力必须提供入口地址、连接引用或模块位置")
+        if not call_instructions:
+            raise ValueError("外部能力必须提供明确的调用方式")
+        if self.category == "external_grpc":
+            grpc_service = str(self.details.get("grpc_service", "")).strip()
+            grpc_method = str(self.details.get("grpc_method", "")).strip()
+            proto_contract = str(self.details.get("proto_contract", "")).strip()
+            if not grpc_service or not grpc_method:
+                raise ValueError("外部 gRPC 必须提供服务名和方法名")
+            if not proto_contract:
+                raise ValueError("外部 gRPC 必须提供 Proto 契约或其明确引用")
+        required_fields = {
+            "external_graphql": {
+                "graphql_operation": "GraphQL 操作或文档",
+            },
+            "external_websocket": {
+                "message_contract": "消息结构",
+            },
+            "external_webhook": {
+                "event_direction": "事件方向",
+                "message_contract": "事件负载结构",
+            },
+            "external_message_queue": {
+                "destination": "Topic、Queue 或 Subject",
+                "message_contract": "消息结构",
+            },
+            "external_database": {
+                "structure": "数据库、表或字段结构",
+            },
+            "external_cache": {
+                "key_pattern": "Key 命名规则",
+                "data_contract": "缓存数据结构",
+            },
+            "external_object_storage": {
+                "container": "Bucket 或 Container",
+                "key_pattern": "对象键规则",
+            },
+            "external_file_transfer": {
+                "path_pattern": "远端路径或文件命名规则",
+                "file_contract": "文件格式与结构",
+            },
+            "external_function": {
+                "function_runtime": "函数运行环境",
+            },
+            "external_sdk": {
+                "package_name": "SDK 包名",
+                "initialization": "初始化方式",
+            },
+        }
+        missing = [
+            label
+            for field, label in required_fields.get(self.category, {}).items()
+            if not str(self.details.get(field, "")).strip()
+        ]
+        if missing:
+            raise ValueError(f"该外部能力还需要提供：{'、'.join(missing)}")
+        forbidden = {"password", "api_key", "access_token", "secret", "credential"}
+        exposed = [
+            key
+            for key, value in self.details.items()
+            if key.lower() in forbidden and str(value).strip()
+        ]
+        if exposed:
+            raise ValueError("请使用凭据引用字段，不要保存密码、Token 或 API Key 明文")
+        return self
 
 
 class SharedResourceRead(ORMModel):
@@ -312,11 +404,17 @@ class DesignExpansionRead(ORMModel):
     status: JobStatus
     max_depth: int
     node_limit: int
+    auto_approve_descendants: bool
     processed_nodes: int
     generated_scopes: int
     failed_branches: list[dict[str, Any]]
     created_at: datetime
     updated_at: datetime
+
+
+class DesignExpansionRetryRequest(BaseModel):
+    max_depth: int | None = Field(default=None, ge=1, le=128)
+    node_limit: int | None = Field(default=None, ge=10, le=5000)
 
 
 class StartupConfigWrite(BaseModel):

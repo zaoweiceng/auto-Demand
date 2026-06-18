@@ -39,6 +39,11 @@ from app.services.prompts import (
     REDESIGN_PROMPT,
     TECHNOLOGY_PROMPT,
 )
+from app.services.shared_catalog import (
+    consolidate_shared_resources,
+    find_shared_resource,
+    shared_stable_key,
+)
 
 
 def active_provider(db: Session) -> ProviderConfig:
@@ -160,7 +165,9 @@ def shared_context(db: Session, project_id: str) -> list[dict[str, Any]]:
             "signature": item.signature,
             "description": item.description,
             "provider": item.provider,
+            "source": item.source,
             "implementation_status": item.implementation_status,
+            "invocation": item.details if item.category.startswith("external_") else {},
         }
         for item in resources
     ]
@@ -569,7 +576,44 @@ def approve_scope(db: Session, scope: DesignScope, note: str = "") -> DesignScop
     return scope
 
 
+def approve_descendant_scopes(
+    db: Session,
+    root_scope_id: str,
+    note: str = "父级设计确认后自动递归确认",
+) -> int:
+    descendants: list[DesignScope] = []
+    queue = deque([root_scope_id])
+    while queue:
+        parent_id = queue.popleft()
+        children = list(
+            db.scalars(
+                select(DesignScope).where(DesignScope.parent_scope_id == parent_id)
+            ).all()
+        )
+        descendants.extend(children)
+        queue.extend(child.id for child in children)
+
+    approved_count = 0
+    for scope in sorted(descendants, key=lambda item: item.depth, reverse=True):
+        if scope.status in {DesignStatus.approved, DesignStatus.implemented}:
+            continue
+        if scope.status not in {
+            DesignStatus.awaiting_approval,
+            DesignStatus.draft,
+            DesignStatus.failed,
+            DesignStatus.stale,
+        }:
+            continue
+        scope.status = DesignStatus.approved
+        db.add(Approval(scope_id=scope.id, revision=scope.revision, note=note))
+        sync_shared_resources_from_scope(db, scope)
+        approved_count += 1
+    db.commit()
+    return approved_count
+
+
 def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
+    resources = consolidate_shared_resources(db, scope.project_id)
     category_by_kind = {
         "function": "function",
         "interface": "interface",
@@ -582,14 +626,15 @@ def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
         if not category and not details.get("shared"):
             continue
         category = category or "other"
-        stable_key = f"design:{scope.id}:{node.node_key}"
-        item = db.scalar(
-            select(SharedResource).where(
-                SharedResource.project_id == scope.project_id,
-                SharedResource.stable_key == stable_key,
-            )
-        )
         signature = str(details.get("signature") or details.get("endpoint") or "")
+        stable_key = shared_stable_key(category, node.label, signature, details)
+        item = find_shared_resource(
+            resources,
+            category,
+            node.label,
+            signature,
+            details,
+        )
         if not item:
             item = SharedResource(
                 project_id=scope.project_id,
@@ -599,12 +644,17 @@ def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
                 source="design",
             )
             db.add(item)
+            resources.append(item)
         item.name = node.label
         item.signature = signature
         item.description = node.description
-        item.provider = scope.name
+        existing_providers = set((item.details or {}).get("providers", []))
+        if item.provider:
+            existing_providers.add(item.provider)
+        existing_providers.add(scope.name)
+        item.provider = item.provider or scope.name
         item.implementation_status = "planned"
-        item.details = details
+        item.details = details | {"providers": sorted(existing_providers)}
 
 
 def can_implement(db: Session, scope: DesignScope) -> tuple[bool, str]:

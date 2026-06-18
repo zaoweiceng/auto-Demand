@@ -30,12 +30,16 @@ textarea {
 }
 
 .workspace {
+  position: relative;
   display: grid;
   grid-template-areas:
     "sidebar topbar topbar"
     "sidebar canvas inspector"
     "sidebar log log";
-  grid-template-columns: 252px minmax(0, 1fr) 340px;
+  grid-template-columns:
+    var(--visible-sidebar-width, 252px)
+    minmax(0, 1fr)
+    var(--inspector-width, 340px);
   grid-template-rows: 60px minmax(0, 1fr) 0;
   width: 100vw;
   height: 100vh;
@@ -50,11 +54,79 @@ textarea {
 }
 
 .workspace--with-log {
-  grid-template-rows: 60px minmax(0, 1fr) 240px;
+  grid-template-rows: 60px minmax(0, 1fr) var(--bottom-height, 240px);
 }
 
 .workspace--sidebar-collapsed {
-  grid-template-columns: 0 minmax(0, 1fr) 340px;
+  grid-template-columns: 0 minmax(0, 1fr) var(--inspector-width, 340px);
+}
+
+.panel-resizer {
+  position: absolute;
+  z-index: 30;
+  touch-action: none;
+  outline: none;
+}
+
+.panel-resizer::after {
+  position: absolute;
+  content: "";
+  background: transparent;
+  transition: background 120ms ease;
+}
+
+.panel-resizer:hover::after,
+.panel-resizer:focus-visible::after,
+body.is-resizing-panel .panel-resizer::after {
+  background: #6366f1;
+}
+
+.panel-resizer--sidebar,
+.panel-resizer--inspector {
+  top: 60px;
+  bottom: var(--visible-bottom-height, 0px);
+  width: 8px;
+  cursor: col-resize;
+}
+
+.panel-resizer--sidebar {
+  left: calc(var(--visible-sidebar-width, 252px) - 4px);
+}
+
+.panel-resizer--inspector {
+  right: calc(var(--inspector-width, 340px) - 4px);
+}
+
+.panel-resizer--sidebar::after,
+.panel-resizer--inspector::after {
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+}
+
+.panel-resizer--bottom {
+  right: 0;
+  bottom: calc(var(--visible-bottom-height, 240px) - 4px);
+  left: var(--visible-sidebar-width, 252px);
+  height: 8px;
+  cursor: row-resize;
+}
+
+.panel-resizer--bottom::after {
+  top: 3px;
+  right: 0;
+  left: 0;
+  height: 2px;
+}
+
+body.is-resizing-panel,
+body.is-resizing-panel * {
+  user-select: none !important;
+}
+
+body.is-resizing-panel .workspace {
+  transition: none;
 }
 
 .project-sidebar {

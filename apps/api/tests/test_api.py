@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from app.db import SessionLocal
 from app.main import app
 from app.models import (
+    DesignExpansionRun,
     DesignNode,
     DesignScope,
     DesignStatus,
@@ -14,11 +15,14 @@ from app.models import (
     JobStatus,
     Project,
     RuntimeSession,
+    SharedResource,
     StartupConfig,
 )
 from app.routers.designs import child_generation_locks, generate_child_scope
 from app.routers.runtime import run_runtime
+from app.routers.workspace_features import create_expansion
 from app.schemas import GenerateScopeRequest
+from app.services.design import shared_context
 from app.services.implementation import _execute, execute_implementation
 from app.services.workspace import run_git
 
@@ -114,6 +118,84 @@ def test_project_technology_shared_catalog_and_startup_detection(tmp_path: Path)
         assert configs.json()[0]["command"] == "pnpm dev"
 
 
+def test_shared_endpoint_cleans_existing_semantic_duplicates(db, tmp_path: Path):
+    project = Project(
+        name="Duplicate Catalog",
+        slug="duplicate-catalog",
+        goal="Clean duplicate entries",
+        path=str(tmp_path),
+        scan_summary={"files": []},
+    )
+    db.add(project)
+    db.flush()
+    for scope_id, provider in (("root", "项目"), ("child", "客户端层")):
+        db.add(
+            SharedResource(
+                project_id=project.id,
+                stable_key=f"design:{scope_id}:admin_web",
+                category="interface",
+                name="管理后台",
+                signature="",
+                description="提供给管理员使用的 Web 界面。",
+                provider=provider,
+                source="design",
+                implementation_status="planned",
+            )
+        )
+    db.commit()
+
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/projects/{project.id}/shared")
+
+    assert response.status_code == 200, response.text
+    assert [item["name"] for item in response.json()] == ["管理后台"]
+    assert db.query(SharedResource).count() == 1
+
+
+def test_external_grpc_resource_is_available_as_project_constraint(db, tmp_path: Path):
+    project = Project(
+        name="gRPC Project",
+        slug="grpc-project",
+        goal="Call an external billing service",
+        path=str(tmp_path),
+        scan_summary={"files": []},
+    )
+    db.add(project)
+    db.commit()
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/projects/{project.id}/shared",
+            json={
+                "category": "external_grpc",
+                "name": "计费服务",
+                "description": "计算订单应付金额",
+                "provider": "Billing Platform",
+                "source": "manual",
+                "implementation_status": "implemented",
+                "details": {
+                    "protocol": "gRPC over HTTP/2 TLS",
+                    "location": "dns:///billing.example.com:443",
+                    "authentication": "Bearer metadata",
+                    "credential_ref": "BILLING_GRPC_TOKEN",
+                    "grpc_service": "billing.v1.BillingService",
+                    "grpc_method": "CalculateTotal",
+                    "call_type": "unary",
+                    "proto_contract": "rpc CalculateTotal(Request) returns (Response);",
+                    "input_example": '{"order_id":"order-1"}',
+                    "output_schema": '{"total":"decimal"}',
+                    "call_instructions": "创建 TLS Channel，附加凭据，设置 5 秒 deadline 后调用。",
+                },
+            },
+        )
+    assert response.status_code == 200, response.text
+
+    context = shared_context(db, project.id)
+    assert context[0]["category"] == "external_grpc"
+    assert context[0]["invocation"]["grpc_method"] == "CalculateTotal"
+    assert context[0]["invocation"]["credential_ref"] == "BILLING_GRPC_TOKEN"
+
+
 def test_runtime_session_captures_process_output(db, tmp_path: Path):
     project = Project(
         name="Runtime Project",
@@ -146,6 +228,100 @@ def test_runtime_session_captures_process_output(db, tmp_path: Path):
     assert session.status == JobStatus.completed
     assert session.exit_code == 0
     assert "runtime-ready" in session.log_text
+
+
+def test_failed_expansion_can_raise_limits_and_retry(monkeypatch, db, tmp_path: Path):
+    launched: list[str] = []
+    monkeypatch.setattr(
+        "app.routers.workspace_features.launch_expansion",
+        lambda run_id: launched.append(run_id),
+    )
+    project = Project(
+        name="Deep Project",
+        slug="deep-project",
+        goal="Design a deep architecture",
+        path=str(tmp_path),
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="项目",
+        status=DesignStatus.approved,
+    )
+    db.add(scope)
+    db.flush()
+    job = Job(
+        project_id=project.id,
+        kind="design_expansion",
+        status=JobStatus.failed,
+        progress=100,
+        message="递归设计完成，但有分支需要重试",
+        error="超过最大递归深度 6",
+    )
+    db.add(job)
+    db.flush()
+    run = DesignExpansionRun(
+        project_id=project.id,
+        root_scope_id=scope.id,
+        job_id=job.id,
+        status=JobStatus.failed,
+        max_depth=6,
+        node_limit=120,
+        failed_branches=[
+            {
+                "scope_id": scope.id,
+                "node_key": "deep_module",
+                "label": "深层模块",
+                "error": "超过最大递归深度 6",
+            }
+        ],
+    )
+    db.add(run)
+    db.commit()
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/expansions/{run.id}/retry",
+            json={"max_depth": 48, "node_limit": 2000},
+        )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["status"] == "queued"
+    assert payload["max_depth"] == 48
+    assert payload["node_limit"] == 2000
+    assert payload["failed_branches"] == []
+    assert launched == [run.id]
+
+
+def test_non_root_expansion_persists_auto_approval(monkeypatch, db, tmp_path: Path):
+    launched: list[str] = []
+    monkeypatch.setattr(
+        "app.routers.workspace_features.launch_expansion",
+        lambda run_id: launched.append(run_id),
+    )
+    project = Project(
+        name="Branch Project",
+        slug="branch-project",
+        goal="Confirm one branch",
+        path=str(tmp_path),
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="服务层",
+        depth=1,
+        status=DesignStatus.approved,
+    )
+    db.add(scope)
+    db.commit()
+
+    run = create_expansion(db, scope, auto_approve_descendants=True)
+
+    assert run.auto_approve_descendants is True
+    assert launched == [run.id]
 
 
 def test_operation_log_is_listed_with_jobs(tmp_path: Path):

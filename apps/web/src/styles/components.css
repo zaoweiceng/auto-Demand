@@ -234,6 +234,17 @@
   border-bottom: 1px solid #e2e8f0;
 }
 
+.expansion-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.expansion-status small {
+  color: #b45309;
+  line-height: 1.45;
+}
+
 .overview-editor {
   display: flex;
   flex-direction: column;
@@ -249,6 +260,18 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+.shared-resource-description {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.shared-resource-description small {
+  color: #64748b;
+  line-height: 1.5;
+  white-space: pre-wrap;
 }
 
 .technology-item {

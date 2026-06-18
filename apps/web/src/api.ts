@@ -218,8 +218,14 @@ export const api = {
     request<void>(`/shared/${resourceId}`, { method: "DELETE" }),
   expansions: (projectId: string) =>
     request<DesignExpansion[]>(`/projects/${projectId}/expansions`),
-  retryExpansion: (runId: string) =>
-    request<DesignExpansion>(`/expansions/${runId}/retry`, { method: "POST" }),
+  retryExpansion: (
+    runId: string,
+    payload: { max_depth?: number; node_limit?: number } = {},
+  ) =>
+    request<DesignExpansion>(`/expansions/${runId}/retry`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   startupConfigs: (projectId: string) =>
     request<StartupConfig[]>(`/projects/${projectId}/startup-configs`),
   createStartupConfig: (

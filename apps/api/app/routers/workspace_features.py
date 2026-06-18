@@ -1,7 +1,7 @@
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ from app.models import (
 )
 from app.schemas import (
     DesignExpansionRead,
+    DesignExpansionRetryRequest,
     SharedResourceRead,
     SharedResourceWrite,
     TechnologyRouteRead,
@@ -25,6 +26,11 @@ from app.schemas import (
 )
 from app.services.design import mark_descendants_stale, next_technology_revision
 from app.services.expansion import launch_expansion
+from app.services.shared_catalog import (
+    consolidate_shared_resources,
+    find_shared_resource,
+    shared_stable_key,
+)
 
 router = APIRouter(tags=["workspace"])
 
@@ -120,22 +126,23 @@ def approve_technology(project_id: str, db: Session = Depends(get_db)) -> Techno
 
 
 def stable_key(payload: SharedResourceWrite) -> str:
-    if payload.stable_key:
-        return payload.stable_key
-    normalized = re.sub(r"[^a-z0-9]+", "-", payload.name.lower()).strip("-")
-    return f"{payload.category}:{normalized or 'resource'}"
+    return shared_stable_key(
+        payload.category,
+        payload.name,
+        payload.signature,
+        payload.details,
+    )
 
 
 @router.get("/projects/{project_id}/shared", response_model=list[SharedResourceRead])
 def list_shared(project_id: str, db: Session = Depends(get_db)) -> list[SharedResource]:
     project = project_or_404(db, project_id)
     sync_shared_from_repository(db, project)
-    return list(
-        db.scalars(
-            select(SharedResource)
-            .where(SharedResource.project_id == project_id)
-            .order_by(SharedResource.category, SharedResource.name)
-        ).all()
+    resources = consolidate_shared_resources(db, project_id)
+    db.commit()
+    return sorted(
+        resources,
+        key=lambda item: (item.category, item.name, item.signature),
     )
 
 
@@ -173,6 +180,7 @@ def sync_shared_from_repository(db: Session, project: Project) -> None:
             ("interface", re.compile(r"export\s+interface\s+([A-Za-z_]\w*)")),
         ],
     }
+    resources = consolidate_shared_resources(db, project.id)
     changed = False
     for relative in files[:200]:
         path = root / relative
@@ -187,28 +195,26 @@ def sync_shared_from_repository(db: Session, project: Project) -> None:
             for match in list(pattern.finditer(text))[:30]:
                 name = match.group(1)
                 signature = "".join(match.groups()[1:]) if len(match.groups()) > 1 else ""
-                key = f"repository:{relative}:{category}:{name}"
-                existing = db.scalar(
-                    select(SharedResource.id).where(
-                        SharedResource.project_id == project.id,
-                        SharedResource.stable_key == key,
-                    )
-                )
+                key = shared_stable_key(category, name, signature)
+                existing = find_shared_resource(resources, category, name, signature)
                 if existing:
+                    if existing.implementation_status != "implemented":
+                        existing.implementation_status = "implemented"
+                        changed = True
                     continue
-                db.add(
-                    SharedResource(
-                        project_id=project.id,
-                        stable_key=key,
-                        category=category,
-                        name=name,
-                        signature=signature,
-                        description=f"从 {relative} 自动识别",
-                        provider=relative,
-                        source="repository",
-                        implementation_status="implemented",
-                    )
+                resource = SharedResource(
+                    project_id=project.id,
+                    stable_key=key,
+                    category=category,
+                    name=name,
+                    signature=signature,
+                    description=f"从 {relative} 自动识别",
+                    provider=relative,
+                    source="repository",
+                    implementation_status="implemented",
                 )
+                db.add(resource)
+                resources.append(resource)
                 changed = True
     if changed:
         db.commit()
@@ -222,11 +228,13 @@ def create_shared(
 ) -> SharedResource:
     project_or_404(db, project_id)
     key = stable_key(payload)
-    existing = db.scalar(
-        select(SharedResource).where(
-            SharedResource.project_id == project_id,
-            SharedResource.stable_key == key,
-        )
+    resources = consolidate_shared_resources(db, project_id)
+    existing = find_shared_resource(
+        resources,
+        payload.category,
+        payload.name,
+        payload.signature,
+        payload.details,
     )
     if existing:
         raise HTTPException(409, "共享目录中已存在相同条目")
@@ -250,11 +258,20 @@ def update_shared(
     item = db.get(SharedResource, resource_id)
     if not item:
         raise HTTPException(404, "未找到共享条目")
+    resources = consolidate_shared_resources(db, item.project_id)
+    duplicate = find_shared_resource(
+        [resource for resource in resources if resource.id != item.id],
+        payload.category,
+        payload.name,
+        payload.signature,
+        payload.details,
+    )
+    if duplicate:
+        raise HTTPException(409, "共享目录中已存在相同条目")
     values = payload.model_dump(exclude={"stable_key"})
     for key, value in values.items():
         setattr(item, key, value)
-    if payload.stable_key:
-        item.stable_key = payload.stable_key
+    item.stable_key = stable_key(payload)
     db.commit()
     db.refresh(item)
     return item
@@ -269,7 +286,12 @@ def delete_shared(resource_id: str, db: Session = Depends(get_db)) -> None:
     db.commit()
 
 
-def create_expansion(db: Session, scope: DesignScope) -> DesignExpansionRun:
+def create_expansion(
+    db: Session,
+    scope: DesignScope,
+    *,
+    auto_approve_descendants: bool = False,
+) -> DesignExpansionRun:
     existing = db.scalar(
         select(DesignExpansionRun).where(
             DesignExpansionRun.root_scope_id == scope.id,
@@ -277,6 +299,10 @@ def create_expansion(db: Session, scope: DesignScope) -> DesignExpansionRun:
         )
     )
     if existing:
+        if auto_approve_descendants and not existing.auto_approve_descendants:
+            existing.auto_approve_descendants = True
+            db.commit()
+            db.refresh(existing)
         return existing
     job = Job(
         project_id=scope.project_id,
@@ -292,6 +318,9 @@ def create_expansion(db: Session, scope: DesignScope) -> DesignExpansionRun:
         root_scope_id=scope.id,
         job_id=job.id,
         status=JobStatus.queued,
+        max_depth=32,
+        node_limit=1000,
+        auto_approve_descendants=auto_approve_descendants,
     )
     db.add(run)
     db.commit()
@@ -315,12 +344,22 @@ def list_expansions(
 
 
 @router.post("/expansions/{run_id}/retry", response_model=DesignExpansionRead)
-def retry_expansion(run_id: str, db: Session = Depends(get_db)) -> DesignExpansionRun:
+async def retry_expansion(
+    run_id: str,
+    payload: DesignExpansionRetryRequest = Body(
+        default_factory=DesignExpansionRetryRequest
+    ),
+    db: Session = Depends(get_db),
+) -> DesignExpansionRun:
     run = db.get(DesignExpansionRun, run_id)
     if not run:
         raise HTTPException(404, "未找到递归设计任务")
     if run.status != JobStatus.failed:
         raise HTTPException(409, "只有失败的递归任务可以重试")
+    if payload.max_depth is not None:
+        run.max_depth = payload.max_depth
+    if payload.node_limit is not None:
+        run.node_limit = payload.node_limit
     run.status = JobStatus.queued
     run.failed_branches = []
     job = db.get(Job, run.job_id) if run.job_id else None
@@ -328,7 +367,10 @@ def retry_expansion(run_id: str, db: Session = Depends(get_db)) -> DesignExpansi
         job.status = JobStatus.queued
         job.progress = 0
         job.error = None
-        job.message = "递归设计重试已排队"
+        job.message = (
+            f"递归设计重试已排队（最大深度 {run.max_depth}，"
+            f"节点上限 {run.node_limit}）"
+        )
     db.commit()
     launch_expansion(run.id)
     return run

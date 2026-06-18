@@ -37,8 +37,64 @@ const emptyShared = {
   provider: "",
   source: "manual",
   implementation_status: "planned" as const,
-  details: {},
+  details: {
+    protocol: "",
+    location: "",
+    authentication: "",
+    credential_ref: "",
+    input_example: "",
+    output_schema: "",
+    structure: "",
+    call_instructions: "",
+    grpc_service: "",
+    grpc_method: "",
+    call_type: "unary",
+    proto_contract: "",
+    metadata: "",
+    timeout_ms: 5000,
+    retry_policy: "",
+    graphql_operation: "",
+    subscription_protocol: "",
+    message_contract: "",
+    event_direction: "",
+    destination: "",
+    consumer_group: "",
+    delivery_semantics: "",
+    key_pattern: "",
+    data_contract: "",
+    container: "",
+    path_pattern: "",
+    file_contract: "",
+    function_runtime: "",
+    package_name: "",
+    initialization: "",
+  },
 };
+
+const categoryOptions = [
+  { value: "function", label: "项目函数" },
+  { value: "interface", label: "组件接口" },
+  { value: "api", label: "项目 API" },
+  { value: "type", label: "公共类型" },
+  { value: "variable", label: "公共变量" },
+  { value: "external_api", label: "外部 API" },
+  { value: "external_grpc", label: "外部 gRPC" },
+  { value: "external_graphql", label: "外部 GraphQL" },
+  { value: "external_websocket", label: "外部 WebSocket" },
+  { value: "external_webhook", label: "外部 Webhook" },
+  { value: "external_message_queue", label: "外部消息队列 / 事件总线" },
+  { value: "external_database", label: "外部数据库" },
+  { value: "external_cache", label: "外部缓存" },
+  { value: "external_object_storage", label: "外部对象存储" },
+  { value: "external_file_transfer", label: "外部文件传输" },
+  { value: "external_function", label: "外部函数" },
+  { value: "external_sdk", label: "外部 SDK" },
+  { value: "other", label: "其他" },
+];
+
+const categoryLabels = Object.fromEntries(
+  categoryOptions.map((item) => [item.value, item.label]),
+);
 
 export function ProjectOverviewTabs({ projectId }: Props) {
   const { message } = App.useApp();
@@ -56,6 +112,8 @@ export function ProjectOverviewTabs({ projectId }: Props) {
   const [sharedOpen, setSharedOpen] = useState(false);
   const [editingShared, setEditingShared] = useState<SharedResource>();
   const [form] = Form.useForm();
+  const sharedCategory = Form.useWatch("category", form);
+  const isExternal = String(sharedCategory ?? "").startsWith("external_");
 
   useEffect(() => {
     if (!technologyQuery.data) return;
@@ -105,7 +163,14 @@ export function ProjectOverviewTabs({ projectId }: Props) {
 
   const openShared = (item?: SharedResource) => {
     setEditingShared(item);
-    form.setFieldsValue(item ?? emptyShared);
+    form.setFieldsValue(
+      item
+        ? {
+            ...item,
+            details: { ...emptyShared.details, ...item.details },
+          }
+        : emptyShared,
+    );
     setSharedOpen(true);
   };
 
@@ -245,13 +310,27 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                         title={
                           <Space size={4}>
                             <span>{item.name}</span>
-                            <Tag>{item.category}</Tag>
+                            <Tag>{categoryLabels[item.category] ?? item.category}</Tag>
                             <Tag color={item.implementation_status === "implemented" ? "green" : "default"}>
                               {item.implementation_status === "implemented" ? "已实现" : "规划中"}
                             </Tag>
                           </Space>
                         }
-                        description={item.signature || item.description || item.provider}
+                        description={
+                          <div className="shared-resource-description">
+                            <span>
+                              {item.signature || item.description || item.provider}
+                            </span>
+                            {item.category.startsWith("external_") && (
+                              <small>
+                                调用入口：{String(item.details.location ?? "未填写")}
+                                <br />
+                                调用方式：
+                                {String(item.details.call_instructions ?? "未填写")}
+                              </small>
+                            )}
+                          </div>
+                        }
                       />
                     </List.Item>
                   )}
@@ -276,11 +355,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
             <Input />
           </Form.Item>
           <Form.Item name="category" label="类别">
-            <Select
-              options={["function", "interface", "api", "type", "variable", "other"].map(
-                (value) => ({ value, label: value }),
-              )}
-            />
+            <Select options={categoryOptions} />
           </Form.Item>
           <Form.Item name="signature" label="签名 / 值">
             <Input />
@@ -291,6 +366,335 @@ export function ProjectOverviewTabs({ projectId }: Props) {
           <Form.Item name="description" label="说明">
             <Input.TextArea rows={3} />
           </Form.Item>
+          {isExternal && (
+            <>
+              <Alert
+                type="info"
+                showIcon
+                message="请提供可直接执行的调用契约"
+                description="凭据只填写环境变量名或密钥管理引用，不要填写密码、Token 或 API Key 明文。"
+              />
+              <Form.Item
+                name={["details", "protocol"]}
+                label={
+                  sharedCategory === "external_database"
+                    ? "数据库类型 / 驱动"
+                    : sharedCategory === "external_grpc"
+                      ? "传输协议"
+                    : sharedCategory === "external_function"
+                      ? "运行环境 / 调用协议"
+                      : "协议 / HTTP 方法"
+                }
+              >
+                <Input
+                  placeholder={
+                    sharedCategory === "external_grpc"
+                      ? "例如 gRPC over HTTP/2、TLS"
+                      : "例如 REST POST、PostgreSQL、Python RPC"
+                  }
+                />
+              </Form.Item>
+              <Form.Item
+                name={["details", "location"]}
+                label={
+                  sharedCategory === "external_database"
+                    ? "连接引用"
+                    : sharedCategory === "external_grpc"
+                      ? "gRPC 目标地址"
+                    : sharedCategory === "external_function"
+                      ? "函数入口"
+                      : "接口地址"
+                }
+                rules={[{ required: true, message: "请填写明确的调用入口" }]}
+              >
+                <Input
+                  placeholder={
+                    sharedCategory === "external_database"
+                      ? "例如 DATABASE_URL 或 data-source:analytics"
+                      : sharedCategory === "external_grpc"
+                        ? "例如 dns:///billing.example.com:443"
+                      : sharedCategory === "external_function"
+                        ? "例如 billing.calculate_total 或 grpc://service/Method"
+                        : "例如 https://api.example.com/v1/orders"
+                  }
+                />
+              </Form.Item>
+              <Form.Item name={["details", "authentication"]} label="认证方式">
+                <Input placeholder="例如 Bearer Token、OAuth2、IAM、无认证" />
+              </Form.Item>
+              <Form.Item name={["details", "credential_ref"]} label="凭据引用">
+                <Input placeholder="例如 EXTERNAL_API_TOKEN（不要填写真实密钥）" />
+              </Form.Item>
+              {sharedCategory === "external_grpc" && (
+                <>
+                  <Form.Item
+                    name={["details", "grpc_service"]}
+                    label="gRPC 服务名"
+                    rules={[{ required: true, message: "请填写服务名" }]}
+                  >
+                    <Input placeholder="例如 billing.v1.BillingService" />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "grpc_method"]}
+                    label="gRPC 方法名"
+                    rules={[{ required: true, message: "请填写方法名" }]}
+                  >
+                    <Input placeholder="例如 CalculateTotal" />
+                  </Form.Item>
+                  <Form.Item name={["details", "call_type"]} label="调用类型">
+                    <Select
+                      options={[
+                        { value: "unary", label: "Unary" },
+                        { value: "server_streaming", label: "Server streaming" },
+                        { value: "client_streaming", label: "Client streaming" },
+                        { value: "bidirectional_streaming", label: "Bidirectional streaming" },
+                      ]}
+                    />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "proto_contract"]}
+                    label="Proto 契约 / 引用"
+                    rules={[{ required: true, message: "请提供 Proto 契约或引用" }]}
+                  >
+                    <Input.TextArea
+                      rows={5}
+                      placeholder="粘贴相关 service、rpc、request、response 定义，或填写 proto 文件/注册中心引用"
+                    />
+                  </Form.Item>
+                  <Form.Item name={["details", "metadata"]} label="Metadata 约定">
+                    <Input.TextArea
+                      rows={3}
+                      placeholder="例如 authorization: Bearer ${GRPC_TOKEN}；x-tenant-id: tenantId"
+                    />
+                  </Form.Item>
+                  <Form.Item name={["details", "timeout_ms"]} label="超时时间（毫秒）">
+                    <Input type="number" min={1} />
+                  </Form.Item>
+                  <Form.Item name={["details", "retry_policy"]} label="重试策略">
+                    <Input.TextArea
+                      rows={3}
+                      placeholder="例如仅对 UNAVAILABLE 重试 2 次，指数退避 200ms"
+                    />
+                  </Form.Item>
+                </>
+              )}
+              {sharedCategory === "external_graphql" && (
+                <Form.Item
+                  name={["details", "graphql_operation"]}
+                  label="GraphQL 操作 / 文档"
+                  rules={[{ required: true, message: "请提供 Query、Mutation 或 Subscription" }]}
+                >
+                  <Input.TextArea
+                    rows={5}
+                    placeholder="填写 operationName、Query/Mutation/Subscription 文档及变量定义"
+                  />
+                </Form.Item>
+              )}
+              {sharedCategory === "external_websocket" && (
+                <>
+                  <Form.Item name={["details", "subscription_protocol"]} label="子协议 / 连接约定">
+                    <Input placeholder="例如 graphql-transport-ws、Socket.IO、原生 WebSocket" />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "message_contract"]}
+                    label="消息结构"
+                    rules={[{ required: true, message: "请提供收发消息结构" }]}
+                  >
+                    <Input.TextArea
+                      rows={5}
+                      placeholder="描述连接握手、订阅消息、服务端推送和错误消息结构"
+                    />
+                  </Form.Item>
+                </>
+              )}
+              {sharedCategory === "external_webhook" && (
+                <>
+                  <Form.Item
+                    name={["details", "event_direction"]}
+                    label="事件方向"
+                    rules={[{ required: true, message: "请选择事件方向" }]}
+                  >
+                    <Select
+                      options={[
+                        { value: "incoming", label: "外部系统调用当前项目" },
+                        { value: "outgoing", label: "当前项目调用外部系统" },
+                      ]}
+                    />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "message_contract"]}
+                    label="事件负载结构"
+                    rules={[{ required: true, message: "请提供事件负载结构" }]}
+                  >
+                    <Input.TextArea
+                      rows={5}
+                      placeholder="描述事件类型、Headers、Payload、签名校验及响应要求"
+                    />
+                  </Form.Item>
+                </>
+              )}
+              {sharedCategory === "external_message_queue" && (
+                <>
+                  <Form.Item
+                    name={["details", "destination"]}
+                    label="Topic / Queue / Subject"
+                    rules={[{ required: true, message: "请填写消息目标" }]}
+                  >
+                    <Input placeholder="例如 order.created、billing-jobs、events.>" />
+                  </Form.Item>
+                  <Form.Item name={["details", "consumer_group"]} label="消费者组 / Subscription">
+                    <Input placeholder="例如 accounting-workers" />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "message_contract"]}
+                    label="消息结构"
+                    rules={[{ required: true, message: "请提供消息结构" }]}
+                  >
+                    <Input.TextArea
+                      rows={5}
+                      placeholder="描述消息键、Headers、Payload、版本及死信格式"
+                    />
+                  </Form.Item>
+                  <Form.Item name={["details", "delivery_semantics"]} label="投递与确认语义">
+                    <Input.TextArea
+                      rows={3}
+                      placeholder="例如 at-least-once、手动 ACK、幂等键、死信 Topic"
+                    />
+                  </Form.Item>
+                </>
+              )}
+              {sharedCategory === "external_database" && (
+                <Form.Item name={["details", "structure"]} label="数据库 / 表 / 字段结构">
+                  <Input.TextArea
+                    rows={4}
+                    placeholder="描述 schema、表、字段、主外键及可用视图"
+                  />
+                </Form.Item>
+              )}
+              {sharedCategory === "external_cache" && (
+                <>
+                  <Form.Item
+                    name={["details", "key_pattern"]}
+                    label="Key 命名规则"
+                    rules={[{ required: true, message: "请提供 Key 规则" }]}
+                  >
+                    <Input placeholder="例如 user:{userId}:profile" />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "data_contract"]}
+                    label="缓存数据结构"
+                    rules={[{ required: true, message: "请提供缓存数据结构" }]}
+                  >
+                    <Input.TextArea rows={4} placeholder="描述数据类型、字段、TTL 和一致性要求" />
+                  </Form.Item>
+                </>
+              )}
+              {sharedCategory === "external_object_storage" && (
+                <>
+                  <Form.Item
+                    name={["details", "container"]}
+                    label="Bucket / Container"
+                    rules={[{ required: true, message: "请填写存储容器" }]}
+                  >
+                    <Input placeholder="例如 finance-reports-prod" />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "key_pattern"]}
+                    label="对象键规则"
+                    rules={[{ required: true, message: "请提供对象键规则" }]}
+                  >
+                    <Input placeholder="例如 reports/{tenantId}/{yyyy}/{id}.pdf" />
+                  </Form.Item>
+                  <Form.Item name={["details", "data_contract"]} label="对象格式与元数据">
+                    <Input.TextArea rows={4} placeholder="描述 MIME、编码、Metadata 和生命周期" />
+                  </Form.Item>
+                </>
+              )}
+              {sharedCategory === "external_file_transfer" && (
+                <>
+                  <Form.Item
+                    name={["details", "path_pattern"]}
+                    label="远端路径 / 文件规则"
+                    rules={[{ required: true, message: "请提供路径或文件规则" }]}
+                  >
+                    <Input placeholder="例如 /incoming/{yyyyMMdd}/orders-*.csv" />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "file_contract"]}
+                    label="文件格式与结构"
+                    rules={[{ required: true, message: "请提供文件契约" }]}
+                  >
+                    <Input.TextArea
+                      rows={5}
+                      placeholder="描述 CSV/JSON/XML 字段、编码、压缩、校验和及完成标记"
+                    />
+                  </Form.Item>
+                </>
+              )}
+              {sharedCategory === "external_function" && (
+                <Form.Item
+                  name={["details", "function_runtime"]}
+                  label="函数运行环境"
+                  rules={[{ required: true, message: "请提供运行环境" }]}
+                >
+                  <Input placeholder="例如 Python 3.12 Lambda、Node.js SDK、JVM RMI" />
+                </Form.Item>
+              )}
+              {sharedCategory === "external_sdk" && (
+                <>
+                  <Form.Item
+                    name={["details", "package_name"]}
+                    label="SDK 包名 / 版本"
+                    rules={[{ required: true, message: "请提供包名" }]}
+                  >
+                    <Input placeholder="例如 @vendor/payments-sdk@^3.2" />
+                  </Form.Item>
+                  <Form.Item
+                    name={["details", "initialization"]}
+                    label="初始化方式"
+                    rules={[{ required: true, message: "请提供初始化方式" }]}
+                  >
+                    <Input.TextArea
+                      rows={4}
+                      placeholder="描述客户端创建、配置项、凭据引用和资源释放"
+                    />
+                  </Form.Item>
+                </>
+              )}
+              {[
+                "external_api",
+                "external_graphql",
+                "external_websocket",
+                "external_webhook",
+              ].includes(String(sharedCategory)) && (
+                <Form.Item name={["details", "metadata"]} label="Headers / Metadata 约定">
+                  <Input.TextArea
+                    rows={3}
+                    placeholder="描述必需 Headers、Trace ID、租户信息和内容类型"
+                  />
+                </Form.Item>
+              )}
+              <Form.Item
+                name={["details", "input_example"]}
+                label={sharedCategory === "external_database" ? "查询示例" : "输入 / 请求示例"}
+              >
+                <Input.TextArea rows={4} placeholder="可填写 JSON、SQL 或函数参数示例" />
+              </Form.Item>
+              <Form.Item name={["details", "output_schema"]} label="返回结构">
+                <Input.TextArea rows={4} placeholder="描述返回字段、类型和错误格式" />
+              </Form.Item>
+              <Form.Item
+                name={["details", "call_instructions"]}
+                label="明确调用方式"
+                rules={[{ required: true, message: "请填写明确的调用步骤" }]}
+              >
+                <Input.TextArea
+                  rows={5}
+                  placeholder="按顺序说明如何建立连接、传入参数、执行调用、处理返回值和错误"
+                />
+              </Form.Item>
+            </>
+          )}
           <Form.Item name="implementation_status" label="状态">
             <Select
               options={[

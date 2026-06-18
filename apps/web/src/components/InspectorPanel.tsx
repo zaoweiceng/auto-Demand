@@ -4,6 +4,7 @@ import {
   ExperimentOutlined,
   HistoryOutlined,
   NodeIndexOutlined,
+  ReloadOutlined,
   RobotOutlined,
 } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -14,6 +15,7 @@ import {
   Descriptions,
   Divider,
   Input,
+  InputNumber,
   List,
   Modal,
   Select,
@@ -22,7 +24,7 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { api } from "../api";
 import {
@@ -86,6 +88,7 @@ export function InspectorPanel({
   const [implementationModalOpen, setImplementationModalOpen] = useState(false);
   const [implementationInstruction, setImplementationInstruction] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [retryExpansionDepth, setRetryExpansionDepth] = useState(32);
 
   const intakeQuery = useQuery({
     queryKey: ["intake", project?.id],
@@ -105,8 +108,34 @@ export function InspectorPanel({
   const expansionsQuery = useQuery({
     queryKey: ["expansions", project?.id],
     queryFn: () => api.expansions(project!.id),
-    enabled: Boolean(project && scope?.depth === 0),
+    enabled: Boolean(project && scope),
     refetchInterval: 3_000,
+  });
+  const latestExpansion = expansionsQuery.data?.find(
+    (item) => item.root_scope_id === scope?.id,
+  );
+  const latestExpansionId = latestExpansion?.id;
+  const latestExpansionMaxDepth = latestExpansion?.max_depth;
+  useEffect(() => {
+    if (!latestExpansionMaxDepth) return;
+    setRetryExpansionDepth(
+      Math.min(128, Math.max(latestExpansionMaxDepth + 8, 32)),
+    );
+  }, [latestExpansionId, latestExpansionMaxDepth]);
+  const retryExpansionMutation = useMutation({
+    mutationFn: () =>
+      api.retryExpansion(latestExpansion!.id, {
+        max_depth: retryExpansionDepth,
+        node_limit: Math.max(latestExpansion!.node_limit, 1000),
+      }),
+    onSuccess: () => {
+      message.success(`已按最大深度 ${retryExpansionDepth} 重新启动递归设计`);
+      void queryClient.invalidateQueries({
+        queryKey: ["expansions", project?.id],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["jobs", project?.id] });
+    },
+    onError: (error) => message.error(error.message),
   });
   const intakeMutation = useMutation({
     mutationFn: () => api.intake(project!.id),
@@ -157,7 +186,11 @@ export function InspectorPanel({
   const approveMutation = useMutation({
     mutationFn: () => api.approveScope(scope!.id),
     onSuccess: () => {
-      message.success("当前设计已确认");
+      message.success(
+        scope?.depth === 0
+          ? "顶层设计已确认，正在递归生成子组件"
+          : "当前设计已确认，正在递归生成并自动确认所有子组件",
+      );
       void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
       void queryClient.invalidateQueries({ queryKey: ["graph", scope?.id] });
       recordOperation({
@@ -411,21 +444,60 @@ export function InspectorPanel({
       {isRootScope && (
         <section className="inspector-section inspector-section--overview">
           <ProjectOverviewTabs projectId={project.id} />
-          {expansionsQuery.data?.[0] && (
-            <Alert
-              type={expansionsQuery.data[0].status === "failed" ? "warning" : "info"}
-              showIcon
-              message={`递归设计：${designStatusLabels[
-                expansionsQuery.data[0].status === "completed"
-                  ? "approved"
-                  : expansionsQuery.data[0].status === "failed"
-                    ? "failed"
-                    : "implementing"
-              ]}`}
-              description={`已生成 ${expansionsQuery.data[0].generated_scopes} 个子级，处理 ${expansionsQuery.data[0].processed_nodes} 个节点`}
-            />
-          )}
         </section>
+      )}
+      {latestExpansion && (
+        <Alert
+          className="form-alert"
+          type={latestExpansion.status === "failed" ? "warning" : "info"}
+          showIcon
+          message={`递归设计：${designStatusLabels[
+            latestExpansion.status === "completed"
+              ? "approved"
+              : latestExpansion.status === "failed"
+                ? "failed"
+                : "implementing"
+          ]}`}
+          description={
+            <div className="expansion-status">
+              <span>
+                已累计生成 {latestExpansion.generated_scopes} 个子级，最近处理{" "}
+                {latestExpansion.processed_nodes} 个节点；最大深度{" "}
+                {latestExpansion.max_depth}
+                {latestExpansion.auto_approve_descendants
+                  ? "；本分支完成后会自动确认全部子组件"
+                  : ""}
+              </span>
+              {latestExpansion.failed_branches.slice(0, 3).map((branch, index) => (
+                <small key={`${String(branch.node_key)}-${index}`}>
+                  {String(branch.label ?? branch.node_key ?? "未知分支")}：
+                  {String(branch.error ?? "生成失败")}
+                </small>
+              ))}
+              {latestExpansion.status === "failed" && (
+                <Space.Compact block>
+                  <InputNumber
+                    min={1}
+                    max={128}
+                    value={retryExpansionDepth}
+                    addonBefore="最大深度"
+                    onChange={(value) =>
+                      value !== null && setRetryExpansionDepth(Number(value))
+                    }
+                  />
+                  <Button
+                    type="primary"
+                    icon={<ReloadOutlined />}
+                    loading={retryExpansionMutation.isPending}
+                    onClick={() => retryExpansionMutation.mutate()}
+                  >
+                    重试
+                  </Button>
+                </Space.Compact>
+              )}
+            </div>
+          }
+        />
       )}
       {selectedNode ? (
         <section className="inspector-section">
@@ -606,7 +678,10 @@ export function InspectorPanel({
           onClick={() =>
             modal.confirm({
               title: "确认当前设计？",
-              content: "确认后会在后台递归生成子组件，直到核心函数层。新生成的子级仍需人工复核。",
+              content:
+                scope.depth === 0
+                  ? "确认后会在后台递归生成子组件，直到核心函数层。顶层确认不会自动确认生成的子级，仍需人工复核。"
+                  : "确认后会在后台继续递归生成该分支的子组件，直到核心函数层，并自动确认该分支下所有已生成和新生成的子组件。",
               onOk: () => approveMutation.mutateAsync(),
             })
           }

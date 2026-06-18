@@ -49,6 +49,6 @@ def test_queue_migration_recovers_partially_upgraded_database(monkeypatch, tmp_p
         assert "technology_routes" in inspector.get_table_names()
         with engine.connect() as connection:
             version = connection.scalar(text("SELECT version_num FROM alembic_version"))
-        assert version == "c3a91de52b70"
+        assert version == "d7e4b2c19a63"
     finally:
         get_settings.cache_clear()

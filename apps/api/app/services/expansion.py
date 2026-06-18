@@ -14,7 +14,7 @@ from app.models import (
     Project,
 )
 from app.schemas import DesignExpansionRead, JobRead
-from app.services.design import generate_scope
+from app.services.design import approve_descendant_scopes, generate_scope
 
 running_expansions: dict[str, asyncio.Task] = {}
 
@@ -86,7 +86,10 @@ async def execute_expansion(run_id: str) -> None:
                                 "scope_id": parent.id,
                                 "node_key": node.node_key,
                                 "label": node.label,
-                                "error": f"超过最大递归深度 {run.max_depth}",
+                                "error": (
+                                    f"超过最大递归深度 {run.max_depth}，"
+                                    "请提高深度后重试"
+                                ),
                             }
                         )
                         continue
@@ -122,19 +125,38 @@ async def execute_expansion(run_id: str) -> None:
                     db.commit()
                     await publish(run, job)
             run.failed_branches = failures
+            approved_count = 0
+            if run.auto_approve_descendants:
+                approved_count = approve_descendant_scopes(db, run.root_scope_id)
             run.status = JobStatus.failed if failures else JobStatus.completed
             job.status = run.status
             job.progress = 100
             job.message = (
-                f"递归设计完成，生成 {run.generated_scopes} 个层级"
+                (
+                    f"递归设计完成，累计生成 {run.generated_scopes} 个层级"
+                    + (
+                        f"，自动确认 {approved_count} 个子级"
+                        if run.auto_approve_descendants
+                        else ""
+                    )
+                )
                 if not failures
-                else f"递归设计完成，但有 {len(failures)} 个分支需要重试"
+                else (
+                    f"递归设计完成，但有 {len(failures)} 个分支需要重试；"
+                    f"当前最大深度 {run.max_depth}"
+                    + (
+                        f"，已自动确认 {approved_count} 个已完成子级"
+                        if run.auto_approve_descendants
+                        else ""
+                    )
+                )
             )
             job.error = failures[0]["error"] if failures else None
             job.result = {
                 "expansion_id": run.id,
                 "generated_scopes": run.generated_scopes,
                 "failed_branches": failures,
+                "auto_approved_scopes": approved_count,
             }
             db.commit()
             await publish(run, job)

@@ -58,6 +58,14 @@ CHILD_ARCHITECTURE_PROMPT = """请设计该组件下一层的内部架构。
 function 节点，并设置 has_children=false。函数 details 仅包含 signature、inputs、outputs、
 errors 和核心 calls；禁止生成工具函数、日志封装、系统调用、框架胶水或未来扩展函数。
 非函数节点只有确实需要继续拆分时才设置 has_children=true。优先复用共享能力。
+当共享能力类别以 external_ 开头时，必须严格按照
+其 invocation 中的 location、authentication、call_instructions、input_example 和
+output_schema 进行调用，不得猜测接口、连接参数或函数签名。
+external_grpc 还必须严格遵守 grpc_service、grpc_method、call_type、proto_contract、
+metadata、timeout_ms 和 retry_policy，不得自行改变服务方法或消息结构。
+GraphQL、WebSocket、Webhook、消息队列、缓存、对象存储、文件传输和 SDK 必须分别遵守
+已记录的操作文档、消息契约、事件方向、目标 Topic/Queue、Key 规则、Bucket/对象键、
+文件路径/格式及包初始化方式。
 所有面向用户的名称与说明使用{language}，节点之间保留明显空隙。"""
 
 REDESIGN_PROMPT = """请按照用户指令修改当前架构。
@@ -74,6 +82,10 @@ IMPLEMENTATION_PROMPT = """请为已确认的设计范围生成安全的实现�
 已确认技术路线：{technology}
 项目共享能力：{shared}
 用户对实现计划的补充或修改意见：{instruction}
+必须优先复用共享能力。对于所有 external_ 外部能力，生成的实现必须遵守共享目录中记录的
+入口位置、认证引用、调用步骤、输入示例与返回结构；不得将凭据明文写入代码。
+外部 gRPC 必须使用记录的目标地址、服务/方法、调用类型与 Proto 契约，并实现约定的
+deadline、metadata、重试策略和 gRPC 状态码处理。
 文件操作对象必须包含 path、action（create/update）和完整 content。
 必须采用清晰的项目组织结构：源码放入 src/、lib/、app/ 或对应技术栈惯用目录，
 样式和静态资源放入 styles/、assets/ 或 public/，测试放入 tests/ 或 test/。
