@@ -91,6 +91,32 @@ class PlanContent(BaseModel):
     phases: list[PlanPhase]
 
 
+class TechnologyItem(BaseModel):
+    category: str
+    name: str
+    choice: str
+    purpose: str = ""
+
+
+class TechnologyContent(BaseModel):
+    summary: str
+    items: list[TechnologyItem]
+
+
+class TechnologyRouteRead(ORMModel):
+    id: str
+    project_id: str
+    revision: int
+    status: str
+    content: TechnologyContent
+    created_at: datetime
+    updated_at: datetime
+
+
+class TechnologyRouteUpdate(BaseModel):
+    content: TechnologyContent
+
+
 class NodePayload(BaseModel):
     key: str
     kind: Literal[
@@ -130,9 +156,11 @@ class ScopeRead(ORMModel):
     id: str
     project_id: str
     parent_scope_id: str | None
+    display_parent_scope_id: str | None = None
     source_node_id: str | None
     name: str
     depth: int
+    display_depth: int | None = None
     status: DesignStatus
     revision: int
     viewport: dict[str, Any] | None
@@ -187,6 +215,7 @@ class RedesignRequest(BaseModel):
 
 class ApprovalRequest(BaseModel):
     note: str = ""
+    recursive: bool = True
 
 
 class JobRead(ORMModel):
@@ -220,6 +249,7 @@ class ImplementationPlan(BaseModel):
 
 class ImplementationPreviewRequest(BaseModel):
     scope_id: str
+    instruction: str = ""
 
 
 class ImplementationApproveRequest(BaseModel):
@@ -232,8 +262,92 @@ class ImplementationRunRead(ORMModel):
     scope_id: str
     job_id: str | None
     status: JobStatus
+    priority: int = 0
+    attempts: int = 0
+    max_attempts: int = 3
     plan: dict[str, Any]
     summary: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ImplementationQueueUpdate(BaseModel):
+    priority: int | None = None
+    max_attempts: int | None = Field(default=None, ge=1, le=5)
+
+
+class SharedResourceWrite(BaseModel):
+    stable_key: str | None = None
+    category: Literal["function", "interface", "api", "type", "variable", "other"]
+    name: str = Field(min_length=1, max_length=250)
+    signature: str = ""
+    description: str = ""
+    provider: str = ""
+    source: str = "manual"
+    implementation_status: Literal["planned", "implemented"] = "planned"
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class SharedResourceRead(ORMModel):
+    id: str
+    project_id: str
+    stable_key: str
+    category: str
+    name: str
+    signature: str
+    description: str
+    provider: str
+    source: str
+    implementation_status: str
+    details: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+
+
+class DesignExpansionRead(ORMModel):
+    id: str
+    project_id: str
+    root_scope_id: str
+    job_id: str | None
+    status: JobStatus
+    max_depth: int
+    node_limit: int
+    processed_nodes: int
+    generated_scopes: int
+    failed_branches: list[dict[str, Any]]
+    created_at: datetime
+    updated_at: datetime
+
+
+class StartupConfigWrite(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    command: str = Field(min_length=1)
+    working_directory: str = "."
+    service_type: Literal["frontend", "backend", "service", "worker", "other"] = "service"
+    sort_order: int = 0
+
+
+class StartupConfigRead(ORMModel):
+    id: str
+    project_id: str
+    name: str
+    command: str
+    working_directory: str
+    service_type: str
+    sort_order: int
+    detected: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class RuntimeSessionRead(ORMModel):
+    id: str
+    project_id: str
+    config_id: str
+    status: JobStatus
+    pid: int | None
+    exit_code: int | None
+    log_text: str
     created_at: datetime
     updated_at: datetime
 

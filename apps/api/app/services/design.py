@@ -17,6 +17,8 @@ from app.models import (
     ProjectBriefRevision,
     ProjectPlanRevision,
     ProviderConfig,
+    SharedResource,
+    TechnologyRoute,
 )
 from app.schemas import (
     ArchitecturePayload,
@@ -25,6 +27,7 @@ from app.schemas import (
     NodePayload,
     PlanContent,
     ScopeGraphUpdate,
+    TechnologyContent,
 )
 from app.services.llm import OpenAICompatibleClient
 from app.services.prompts import (
@@ -34,6 +37,7 @@ from app.services.prompts import (
     PLAN_PROMPT,
     PRODUCT_DESIGNER,
     REDESIGN_PROMPT,
+    TECHNOLOGY_PROMPT,
 )
 
 
@@ -48,7 +52,9 @@ def active_provider(db: Session) -> ProviderConfig:
     return provider
 
 
-async def create_intake(db: Session, project: Project) -> tuple[BriefContent, PlanContent]:
+async def create_intake(
+    db: Session, project: Project
+) -> tuple[BriefContent, PlanContent, TechnologyContent]:
     client = OpenAICompatibleClient(active_provider(db))
     language = ui_language_name()
     repository = (
@@ -75,6 +81,15 @@ async def create_intake(db: Session, project: Project) -> tuple[BriefContent, Pl
         ),
         schema=PlanContent,
     )
+    technology = await client.complete_json(
+        system=PRODUCT_DESIGNER.format(language=language),
+        prompt=TECHNOLOGY_PROMPT.format(
+            brief=brief.model_dump_json(),
+            repository=repository,
+            language=language,
+        ),
+        schema=TechnologyContent,
+    )
     brief_revision = next_revision(db, ProjectBriefRevision, project.id)
     plan_revision = next_revision(db, ProjectPlanRevision, project.id)
     db.add_all(
@@ -89,10 +104,16 @@ async def create_intake(db: Session, project: Project) -> tuple[BriefContent, Pl
                 revision=plan_revision,
                 content=plan.model_dump(),
             ),
+            TechnologyRoute(
+                project_id=project.id,
+                revision=next_technology_revision(db, project.id),
+                status="draft",
+                content=technology.model_dump(),
+            ),
         ]
     )
     db.commit()
-    return brief, plan
+    return brief, plan, technology
 
 
 RevisionModel = type[ProjectBriefRevision] | type[ProjectPlanRevision]
@@ -103,6 +124,46 @@ def next_revision(db: Session, model: RevisionModel, project_id: str) -> int:
         select(func.max(model.revision)).where(model.project_id == project_id)
     )
     return int(current or 0) + 1
+
+
+def next_technology_revision(db: Session, project_id: str) -> int:
+    current = db.scalar(
+        select(func.max(TechnologyRoute.revision)).where(
+            TechnologyRoute.project_id == project_id
+        )
+    )
+    return int(current or 0) + 1
+
+
+def latest_technology(db: Session, project_id: str, *, require_approved: bool = False) -> dict:
+    statement = select(TechnologyRoute).where(TechnologyRoute.project_id == project_id)
+    if require_approved:
+        statement = statement.where(TechnologyRoute.status == "approved")
+    route = db.scalar(statement.order_by(TechnologyRoute.revision.desc()))
+    if not route:
+        if require_approved:
+            raise ValueError("请先确认项目技术路线")
+        return {"summary": "", "items": []}
+    return dict(route.content or {})
+
+
+def shared_context(db: Session, project_id: str) -> list[dict[str, Any]]:
+    resources = db.scalars(
+        select(SharedResource)
+        .where(SharedResource.project_id == project_id)
+        .order_by(SharedResource.category, SharedResource.name)
+    ).all()
+    return [
+        {
+            "category": item.category,
+            "name": item.name,
+            "signature": item.signature,
+            "description": item.description,
+            "provider": item.provider,
+            "implementation_status": item.implementation_status,
+        }
+        for item in resources
+    ]
 
 
 def latest_content(
@@ -126,8 +187,10 @@ async def generate_scope(
     project: Project,
     parent: DesignScope | None = None,
     source_node: DesignNode | None = None,
+    *,
+    allow_unapproved_parent: bool = False,
 ) -> DesignScope:
-    if parent and parent.status not in {
+    if parent and not allow_unapproved_parent and parent.status not in {
         DesignStatus.approved,
         DesignStatus.implemented,
     }:
@@ -140,6 +203,11 @@ async def generate_scope(
         prompt = CHILD_ARCHITECTURE_PROMPT.format(
             brief=json.dumps(brief, ensure_ascii=False),
             component=json.dumps(node_snapshot(source_node), ensure_ascii=False),
+            technology=json.dumps(
+                latest_technology(db, project.id, require_approved=True),
+                ensure_ascii=False,
+            ),
+            shared=json.dumps(shared_context(db, project.id), ensure_ascii=False)[:20_000],
             language=language,
         )
         name = source_node.label
@@ -157,6 +225,9 @@ async def generate_scope(
         prompt=prompt,
         schema=ArchitecturePayload,
     )
+    normalize_function_nodes(architecture.nodes)
+    if source_node:
+        inherit_contained_nodes(db, source_node, architecture)
     scope = DesignScope(
         project_id=project.id,
         parent_scope_id=parent.id if parent else None,
@@ -178,6 +249,16 @@ async def generate_scope(
     return scope
 
 
+def normalize_function_nodes(nodes: list[NodePayload]) -> None:
+    for node in nodes:
+        if node.kind == "function":
+            node.has_children = False
+            allowed = {"signature", "inputs", "outputs", "errors", "calls"}
+            node.details = {
+                key: value for key, value in node.details.items() if key in allowed
+            }
+
+
 def node_snapshot(node: DesignNode) -> dict[str, Any]:
     return {
         "key": node.node_key,
@@ -188,6 +269,80 @@ def node_snapshot(node: DesignNode) -> dict[str, Any]:
         "parent_node_id": node.parent_node_id,
         "has_children": node.has_children,
     }
+
+
+def node_payload_from_design_node(node: DesignNode) -> NodePayload:
+    return NodePayload(
+        key=node.node_key,
+        kind=node.kind,
+        label=node.label,
+        description=node.description,
+        details=dict(node.details or {}),
+        parent_node_id=None,
+        has_children=node.has_children,
+    )
+
+
+def contained_child_nodes(db: Session, container_node: DesignNode) -> list[DesignNode]:
+    nodes = list(
+        db.scalars(
+            select(DesignNode).where(
+                DesignNode.scope_id == container_node.scope_id,
+                DesignNode.parent_node_id == container_node.node_key,
+            )
+        ).all()
+    )
+    nodes.sort(
+        key=lambda node: (
+            float((node.position or {}).get("y", 0)),
+            float((node.position or {}).get("x", 0)),
+            node.label,
+        )
+    )
+    return nodes
+
+
+def canonical_child_source(
+    db: Session,
+    parent_scope: DesignScope,
+    source_node: DesignNode,
+) -> tuple[DesignScope, DesignNode]:
+    if not parent_scope.source_node_id:
+        return parent_scope, source_node
+    container_node = db.get(DesignNode, parent_scope.source_node_id)
+    if not container_node:
+        return parent_scope, source_node
+    canonical_node = db.scalar(
+        select(DesignNode).where(
+            DesignNode.scope_id == container_node.scope_id,
+            DesignNode.parent_node_id == container_node.node_key,
+            DesignNode.node_key == source_node.node_key,
+        )
+    )
+    if not canonical_node:
+        return parent_scope, source_node
+    canonical_scope = db.get(DesignScope, canonical_node.scope_id)
+    if not canonical_scope:
+        return parent_scope, source_node
+    return canonical_scope, canonical_node
+
+
+def inherit_contained_nodes(
+    db: Session,
+    container_node: DesignNode,
+    architecture: ArchitecturePayload,
+) -> None:
+    contained_nodes = contained_child_nodes(db, container_node)
+    if not contained_nodes:
+        return
+    inherited_nodes = [node_payload_from_design_node(node) for node in contained_nodes]
+    inherited_keys = {node.key for node in inherited_nodes}
+    architecture.nodes = inherited_nodes
+    architecture.edges = [
+        edge
+        for edge in architecture.edges
+        if edge.source in inherited_keys and edge.target in inherited_keys
+    ]
 
 
 def graph_snapshot(scope: DesignScope) -> dict[str, Any]:
@@ -394,6 +549,7 @@ def approve_scope(db: Session, scope: DesignScope, note: str = "") -> DesignScop
     if scope.status not in {
         DesignStatus.awaiting_approval,
         DesignStatus.draft,
+        DesignStatus.failed,
         DesignStatus.stale,
     }:
         raise ValueError(f"当前状态无法确认设计：{scope.status.value}")
@@ -407,9 +563,48 @@ def approve_scope(db: Session, scope: DesignScope, note: str = "") -> DesignScop
         raise ValueError("请先检查并确认已过期的子级设计")
     scope.status = DesignStatus.approved
     db.add(Approval(scope_id=scope.id, revision=scope.revision, note=note))
+    sync_shared_resources_from_scope(db, scope)
     db.commit()
     db.refresh(scope)
     return scope
+
+
+def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
+    category_by_kind = {
+        "function": "function",
+        "interface": "interface",
+        "type": "type",
+        "data": "type",
+    }
+    for node in scope.nodes:
+        category = category_by_kind.get(node.kind)
+        details = dict(node.details or {})
+        if not category and not details.get("shared"):
+            continue
+        category = category or "other"
+        stable_key = f"design:{scope.id}:{node.node_key}"
+        item = db.scalar(
+            select(SharedResource).where(
+                SharedResource.project_id == scope.project_id,
+                SharedResource.stable_key == stable_key,
+            )
+        )
+        signature = str(details.get("signature") or details.get("endpoint") or "")
+        if not item:
+            item = SharedResource(
+                project_id=scope.project_id,
+                stable_key=stable_key,
+                category=category,
+                name=node.label,
+                source="design",
+            )
+            db.add(item)
+        item.name = node.label
+        item.signature = signature
+        item.description = node.description
+        item.provider = scope.name
+        item.implementation_status = "planned"
+        item.details = details
 
 
 def can_implement(db: Session, scope: DesignScope) -> tuple[bool, str]:

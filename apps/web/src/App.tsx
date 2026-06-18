@@ -1,17 +1,24 @@
 import {
   BellOutlined,
   CheckCircleFilled,
+  CodeOutlined,
   MenuFoldOutlined,
+  MenuUnfoldOutlined,
+  OrderedListOutlined,
+  PlayCircleOutlined,
 } from "@ant-design/icons";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Breadcrumb, Button, Tooltip } from "antd";
 import { useEffect, useMemo, useState } from "react";
 
 import { api } from "./api";
 import { DesignCanvas } from "./components/DesignCanvas";
+import { ExecutionPanel } from "./components/ExecutionPanel";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { NewProjectModal } from "./components/NewProjectModal";
 import { ProjectSidebar } from "./components/ProjectSidebar";
+import { QueuePanel } from "./components/QueuePanel";
+import { RuntimePanel } from "./components/RuntimePanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { TaskLog } from "./components/TaskLog";
 import { useEventStream } from "./hooks/useEventStream";
@@ -20,9 +27,13 @@ import { useWorkspaceStore } from "./store";
 
 export default function App() {
   useEventStream();
+  const queryClient = useQueryClient();
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [logOpen, setLogOpen] = useState(false);
+  const [activeBottomTab, setActiveBottomTab] = useState<
+    "execution" | "queue" | "tasks" | "runtime"
+  >();
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const selectedProjectId = useWorkspaceStore((state) => state.selectedProjectId);
   const selectedScopeId = useWorkspaceStore((state) => state.selectedScopeId);
   const jobs = useWorkspaceStore((state) => state.jobs);
@@ -57,6 +68,12 @@ export default function App() {
     queryFn: () => api.jobs(selectedProjectId),
     refetchInterval: 5_000,
   });
+  const queueQuery = useQuery({
+    queryKey: ["implementationQueue", selectedProjectId],
+    queryFn: () => api.implementationQueue(selectedProjectId),
+    enabled: Boolean(selectedProjectId),
+    refetchInterval: 5_000,
+  });
 
   useEffect(() => {
     if (!selectedProjectId && projectsQuery.data?.length) {
@@ -77,18 +94,136 @@ export default function App() {
     if (jobsQuery.data) setJobs(jobsQuery.data);
   }, [jobsQuery.data, setJobs]);
 
+  useEffect(() => {
+    if (
+      jobs.some(
+        (job) =>
+          job.kind === "implementation" &&
+          (job.status === "running" || job.status === "queued"),
+      )
+    ) {
+      setActiveBottomTab("execution");
+    }
+  }, [jobs]);
+
   const projects = projectsQuery.data ?? [];
   const scopes = scopesQuery.data ?? [];
   const project = projects.find((item) => item.id === selectedProjectId);
   const scope = scopes.find((item) => item.id === selectedScopeId);
   const provider = providersQuery.data?.find((item) => item.is_active);
+  const implementationQueue = queueQuery.data ?? [];
   const runningCount = useMemo(
     () => jobs.filter((job) => job.status === "running" || job.status === "queued").length,
     [jobs],
   );
+  const queueCount = implementationQueue.length;
+  const bottomOpen = Boolean(activeBottomTab);
+  const invalidateExecutionState = () => {
+    void queryClient.invalidateQueries({ queryKey: ["jobs", selectedProjectId] });
+    void queryClient.invalidateQueries({ queryKey: ["implementationQueue", selectedProjectId] });
+    void queryClient.invalidateQueries({ queryKey: ["scopes", selectedProjectId] });
+  };
+  const retryImplementationMutation = useMutation({
+    mutationFn: (jobId: string) => api.retryImplementationJob(jobId),
+    onSuccess: (run) => {
+      setActiveBottomTab("execution");
+      invalidateExecutionState();
+      recordOperation({
+        projectId: selectedProjectId,
+        message: "组件实现任务已重新启动",
+        result: { run_id: run.id, scope_id: run.scope_id },
+      });
+    },
+    onError: (error) => {
+      recordOperation({
+        projectId: selectedProjectId,
+        status: "failed",
+        message: "重试组件实现失败",
+        error: error.message,
+      });
+    },
+  });
+  const confirmCommandMutation = useMutation({
+    mutationFn: (jobId: string) => api.confirmImplementationCommand(jobId),
+    onSuccess: (run) => {
+      setActiveBottomTab("execution");
+      invalidateExecutionState();
+      recordOperation({
+        projectId: selectedProjectId,
+        message: "已确认失败命令并继续组件实现",
+        result: { run_id: run.id, scope_id: run.scope_id },
+      });
+    },
+    onError: (error) => {
+      recordOperation({
+        projectId: selectedProjectId,
+        status: "failed",
+        message: "确认失败命令失败",
+        error: error.message,
+      });
+    },
+  });
+  const updateQueueMutation = useMutation({
+    mutationFn: ({
+      runId,
+      patch,
+    }: {
+      runId: string;
+      patch: { priority?: number; max_attempts?: number };
+    }) => api.updateImplementationQueueItem(runId, patch),
+    onSuccess: () => {
+      invalidateExecutionState();
+    },
+    onError: (error) => {
+      recordOperation({
+        projectId: selectedProjectId,
+        status: "failed",
+        message: "调整实现队列失败",
+        error: error.message,
+      });
+    },
+  });
+  const retryQueueMutation = useMutation({
+    mutationFn: (runId: string) => api.retryImplementation(runId),
+    onSuccess: (run) => {
+      setActiveBottomTab("queue");
+      invalidateExecutionState();
+      recordOperation({
+        projectId: selectedProjectId,
+        message: "实现队列任务已重试",
+        result: { run_id: run.id, scope_id: run.scope_id },
+      });
+    },
+  });
+  const completeQueueMutation = useMutation({
+    mutationFn: (runId: string) => api.completeImplementation(runId),
+    onSuccess: (run) => {
+      invalidateExecutionState();
+      recordOperation({
+        projectId: selectedProjectId,
+        message: "实现队列任务已手动完成",
+        result: { run_id: run.id, scope_id: run.scope_id },
+      });
+    },
+  });
+  const cancelQueueMutation = useMutation({
+    mutationFn: (jobId: string) => api.cancelJob(jobId),
+    onSuccess: (job) => {
+      invalidateExecutionState();
+      recordOperation({
+        projectId: selectedProjectId,
+        message: "实现队列任务已取消",
+        result: { job_id: job.id },
+      });
+    },
+  });
 
   return (
-    <div className={`workspace ${logOpen ? "workspace--with-log" : ""}`}>
+    <div
+      className={`workspace ${bottomOpen ? "workspace--with-log" : ""} ${
+        sidebarCollapsed ? "workspace--sidebar-collapsed" : ""
+      }`}
+    >
       <ProjectSidebar
         projects={projects}
         scopes={scopes}
@@ -98,7 +233,12 @@ export default function App() {
       <header className="topbar">
         <div className="topbar__context">
           <Tooltip title="项目导航">
-            <Button type="text" icon={<MenuFoldOutlined />} />
+            <Button
+              type="text"
+              aria-pressed={sidebarCollapsed}
+              icon={sidebarCollapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+              onClick={() => setSidebarCollapsed((value) => !value)}
+            />
           </Tooltip>
           <Breadcrumb
             items={[
@@ -140,12 +280,44 @@ export default function App() {
             </button>
           )}
           <Button
-            type={logOpen ? "primary" : "default"}
-            ghost={logOpen}
+            type={activeBottomTab === "execution" ? "primary" : "default"}
+            ghost={activeBottomTab === "execution"}
+            icon={<CodeOutlined />}
+            onClick={() =>
+              setActiveBottomTab((value) => value === "execution" ? undefined : "execution")
+            }
+          >
+            执行
+          </Button>
+          <Button
+            type={activeBottomTab === "queue" ? "primary" : "default"}
+            ghost={activeBottomTab === "queue"}
+            icon={<OrderedListOutlined />}
+            onClick={() =>
+              setActiveBottomTab((value) => value === "queue" ? undefined : "queue")
+            }
+          >
+            队列{queueCount > 0 ? ` ${queueCount}` : ""}
+          </Button>
+          <Button
+            type={activeBottomTab === "tasks" ? "primary" : "default"}
+            ghost={activeBottomTab === "tasks"}
             icon={<BellOutlined />}
-            onClick={() => setLogOpen((value) => !value)}
+            onClick={() =>
+              setActiveBottomTab((value) => value === "tasks" ? undefined : "tasks")
+            }
           >
             任务{runningCount > 0 ? ` ${runningCount}` : ""}
+          </Button>
+          <Button
+            type={activeBottomTab === "runtime" ? "primary" : "default"}
+            ghost={activeBottomTab === "runtime"}
+            icon={<PlayCircleOutlined />}
+            onClick={() =>
+              setActiveBottomTab((value) => value === "runtime" ? undefined : "runtime")
+            }
+          >
+            启动
           </Button>
         </div>
       </header>
@@ -156,9 +328,76 @@ export default function App() {
         project={project}
         scope={scope}
         hasProvider={Boolean(provider?.has_api_key)}
+        onImplementationStarted={() => {
+          setActiveBottomTab("execution");
+          invalidateExecutionState();
+          window.setTimeout(() => {
+            invalidateExecutionState();
+          }, 800);
+        }}
         onSettings={() => setSettingsOpen(true)}
       />
-      <TaskLog jobs={jobs} open={logOpen} />
+      {bottomOpen && (
+        <section className="bottom-workbench">
+          <div className="bottom-workbench__tabs">
+            {[
+              ["execution", "执行"],
+              ["queue", `队列 ${queueCount}`],
+              ["tasks", `任务 ${runningCount}`],
+              ["runtime", "项目启动"],
+            ].map(([key, label]) => (
+              <button
+                type="button"
+                key={key}
+                className={activeBottomTab === key ? "is-active" : ""}
+                onClick={() => setActiveBottomTab(key as typeof activeBottomTab)}
+              >
+                {label}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="bottom-workbench__close"
+              onClick={() => setActiveBottomTab(undefined)}
+            >
+              ×
+            </button>
+          </div>
+          <div className="bottom-workbench__content">
+            {activeBottomTab === "execution" && (
+              <ExecutionPanel
+                jobs={jobs}
+                open
+                confirmingJobId={confirmCommandMutation.variables}
+                retryingJobId={retryImplementationMutation.variables}
+                onConfirmCommand={(job) => confirmCommandMutation.mutate(job.id)}
+                onRetry={(job) => retryImplementationMutation.mutate(job.id)}
+              />
+            )}
+            {activeBottomTab === "queue" && (
+              <QueuePanel
+                queue={implementationQueue}
+                jobs={jobs}
+                open
+                updatingRunId={updateQueueMutation.variables?.runId}
+                retryingRunId={retryQueueMutation.variables}
+                completingRunId={completeQueueMutation.variables}
+                cancellingJobId={cancelQueueMutation.variables}
+                onUpdate={(run, patch) =>
+                  updateQueueMutation.mutate({ runId: run.id, patch })
+                }
+                onRetry={(run) => retryQueueMutation.mutate(run.id)}
+                onComplete={(run) => completeQueueMutation.mutate(run.id)}
+                onCancel={(run) => run.job_id && cancelQueueMutation.mutate(run.job_id)}
+              />
+            )}
+            {activeBottomTab === "tasks" && <TaskLog jobs={jobs} open />}
+            {activeBottomTab === "runtime" && (
+              <RuntimePanel projectId={selectedProjectId} />
+            )}
+          </div>
+        </section>
+      )}
       <NewProjectModal
         open={projectModalOpen}
         defaultRoot={settingsQuery.data?.default_projects_root}

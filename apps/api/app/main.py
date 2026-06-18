@@ -11,7 +11,7 @@ from app.db import SessionLocal, create_schema, migrate_schema
 from app.events import event_bus
 from app.locale import current_locale
 from app.models import ImplementationRun, Job, JobStatus
-from app.routers import designs, implementations, projects, settings
+from app.routers import designs, implementations, projects, runtime, settings, workspace_features
 
 
 @asynccontextmanager
@@ -30,11 +30,17 @@ async def lifespan(_: FastAPI):
             )
         )
         db.execute(
+            update(models.RuntimeSession)
+            .where(models.RuntimeSession.status == JobStatus.running)
+            .values(status=JobStatus.interrupted)
+        )
+        db.execute(
             update(ImplementationRun)
             .where(ImplementationRun.status == JobStatus.running)
             .values(status=JobStatus.interrupted)
         )
         db.commit()
+    implementations.ensure_queue_worker()
     yield
 
 
@@ -67,6 +73,8 @@ for router in (
     projects.router,
     designs.router,
     implementations.router,
+    workspace_features.router,
+    runtime.router,
 ):
     app.include_router(router, prefix=app_settings.api_prefix)
 

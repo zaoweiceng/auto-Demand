@@ -10,6 +10,7 @@ from app.db import get_db
 from app.events import event_bus
 from app.models import (
     AppSetting,
+    DesignNode,
     DesignScope,
     Job,
     JobStatus,
@@ -137,11 +138,15 @@ async def generate_intake(project_id: str, db: Session = Depends(get_db)) -> Job
     db.add(job)
     db.commit()
     try:
-        brief, plan = await create_intake(db, project)
+        brief, plan, technology = await create_intake(db, project)
         job.status = JobStatus.completed
         job.progress = 100
         job.message = "项目简报与实施计划已生成"
-        job.result = {"brief": brief.model_dump(), "plan": plan.model_dump()}
+        job.result = {
+            "brief": brief.model_dump(),
+            "plan": plan.model_dump(),
+            "technology": technology.model_dump(),
+        }
     except Exception as exc:
         job.status = JobStatus.failed
         job.error = str(exc)
@@ -172,15 +177,145 @@ def latest_intake(project_id: str, db: Session = Depends(get_db)) -> dict:
     return {"brief": brief.content if brief else None, "plan": plan.content if plan else None}
 
 
+def scope_sort_key(
+    scope: DesignScope,
+    node_by_id: dict[str, DesignNode],
+) -> tuple[float, float, str]:
+    source_node = node_by_id.get(scope.source_node_id or "")
+    if source_node:
+        position = source_node.position or {}
+        return (
+            float(position.get("y", 0)),
+            float(position.get("x", 0)),
+            source_node.label,
+        )
+    return (0, 0, scope.name)
+
+
+def scope_display_metadata(
+    scopes: list[DesignScope],
+) -> tuple[dict[str, str | None], dict[str, int], list[DesignScope]]:
+    node_by_id = {node.id: node for scope in scopes for node in scope.nodes}
+    node_by_scope_key = {
+        (node.scope_id, node.node_key): node
+        for scope in scopes
+        for node in scope.nodes
+    }
+    scope_by_source_node_id = {
+        scope.source_node_id: scope
+        for scope in scopes
+        if scope.source_node_id
+    }
+    scopes_by_id = {scope.id: scope for scope in scopes}
+    display_parents: dict[str, str | None] = {}
+    for scope in scopes:
+        display_parent_id = scope.parent_scope_id
+        source_node = node_by_id.get(scope.source_node_id or "")
+        if source_node and source_node.parent_node_id:
+            container_node = node_by_scope_key.get(
+                (source_node.scope_id, source_node.parent_node_id)
+            )
+            container_scope = (
+                scope_by_source_node_id.get(container_node.id)
+                if container_node
+                else None
+            )
+            if container_scope:
+                display_parent_id = container_scope.id
+        display_parents[scope.id] = display_parent_id
+
+    display_depths: dict[str, int] = {}
+
+    def display_depth(scope_id: str, seen: set[str] | None = None) -> int:
+        if scope_id in display_depths:
+            return display_depths[scope_id]
+        seen = seen or set()
+        if scope_id in seen:
+            display_depths[scope_id] = scopes_by_id[scope_id].depth
+            return display_depths[scope_id]
+        parent_id = display_parents.get(scope_id)
+        if parent_id and parent_id in scopes_by_id:
+            depth = display_depth(parent_id, seen | {scope_id}) + 1
+        else:
+            depth = 0
+        display_depths[scope_id] = depth
+        return depth
+
+    for scope in scopes:
+        display_depth(scope.id)
+
+    children: dict[str | None, list[DesignScope]] = {}
+    for scope in scopes:
+        parent_id = display_parents[scope.id]
+        if parent_id not in scopes_by_id:
+            parent_id = None
+        children.setdefault(parent_id, []).append(scope)
+    for siblings in children.values():
+        siblings.sort(key=lambda item: scope_sort_key(item, node_by_id))
+
+    ordered: list[DesignScope] = []
+    seen: set[str] = set()
+
+    def append_branch(parent_id: str | None) -> None:
+        for scope in children.get(parent_id, []):
+            if scope.id in seen:
+                continue
+            seen.add(scope.id)
+            ordered.append(scope)
+            append_branch(scope.id)
+
+    append_branch(None)
+    for scope in scopes:
+        if scope.id not in seen:
+            ordered.append(scope)
+    return display_parents, display_depths, ordered
+
+
+def unique_display_scopes(scopes: list[DesignScope]) -> list[DesignScope]:
+    display_parents, _, ordered = scope_display_metadata(scopes)
+    result: list[DesignScope] = []
+    seen: set[tuple[str | None, str | None]] = set()
+    display_seen: dict[tuple[str | None, str], int] = {}
+    for scope in ordered:
+        key = (scope.parent_scope_id, scope.source_node_id)
+        if scope.source_node_id and key in seen:
+            continue
+        seen.add(key)
+        if scope.source_node_id:
+            display_key = (display_parents.get(scope.id), scope.name)
+            existing_index = display_seen.get(display_key)
+            if existing_index is not None:
+                existing = result[existing_index]
+                existing_reparented = display_parents.get(existing.id) != existing.parent_scope_id
+                current_reparented = display_parents.get(scope.id) != scope.parent_scope_id
+                if current_reparented and not existing_reparented:
+                    result[existing_index] = scope
+                continue
+            display_seen[display_key] = len(result)
+        result.append(scope)
+    return result
+
+
 @router.get("/projects/{project_id}/scopes", response_model=list[ScopeRead])
-def list_project_scopes(project_id: str, db: Session = Depends(get_db)) -> list[DesignScope]:
-    return list(
+def list_project_scopes(project_id: str, db: Session = Depends(get_db)) -> list[ScopeRead]:
+    scopes = list(
         db.scalars(
             select(DesignScope)
             .where(DesignScope.project_id == project_id)
             .order_by(DesignScope.depth, DesignScope.created_at)
         ).all()
     )
+    scopes = unique_display_scopes(scopes)
+    display_parents, display_depths, ordered = scope_display_metadata(scopes)
+    return [
+        ScopeRead.model_validate(scope).model_copy(
+            update={
+                "display_parent_scope_id": display_parents[scope.id],
+                "display_depth": display_depths[scope.id],
+            }
+        )
+        for scope in ordered
+    ]
 
 
 @router.get("/projects/{project_id}/git/status")

@@ -81,6 +81,32 @@ class Project(TimestampMixin, Base):
     )
 
 
+class TechnologyRoute(TimestampMixin, Base):
+    __tablename__ = "technology_routes"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(30), default="draft")
+    content: Mapped[Any] = mapped_column(JSON, default=dict)
+
+
+class SharedResource(TimestampMixin, Base):
+    __tablename__ = "shared_resources"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    stable_key: Mapped[str] = mapped_column(String(300))
+    category: Mapped[str] = mapped_column(String(50))
+    name: Mapped[str] = mapped_column(String(250))
+    signature: Mapped[str] = mapped_column(Text, default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    provider: Mapped[str] = mapped_column(String(250), default="")
+    source: Mapped[str] = mapped_column(String(50), default="manual")
+    implementation_status: Mapped[str] = mapped_column(String(30), default="planned")
+    details: Mapped[Any] = mapped_column(JSON, default=dict)
+
+
 class ProjectBriefRevision(TimestampMixin, Base):
     __tablename__ = "project_brief_revisions"
 
@@ -198,8 +224,53 @@ class ImplementationRun(TimestampMixin, Base):
     scope_id: Mapped[str] = mapped_column(ForeignKey("design_scopes.id", ondelete="CASCADE"))
     job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"))
     status: Mapped[JobStatus] = mapped_column(Enum(JobStatus), default=JobStatus.queued)
+    priority: Mapped[int] = mapped_column(Integer, default=0)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
     plan: Mapped[Any] = mapped_column(JSON)
     summary: Mapped[str] = mapped_column(Text, default="")
+
+
+class DesignExpansionRun(TimestampMixin, Base):
+    __tablename__ = "design_expansion_runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    root_scope_id: Mapped[str] = mapped_column(
+        ForeignKey("design_scopes.id", ondelete="CASCADE")
+    )
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"))
+    status: Mapped[JobStatus] = mapped_column(Enum(JobStatus), default=JobStatus.queued)
+    max_depth: Mapped[int] = mapped_column(Integer, default=6)
+    node_limit: Mapped[int] = mapped_column(Integer, default=120)
+    processed_nodes: Mapped[int] = mapped_column(Integer, default=0)
+    generated_scopes: Mapped[int] = mapped_column(Integer, default=0)
+    failed_branches: Mapped[Any] = mapped_column(JSON, default=list)
+
+
+class StartupConfig(TimestampMixin, Base):
+    __tablename__ = "startup_configs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(200))
+    command: Mapped[str] = mapped_column(Text)
+    working_directory: Mapped[str] = mapped_column(String(500), default=".")
+    service_type: Mapped[str] = mapped_column(String(50), default="service")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    detected: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class RuntimeSession(TimestampMixin, Base):
+    __tablename__ = "runtime_sessions"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    config_id: Mapped[str] = mapped_column(ForeignKey("startup_configs.id", ondelete="CASCADE"))
+    status: Mapped[JobStatus] = mapped_column(Enum(JobStatus), default=JobStatus.queued)
+    pid: Mapped[int | None] = mapped_column(Integer)
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    log_text: Mapped[str] = mapped_column(Text, default="")
 
 
 class CommandRun(TimestampMixin, Base):

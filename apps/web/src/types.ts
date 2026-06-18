@@ -65,9 +65,11 @@ export interface DesignScope {
   id: string;
   project_id: string;
   parent_scope_id?: string;
+  display_parent_scope_id?: string;
   source_node_id?: string;
   name: string;
   depth: number;
+  display_depth?: number;
   status: DesignStatus;
   revision: number;
   viewport?: { x: number; y: number; zoom: number };
@@ -148,6 +150,9 @@ export interface ImplementationRun {
   scope_id: string;
   job_id?: string;
   status: JobStatus;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
   plan: {
     summary: string;
     files: Array<{ path: string; action: string; content: string }>;
@@ -169,4 +174,80 @@ export interface DesignRevision {
     edges: EdgePayload[];
   };
   created_at: string;
+}
+
+export interface TechnologyItem {
+  category: string;
+  name: string;
+  choice: string;
+  purpose: string;
+}
+
+export interface TechnologyRoute {
+  id: string;
+  project_id: string;
+  revision: number;
+  status: "draft" | "approved";
+  content: {
+    summary: string;
+    items: TechnologyItem[];
+  };
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SharedResource {
+  id: string;
+  project_id: string;
+  stable_key: string;
+  category: "function" | "interface" | "api" | "type" | "variable" | "other";
+  name: string;
+  signature: string;
+  description: string;
+  provider: string;
+  source: string;
+  implementation_status: "planned" | "implemented";
+  details: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DesignExpansion {
+  id: string;
+  project_id: string;
+  root_scope_id: string;
+  job_id?: string;
+  status: JobStatus;
+  max_depth: number;
+  node_limit: number;
+  processed_nodes: number;
+  generated_scopes: number;
+  failed_branches: Array<Record<string, unknown>>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StartupConfig {
+  id: string;
+  project_id: string;
+  name: string;
+  command: string;
+  working_directory: string;
+  service_type: "frontend" | "backend" | "service" | "worker" | "other";
+  sort_order: number;
+  detected: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RuntimeSession {
+  id: string;
+  project_id: string;
+  config_id: string;
+  status: JobStatus;
+  pid?: number;
+  exit_code?: number;
+  log_text: string;
+  created_at: string;
+  updated_at: string;
 }

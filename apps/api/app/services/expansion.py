@@ -1,0 +1,147 @@
+import asyncio
+from collections import deque
+
+from sqlalchemy import select
+
+from app.db import SessionLocal
+from app.events import event_bus
+from app.models import (
+    DesignExpansionRun,
+    DesignNode,
+    DesignScope,
+    Job,
+    JobStatus,
+    Project,
+)
+from app.schemas import DesignExpansionRead, JobRead
+from app.services.design import generate_scope
+
+running_expansions: dict[str, asyncio.Task] = {}
+
+
+def launch_expansion(run_id: str) -> None:
+    task = running_expansions.get(run_id)
+    if task and not task.done():
+        return
+    task = asyncio.create_task(execute_expansion(run_id))
+    running_expansions[run_id] = task
+    task.add_done_callback(lambda _: running_expansions.pop(run_id, None))
+
+
+async def publish(run: DesignExpansionRun, job: Job) -> None:
+    await event_bus.publish(
+        {
+            "type": "design.expansion.updated",
+            "expansion": DesignExpansionRead.model_validate(run).model_dump(mode="json"),
+        }
+    )
+    await event_bus.publish(
+        {
+            "type": "job.updated",
+            "job": JobRead.model_validate(job).model_dump(mode="json"),
+        }
+    )
+
+
+async def execute_expansion(run_id: str) -> None:
+    with SessionLocal() as db:
+        run = db.get(DesignExpansionRun, run_id)
+        if not run:
+            return
+        project = db.get(Project, run.project_id)
+        root = db.get(DesignScope, run.root_scope_id)
+        job = db.get(Job, run.job_id) if run.job_id else None
+        if not project or not root or not job:
+            return
+        run.status = JobStatus.running
+        job.status = JobStatus.running
+        job.message = "正在递归设计子组件"
+        job.progress = 1
+        db.commit()
+        await publish(run, job)
+
+        queue: deque[DesignScope] = deque([root])
+        visited_nodes = 0
+        failures: list[dict[str, str]] = []
+        try:
+            while queue:
+                parent = queue.popleft()
+                nodes = list(
+                    db.scalars(
+                        select(DesignNode).where(
+                            DesignNode.scope_id == parent.id,
+                            DesignNode.has_children.is_(True),
+                            DesignNode.kind != "function",
+                        )
+                    ).all()
+                )
+                for node in nodes:
+                    visited_nodes += 1
+                    run.processed_nodes = visited_nodes
+                    if visited_nodes > run.node_limit:
+                        raise ValueError(f"递归设计超过节点上限 {run.node_limit}")
+                    if parent.depth >= run.max_depth:
+                        failures.append(
+                            {
+                                "scope_id": parent.id,
+                                "node_key": node.node_key,
+                                "label": node.label,
+                                "error": f"超过最大递归深度 {run.max_depth}",
+                            }
+                        )
+                        continue
+                    existing = db.scalar(
+                        select(DesignScope).where(
+                            DesignScope.parent_scope_id == parent.id,
+                            DesignScope.source_node_id == node.id,
+                        )
+                    )
+                    try:
+                        child = existing or await generate_scope(
+                            db,
+                            project,
+                            parent,
+                            node,
+                            allow_unapproved_parent=True,
+                        )
+                        if not existing:
+                            run.generated_scopes += 1
+                        queue.append(child)
+                    except Exception as exc:
+                        failures.append(
+                            {
+                                "scope_id": parent.id,
+                                "node_key": node.node_key,
+                                "label": node.label,
+                                "error": str(exc),
+                            }
+                        )
+                    run.failed_branches = failures
+                    job.progress = min(95, 5 + visited_nodes)
+                    job.message = f"正在细化：{node.label}"
+                    db.commit()
+                    await publish(run, job)
+            run.failed_branches = failures
+            run.status = JobStatus.failed if failures else JobStatus.completed
+            job.status = run.status
+            job.progress = 100
+            job.message = (
+                f"递归设计完成，生成 {run.generated_scopes} 个层级"
+                if not failures
+                else f"递归设计完成，但有 {len(failures)} 个分支需要重试"
+            )
+            job.error = failures[0]["error"] if failures else None
+            job.result = {
+                "expansion_id": run.id,
+                "generated_scopes": run.generated_scopes,
+                "failed_branches": failures,
+            }
+            db.commit()
+            await publish(run, job)
+        except Exception as exc:
+            run.status = JobStatus.failed
+            job.status = JobStatus.failed
+            job.error = str(exc)
+            job.message = "递归设计失败"
+            db.commit()
+            await publish(run, job)

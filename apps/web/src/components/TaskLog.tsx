@@ -12,7 +12,11 @@ interface Props {
 export function TaskLog({ jobs, open }: Props) {
   if (!open) return null;
   return (
-    <section className="task-log">
+    <section className="task-log bottom-panel">
+      <div className="bottom-panel__header">
+        <strong>任务日志</strong>
+        <Tag>{jobs.length}</Tag>
+      </div>
       {jobs.length === 0 ? (
         <div className="task-log__empty">任务日志会显示在这里</div>
       ) : (

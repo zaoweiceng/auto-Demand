@@ -45,6 +45,7 @@ import {
   getArchitectureRole,
   isArchitectureLayerNode,
 } from "../utils/layout";
+import { ProjectOverviewTabs } from "./ProjectOverviewTabs";
 
 const nodeKinds: Array<{ value: NodeKind; label: string }> = [
   { value: "system", label: "系统" },
@@ -62,6 +63,7 @@ interface Props {
   project?: Project;
   scope?: DesignScope;
   hasProvider: boolean;
+  onImplementationStarted?: () => void;
   onSettings: () => void;
 }
 
@@ -69,6 +71,7 @@ export function InspectorPanel({
   project,
   scope,
   hasProvider,
+  onImplementationStarted,
   onSettings,
 }: Props) {
   const { message, modal } = App.useApp();
@@ -80,6 +83,8 @@ export function InspectorPanel({
   const setScope = useWorkspaceStore((state) => state.setScope);
   const [instruction, setInstruction] = useState("");
   const [implementation, setImplementation] = useState<ImplementationRun>();
+  const [implementationModalOpen, setImplementationModalOpen] = useState(false);
+  const [implementationInstruction, setImplementationInstruction] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
 
   const intakeQuery = useQuery({
@@ -96,6 +101,12 @@ export function InspectorPanel({
     queryKey: ["graph", scope?.id],
     queryFn: () => api.graph(scope!.id),
     enabled: Boolean(scope && scope.depth === 0),
+  });
+  const expansionsQuery = useQuery({
+    queryKey: ["expansions", project?.id],
+    queryFn: () => api.expansions(project!.id),
+    enabled: Boolean(project && scope?.depth === 0),
+    refetchInterval: 3_000,
   });
   const intakeMutation = useMutation({
     mutationFn: () => api.intake(project!.id),
@@ -218,10 +229,14 @@ export function InspectorPanel({
       });
     },
   });
-  const implementationMutation = useMutation({
-    mutationFn: () => api.previewImplementation(scope!.id),
+  const implementationMutation = useMutation<ImplementationRun, Error, string>({
+    mutationFn: (requestedInstruction = "") =>
+      api.previewImplementation(scope!.id, requestedInstruction),
     onSuccess: (run) => {
       setImplementation(run);
+      setImplementationModalOpen(true);
+      setImplementationInstruction("");
+      message.success("组件实现计划已生成");
       recordOperation({
         projectId: project?.id,
         message: "组件实现计划已生成",
@@ -241,14 +256,16 @@ export function InspectorPanel({
   });
   const approveImplementation = useMutation({
     mutationFn: () => api.approveImplementation(implementation!.id),
-    onSuccess: () => {
+    onSuccess: (run) => {
       message.success("实现任务已启动");
-      setImplementation(undefined);
-      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      setImplementation(run);
+      setImplementationModalOpen(false);
+      onImplementationStarted?.();
+      void queryClient.invalidateQueries({ queryKey: ["jobs", project?.id] });
       recordOperation({
         projectId: project?.id,
         message: "组件实现任务已批准启动",
-        result: { scope_id: scope?.id },
+        result: { scope_id: scope?.id, run_id: run.id },
       });
     },
     onError: (error) => {
@@ -289,6 +306,7 @@ export function InspectorPanel({
     },
   });
   const isRootScope = scope?.depth === 0;
+  const implementationSubmitted = Boolean(implementation?.job_id);
   const layerOptions = (graphQuery.data?.nodes ?? [])
     .filter((node) => isArchitectureLayerNode(node))
     .map((node) => ({ value: node.node_key, label: node.label }));
@@ -389,6 +407,25 @@ export function InspectorPanel({
           action={<Button size="small" onClick={onSettings}>配置</Button>}
           className="form-alert"
         />
+      )}
+      {isRootScope && (
+        <section className="inspector-section inspector-section--overview">
+          <ProjectOverviewTabs projectId={project.id} />
+          {expansionsQuery.data?.[0] && (
+            <Alert
+              type={expansionsQuery.data[0].status === "failed" ? "warning" : "info"}
+              showIcon
+              message={`递归设计：${designStatusLabels[
+                expansionsQuery.data[0].status === "completed"
+                  ? "approved"
+                  : expansionsQuery.data[0].status === "failed"
+                    ? "failed"
+                    : "implementing"
+              ]}`}
+              description={`已生成 ${expansionsQuery.data[0].generated_scopes} 个子级，处理 ${expansionsQuery.data[0].processed_nodes} 个节点`}
+            />
+          )}
+        </section>
       )}
       {selectedNode ? (
         <section className="inspector-section">
@@ -494,6 +531,66 @@ export function InspectorPanel({
       </section>
 
       <div className="inspector-actions">
+        {implementationMutation.isPending && (
+          <Alert
+            type="info"
+            showIcon
+            message="正在生成组件实现计划"
+            description="模型正在分析设计和仓库结构，完成后会打开实现计划预览。"
+          />
+        )}
+        {implementation && !implementationMutation.isPending && (
+          <div className="implementation-staged">
+            <div>
+              <strong>
+                {implementationSubmitted
+                  ? implementation.status === "running"
+                    ? "实现中"
+                    : "已提交执行队列"
+                  : "已暂存实现计划"}
+              </strong>
+              <span>
+                {implementation.plan.files.length} 个文件 · {implementation.plan.commands.length} 条命令
+              </span>
+            </div>
+            <Typography.Paragraph>{implementation.summary}</Typography.Paragraph>
+            <Input.TextArea
+              rows={3}
+              value={implementationInstruction}
+              disabled={implementationSubmitted}
+              onChange={(event) => setImplementationInstruction(event.target.value)}
+              placeholder={
+                implementationSubmitted
+                  ? "实现任务已提交执行队列，可在底部队列面板调整优先级或重试。"
+                  : "输入修改意见后点击“修改实现”重新生成计划"
+              }
+            />
+            <Space wrap>
+              <Button size="small" onClick={() => setImplementationModalOpen(true)}>
+                查看计划
+              </Button>
+              {!implementationSubmitted && (
+                <>
+                  <Button
+                    size="small"
+                    loading={implementationMutation.isPending}
+                    onClick={() => implementationMutation.mutate(implementationInstruction)}
+                  >
+                    修改实现
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={approveImplementation.isPending}
+                    onClick={() => approveImplementation.mutate()}
+                  >
+                    确认实现
+                  </Button>
+                </>
+              )}
+            </Space>
+          </div>
+        )}
         <Button
           block
           icon={<HistoryOutlined />}
@@ -509,7 +606,7 @@ export function InspectorPanel({
           onClick={() =>
             modal.confirm({
               title: "确认当前设计？",
-              content: "确认后可继续细化或生成实现计划。后续修改会创建新版本。",
+              content: "确认后会在后台递归生成子组件，直到核心函数层。新生成的子级仍需人工复核。",
               onOk: () => approveMutation.mutateAsync(),
             })
           }
@@ -521,10 +618,14 @@ export function InspectorPanel({
           type="primary"
           icon={<CodeOutlined />}
           loading={implementationMutation.isPending}
-          disabled={!hasProvider || scope.status !== "approved"}
-          onClick={() => implementationMutation.mutate()}
+          disabled={!hasProvider || scope.status !== "approved" || implementationSubmitted}
+          onClick={() => implementationMutation.mutate("")}
         >
-          预览组件实现
+          {implementationSubmitted
+            ? "已提交实现队列"
+            : implementationMutation.isPending
+              ? "正在生成实现计划"
+              : "预览组件实现"}
         </Button>
       </div>
 
@@ -571,19 +672,53 @@ export function InspectorPanel({
       </Modal>
 
       <Modal
-        title="确认组件实现"
-        open={Boolean(implementation)}
-        onCancel={() => setImplementation(undefined)}
-        okText="批准写入并验证"
-        cancelText="暂不实现"
-        confirmLoading={approveImplementation.isPending}
-        onOk={() => approveImplementation.mutate()}
+        title="组件实现计划"
+        open={implementationModalOpen}
+        onCancel={() => setImplementationModalOpen(false)}
+        footer={[
+          <Button key="discard" onClick={() => setImplementationModalOpen(false)}>
+            {implementationSubmitted ? "关闭" : "暂存实现"}
+          </Button>,
+          ...(!implementationSubmitted
+            ? [
+                <Button
+                  key="modify"
+                  loading={implementationMutation.isPending}
+                  disabled={!implementation}
+                  onClick={() => implementationMutation.mutate(implementationInstruction)}
+                >
+                  修改实现
+                </Button>,
+                <Button
+                  key="approve"
+                  type="primary"
+                  loading={approveImplementation.isPending}
+                  disabled={!implementation}
+                  onClick={() => approveImplementation.mutate()}
+                >
+                  确认实现
+                </Button>,
+              ]
+            : []),
+        ]}
         width={700}
       >
         {implementation && (
           <div className="implementation-preview">
             <Alert type="warning" showIcon message="批准后将写入目标项目，并在验证通过后提交 Git。" />
             <Typography.Paragraph>{implementation.summary}</Typography.Paragraph>
+            <strong>修改意见</strong>
+            <Input.TextArea
+              rows={3}
+              value={implementationInstruction}
+              disabled={implementationSubmitted}
+              onChange={(event) => setImplementationInstruction(event.target.value)}
+              placeholder={
+                implementationSubmitted
+                  ? "实现任务已提交执行队列。"
+                  : "例如：不要使用 Jest，改成 Vitest；或增加依赖安装前置步骤"
+              }
+            />
             <strong>文件变更</strong>
             {implementation.plan.files.map((file) => (
               <div className="file-change" key={file.path}>

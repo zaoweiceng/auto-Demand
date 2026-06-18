@@ -109,10 +109,10 @@ def run_git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedP
 
 def git_status(root: Path) -> dict[str, Any]:
     if not (root / ".git").exists():
-        return {"is_repository": False, "branch": None, "dirty": False}
+        return {"is_repository": False, "branch": None, "dirty": False, "changes": ""}
     branch = run_git(root, "branch", "--show-current", check=False).stdout.strip()
-    dirty = bool(run_git(root, "status", "--porcelain", check=False).stdout.strip())
-    return {"is_repository": True, "branch": branch, "dirty": dirty}
+    changes = run_git(root, "status", "--porcelain", check=False).stdout.strip()
+    return {"is_repository": True, "branch": branch, "dirty": bool(changes), "changes": changes}
 
 
 def ensure_git_branch(root: Path, slug: str) -> str:

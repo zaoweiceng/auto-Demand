@@ -1,9 +1,12 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import DesignNode, DesignRevision, DesignScope, Project
+from app.models import DesignNode, DesignRevision, DesignScope, DesignStatus, Project
+from app.routers.workspace_features import create_expansion
 from app.schemas import (
     ApprovalRequest,
     ArchitecturePayload,
@@ -20,12 +23,16 @@ from app.schemas import (
 from app.services.design import (
     approve_scope,
     breadcrumbs,
+    canonical_child_source,
     generate_scope,
+    latest_technology,
     redesign_scope,
     update_scope,
 )
 
 router = APIRouter(tags=["design"])
+root_generation_locks: dict[str, asyncio.Lock] = {}
+child_generation_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
 
 def get_scope_or_404(db: Session, scope_id: str) -> DesignScope:
@@ -40,18 +47,20 @@ async def generate_root_scope(project_id: str, db: Session = Depends(get_db)) ->
     project = db.get(Project, project_id)
     if not project:
         raise HTTPException(404, "未找到项目")
-    existing = db.scalar(
-        select(DesignScope).where(
-            DesignScope.project_id == project_id,
-            DesignScope.parent_scope_id.is_(None),
+    lock = root_generation_locks.setdefault(project_id, asyncio.Lock())
+    async with lock:
+        existing = db.scalar(
+            select(DesignScope).where(
+                DesignScope.project_id == project_id,
+                DesignScope.parent_scope_id.is_(None),
+            )
         )
-    )
-    if existing:
-        return existing
-    try:
-        return await generate_scope(db, project)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        if existing:
+            return existing
+        try:
+            return await generate_scope(db, project)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/scopes/{scope_id}/generate", response_model=ScopeRead)
@@ -74,18 +83,29 @@ async def generate_child_scope(
     )
     if not node:
         raise HTTPException(404, "未找到来源节点")
-    existing = db.scalar(
-        select(DesignScope).where(
-            DesignScope.parent_scope_id == parent.id,
-            DesignScope.source_node_id == node.id,
-        )
+    canonical_parent, canonical_node = canonical_child_source(db, parent, node)
+    lock = child_generation_locks.setdefault(
+        (canonical_parent.id, canonical_node.id),
+        asyncio.Lock(),
     )
-    if existing:
-        return existing
-    try:
-        return await generate_scope(db, project, parent, node)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    async with lock:
+        existing = db.scalar(
+            select(DesignScope).where(
+                DesignScope.parent_scope_id == canonical_parent.id,
+                DesignScope.source_node_id == canonical_node.id,
+            )
+        )
+        if existing:
+            return existing
+        try:
+            if canonical_parent.id != parent.id and parent.status not in {
+                DesignStatus.approved,
+                DesignStatus.implemented,
+            }:
+                raise ValueError("请先确认父级设计，再生成下一层设计")
+            return await generate_scope(db, project, canonical_parent, canonical_node)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/scopes/{scope_id}", response_model=ScopeGraph)
@@ -113,14 +133,19 @@ def save_scope(
 
 
 @router.post("/scopes/{scope_id}/approve", response_model=ScopeRead)
-def approve(
+async def approve(
     scope_id: str,
     payload: ApprovalRequest,
     db: Session = Depends(get_db),
 ) -> DesignScope:
     scope = get_scope_or_404(db, scope_id)
     try:
-        return approve_scope(db, scope, payload.note)
+        if payload.recursive:
+            latest_technology(db, scope.project_id, require_approved=True)
+        approved = approve_scope(db, scope, payload.note)
+        if payload.recursive:
+            create_expansion(db, approved)
+        return approved
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 

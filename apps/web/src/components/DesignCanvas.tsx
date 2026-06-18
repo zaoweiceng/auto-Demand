@@ -120,6 +120,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   const history = useRef<Array<{ nodes: SemanticFlowNode[]; edges: Edge[] }>>([]);
   const copiedNode = useRef<DesignNode | undefined>(undefined);
   const autoLayoutRevision = useRef<string | undefined>(undefined);
+  const pendingChildKeys = useRef<Set<string>>(new Set());
 
   const graphQuery = useQuery({
     queryKey: ["graph", scopeId],
@@ -127,14 +128,34 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
     enabled: Boolean(scopeId),
   });
   const childScopes = useMemo(
-    () =>
-      scopes.filter(
-        (scope) =>
+    () => {
+      const candidates = scopes.filter((scope) => {
+        const directSourceExpanded =
           scope.parent_scope_id === scopeId &&
           scope.source_node_id &&
-          expanded.has(scope.source_node_id),
-      ),
-    [expanded, scopeId, scopes],
+          expanded.has(scope.source_node_id);
+        if (directSourceExpanded) return true;
+        if (scope.display_parent_scope_id !== scopeId) return false;
+        const displaySource = graphQuery.data?.nodes.find(
+          (node) => node.label === scope.name,
+        );
+        return displaySource ? expanded.has(displaySource.id) : false;
+      });
+      const byDisplaySlot = new Map<string, DesignScope>();
+      candidates.forEach((scope) => {
+        const displayParentId = scope.display_parent_scope_id ?? scope.parent_scope_id;
+        const key = `${displayParentId ?? ""}:${scope.name}`;
+        const previous = byDisplaySlot.get(key);
+        const isReparented = scope.display_parent_scope_id && scope.parent_scope_id !== scopeId;
+        const previousIsReparented =
+          previous?.display_parent_scope_id && previous.parent_scope_id !== scopeId;
+        if (!previous || (isReparented && !previousIsReparented)) {
+          byDisplaySlot.set(key, scope);
+        }
+      });
+      return [...byDisplaySlot.values()];
+    },
+    [expanded, graphQuery.data?.nodes, scopeId, scopes],
   );
   const childQueries = useQueries({
     queries: childScopes.map((scope) => ({
@@ -181,9 +202,13 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
     childQueriesRef.current.forEach((query, queryIndex) => {
       if (!query.data) return;
       const childScope = childScopes[queryIndex];
-      const parent = graphQuery.data.nodes.find(
-        (node) => node.id === childScope.source_node_id,
-      );
+      const parent =
+        graphQuery.data.nodes.find((node) => node.id === childScope.source_node_id) ??
+        graphQuery.data.nodes.find(
+          (node) =>
+            childScope.display_parent_scope_id === graphQuery.data?.scope.id &&
+            node.label === childScope.name,
+        );
       if (!parent) return;
       query.data.nodes.forEach((node, index) => {
         nestedNodes.push({
@@ -352,6 +377,10 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
       parentScopeId: string;
       mode: "open" | "expand";
     }) => api.generateChild(parentScopeId, node.node_key),
+    onMutate: (variables) => {
+      const key = childRequestKey(variables.parentScopeId, variables.node);
+      pendingChildKeys.current.add(key);
+    },
     onSuccess: (scope, variables) => {
       void queryClient.invalidateQueries({ queryKey: ["scopes"] });
       if (variables.mode === "open") setScope(scope.id);
@@ -371,12 +400,42 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
         error: error.message,
       });
     },
+    onSettled: (_scope, _error, variables) => {
+      const key = childRequestKey(variables.parentScopeId, variables.node);
+      pendingChildKeys.current.delete(key);
+    },
   });
+
+  const childRequestKey = (parentScopeId: string, node: DesignNode) =>
+    `${parentScopeId}:${node.id}`;
+
+  const startChildGeneration = (
+    node: DesignNode,
+    mode: "open" | "expand",
+  ) => {
+    const parentScopeId = node.scope_id;
+    const key = childRequestKey(parentScopeId, node);
+    if (pendingChildKeys.current.has(key)) {
+      message.info("该子级设计正在生成中");
+      return;
+    }
+    pendingChildKeys.current.add(key);
+    childMutation.mutate({ node, parentScopeId, mode });
+  };
 
   const findChild = (node: DesignNode) =>
     scopes.find(
       (scope) =>
+        scope.display_parent_scope_id === node.scope_id &&
+        scope.parent_scope_id !== node.scope_id &&
+        scope.name === node.label,
+    ) ??
+    scopes.find(
+      (scope) =>
         scope.parent_scope_id === node.scope_id && scope.source_node_id === node.id,
+    ) ??
+    scopes.find(
+      (scope) => scope.display_parent_scope_id === node.scope_id && scope.name === node.label,
     );
 
   const openChild: NodeMouseHandler<SemanticFlowNode> = (_, node) => {
@@ -388,12 +447,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
         result: { scope_id: child.id, source_node_key: node.data.designNode.node_key },
       });
     }
-    else
-      childMutation.mutate({
-        node: node.data.designNode,
-        parentScopeId: node.data.designNode.scope_id,
-        mode: "open",
-      });
+    else startChildGeneration(node.data.designNode, "open");
   };
 
   const expandSelected = () => {
@@ -406,12 +460,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
         result: { scope_id: child.id, node_key: selectedNode.node_key },
       });
     }
-    else
-      childMutation.mutate({
-        node: selectedNode,
-        parentScopeId: selectedNode.scope_id,
-        mode: "expand",
-      });
+    else startChildGeneration(selectedNode, "expand");
   };
 
   const onConnect = (connection: Connection) => {

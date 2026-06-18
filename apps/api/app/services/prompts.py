@@ -17,6 +17,15 @@ PLAN_PROMPT = """请根据以下项目简报生成分阶段实施计划：
 计划必须先建立整体架构，再进入组件实现，并为每个阶段提供验证方式。
 除非简报或仓库已经限定技术栈，否则保持技术中立。所有内容使用{language}。"""
 
+TECHNOLOGY_PROMPT = """请根据项目简报与仓库上下文建议一条可实施的技术路线。
+项目简报：{brief}
+仓库上下文：{repository}
+
+items 必须覆盖适用的编程语言、前端框架、后端框架、核心组件、数据库或存储、
+构建工具、包管理器、编译/运行环境和目标平台。已有项目优先沿用仓库已经使用的技术。
+category 使用稳定简短分类，name 是用户可理解的条目名称，choice 写具体选择，
+purpose 简述选择原因。所有说明使用{language}。"""
+
 ARCHITECTURE_PROMPT = """请只设计该项目的顶层分层架构容器图：
 项目简报：{brief}
 实施计划：{plan}
@@ -36,14 +45,20 @@ ARCHITECTURE_PROMPT = """请只设计该项目的顶层分层架构容器图：
 6. 层节点使用稳定简短英文 key，例如 access_layer、service_layer；模块 key 也必须稳定简短。
 7. 可继续细化的模块设置 has_children=true；层节点通常也可 has_children=true。
 8. 节点 label 使用短标题，避免长句；详细职责写入 description 或 details，供右侧属性面板查看。
-9. 所有名称和描述使用{language}，必要技术名词可保留英文。"""
+9. 顶层保持技术中立：不得出现具体编程语言、框架、数据库产品、库名、版本、编译参数或代码接口。
+10. 所有名称和描述使用{language}。"""
 
 CHILD_ARCHITECTURE_PROMPT = """请设计该组件下一层的内部架构。
 项目简报：{brief}
 父组件：{component}
+已确认技术路线：{technology}
+项目共享能力：{shared}
 不要重复整个系统，也不要一次深入超过一层。节点表示内部子组件、接口或数据边界，
-不要把算法步骤画成流程图。到实现层时，details 可包含接口、函数签名、数据类型、
-错误处理和测试要求。所有面向用户的名称与说明使用{language}，节点之间保留明显空隙。"""
+不要把算法步骤画成流程图。当父组件已经可以通过核心函数解释清楚时，只生成必要的
+function 节点，并设置 has_children=false。函数 details 仅包含 signature、inputs、outputs、
+errors 和核心 calls；禁止生成工具函数、日志封装、系统调用、框架胶水或未来扩展函数。
+非函数节点只有确实需要继续拆分时才设置 has_children=true。优先复用共享能力。
+所有面向用户的名称与说明使用{language}，节点之间保留明显空隙。"""
 
 REDESIGN_PROMPT = """请按照用户指令修改当前架构。
 当前架构：{architecture}
@@ -56,6 +71,16 @@ IMPLEMENTATION_PROMPT = """请为已确认的设计范围生成安全的实现�
 项目：{project}
 仓库上下文：{repository}
 已确认设计：{design}
+已确认技术路线：{technology}
+项目共享能力：{shared}
+用户对实现计划的补充或修改意见：{instruction}
 文件操作对象必须包含 path、action（create/update）和完整 content。
-每个文件保持精简。命令只能是非交互式验证命令。禁止破坏性命令、提权、远程 shell
+必须采用清晰的项目组织结构：源码放入 src/、lib/、app/ 或对应技术栈惯用目录，
+样式和静态资源放入 styles/、assets/ 或 public/，测试放入 tests/ 或 test/。
+只有 README、package.json、pubspec.yaml、pyproject.toml、go.mod、Cargo.toml、index.html
+等项目入口或清单文件可以位于根目录；不要把多个源码、样式、脚本文件全部写在项目根目录。
+已有仓库必须遵循现有目录结构，新项目必须同时创建必要的目录化源码结构。
+每个文件保持精简。命令默认会在项目根目录执行，不要生成 cd /path/to/project、
+cd <project-root> 或其他切换到项目根目录的占位命令；如需进入子目录，只能使用相对路径。
+命令只能是非交互式验证命令。禁止破坏性命令、提权、远程 shell
 和项目目录之外的写入。summary、测试说明和面向用户的描述使用{language}。"""
