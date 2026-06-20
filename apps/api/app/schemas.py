@@ -283,6 +283,13 @@ class ImplementationSolutionOption(BaseModel):
     description: str
     rationale: str
     tradeoffs: list[str] = Field(default_factory=list)
+    action: Literal[
+        "directed_repair",
+        "retry_scoped",
+        "upgrade_project",
+        "upgrade_contract",
+    ] = "directed_repair"
+    instruction: str = ""
 
 
 class ImplementationSolutionOptions(BaseModel):

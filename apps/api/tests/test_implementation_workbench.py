@@ -17,6 +17,7 @@ from app.models import (
     Job,
     JobStatus,
     Project,
+    ProjectActionRun,
 )
 from app.routers.implementations import next_queued_run_id
 from app.schemas import (
@@ -28,11 +29,13 @@ from app.schemas import (
     ImplementationRepairPlan,
     ImplementationSolutionOption,
     ImplementationSolutionOptions,
+    ProjectActionPlan,
     RepairCommand,
 )
 from app.services.implementation import (
     ApprovalRequired,
     CommandExecutionError,
+    TaskBoundaryViolation,
     UserSolutionRequired,
     _execute,
     assess_command_risks,
@@ -41,6 +44,7 @@ from app.services.implementation import (
     concise_implementation_title,
     prepare_plan_command_approvals,
     run_command,
+    validate_plan_contract_boundaries,
 )
 
 
@@ -1043,3 +1047,183 @@ def test_enabling_auto_review_resumes_waiting_task_when_all_commands_pass(
     assert run.auto_command_review is True
     assert run.status == JobStatus.queued
     assert approval.status == "approved"
+
+
+def test_boundary_violation_is_structured_for_escalation(db, tmp_path: Path):
+    project, scope, _, _ = implementation_fixture(db, tmp_path)
+    other_scope = DesignScope(
+        project_id=project.id,
+        name="Handler",
+        status=DesignStatus.implemented,
+    )
+    db.add(other_scope)
+    db.flush()
+    db.add(
+        ImplementationRun(
+            project_id=project.id,
+            scope_id=other_scope.id,
+            status=JobStatus.completed,
+            plan={
+                "summary": "handler",
+                "files": [
+                    {
+                        "path": "backend/internal/handler/grpc_handler.go",
+                        "action": "create",
+                        "content": "package handler\n",
+                    }
+                ],
+                "commands": [],
+                "tests": [],
+                "owned_paths": ["backend/internal/handler"],
+            },
+            summary="handler",
+        )
+    )
+    db.commit()
+    plan = ImplementationPlan(
+        summary="cross module repair",
+        files=[
+            {
+                "path": "backend/internal/handler/grpc_handler.go",
+                "action": "update",
+                "content": "package handler\n",
+            }
+        ],
+        commands=[],
+        tests=[],
+        owned_paths=["backend/internal"],
+    )
+
+    with pytest.raises(TaskBoundaryViolation) as captured:
+        validate_plan_contract_boundaries(db, project, scope, plan)
+
+    failure = captured.value.failure
+    assert failure["exception_type"] == "TaskBoundaryViolation"
+    assert failure["recommended_escalation"] == "upgrade_project"
+    assert "其他设计层级拥有" in failure["output"]
+
+
+def test_boundary_solution_can_upgrade_to_project_task(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    _, scope, run, job = implementation_fixture(db, tmp_path)
+    run.status = JobStatus.interrupted
+    run.stage = "waiting_solution"
+    run.last_failure = {
+        "exception_type": "TaskBoundaryViolation",
+        "message": "实现计划违反任务边界",
+        "output": "grpc_handler.go 由其他层级拥有",
+    }
+    run.solution_options = [
+        {
+            "id": "project",
+            "title": "升级为项目级任务",
+            "description": "跨模块统一修复",
+            "rationale": "需要修改多个模块",
+            "tradeoffs": ["影响范围扩大"],
+            "action": "upgrade_project",
+            "instruction": "统一修复 handler 与 service 接口并完整验证",
+        }
+    ]
+    job.status = JobStatus.interrupted
+    db.commit()
+
+    async def fake_project_plan(*args, **kwargs):
+        return ProjectActionPlan(
+            title="跨模块一致性修复",
+            summary="统一 handler 与 service",
+            files=[],
+            commands=[],
+            impact_analysis={
+                "documentation_only": False,
+                "affected": [{"scope_id": scope.id, "reason": "接口变化"}],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.routers.implementations.generate_project_action_plan",
+        fake_project_plan,
+    )
+    monkeypatch.setattr(
+        "app.routers.implementations.launch_project_action",
+        lambda run_id: None,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/implementations/{run.id}/select-repair-solution",
+            json={"option_id": "project"},
+        )
+
+    assert response.status_code == 200, response.text
+    db.refresh(run)
+    db.refresh(job)
+    project_action = db.scalar(
+        select(ProjectActionRun).where(ProjectActionRun.project_id == run.project_id)
+    )
+    assert run.status == JobStatus.interrupted
+    assert run.stage == "waiting_project_action"
+    assert project_action is not None
+    assert project_action.action_type == "custom"
+    assert project_action.status == JobStatus.queued
+    assert job.result["project_action_id"] == project_action.id
+
+
+def test_boundary_solution_can_upgrade_to_contract_task(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    _, _, run, job = implementation_fixture(db, tmp_path)
+    run.status = JobStatus.interrupted
+    run.stage = "waiting_solution"
+    run.last_failure = {
+        "exception_type": "TaskBoundaryViolation",
+        "message": "公共类型冲突",
+    }
+    run.solution_options = [
+        {
+            "id": "contract",
+            "title": "升级为契约任务",
+            "description": "统一公共类型",
+            "rationale": "多个消费者依赖旧接口",
+            "tradeoffs": [],
+            "action": "upgrade_contract",
+            "instruction": "统一公共类型、接口及所有消费者",
+        }
+    ]
+    job.status = JobStatus.interrupted
+    db.commit()
+
+    async def fake_project_plan(*args, **kwargs):
+        return ProjectActionPlan(
+            title="项目契约修复",
+            summary="统一公共类型",
+            files=[],
+            commands=[],
+            impact_analysis={"documentation_only": False, "affected": []},
+        )
+
+    monkeypatch.setattr(
+        "app.routers.implementations.generate_project_action_plan",
+        fake_project_plan,
+    )
+    monkeypatch.setattr(
+        "app.routers.implementations.launch_project_action",
+        lambda run_id: None,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/implementations/{run.id}/select-repair-solution",
+            json={"option_id": "contract"},
+        )
+
+    assert response.status_code == 200, response.text
+    project_action = db.scalar(
+        select(ProjectActionRun).where(ProjectActionRun.project_id == run.project_id)
+    )
+    assert project_action is not None
+    assert project_action.action_type == "contract_repair"

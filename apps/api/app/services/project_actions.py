@@ -14,6 +14,7 @@ from app.locale import ui_language_name
 from app.models import (
     DesignScope,
     DesignStatus,
+    GitCheckpoint,
     ImplementationRun,
     Job,
     JobStatus,
@@ -33,6 +34,8 @@ from app.services.implementation import (
     assess_command_risks,
     classify_command,
     command_hash,
+    refresh_batch_status,
+    refresh_dependent_jobs,
     run_command,
 )
 from app.services.llm import OpenAICompatibleClient
@@ -62,6 +65,10 @@ ACTION_CATALOG = {
     "ci_cd": ("CI/CD", "生成或更新持续集成与交付配置"),
     "release": ("发布准备", "准备变更日志、发布清单和版本检查"),
     "license_security": ("许可证与安全", "生成或更新许可证、安全规范和 SECURITY.md"),
+    "contract_repair": (
+        "项目契约修复",
+        "统一模块标识、workspace、公共类型、接口、Schema、依赖清单及全部消费者",
+    ),
     "custom": ("自定义项目任务", "按自然语言要求执行跨模块项目级维护或重构"),
 }
 DOCUMENT_ACTIONS = {"readme", "documentation", "health_check"}
@@ -223,6 +230,91 @@ async def publish_project_action(job: Job, project_id: str) -> None:
     )
 
 
+def upgraded_implementation_id(job: Job) -> str | None:
+    result = job.result if isinstance(job.result, dict) else {}
+    value = result.get("upgraded_from_implementation_id")
+    return str(value) if value else None
+
+
+def complete_upgraded_implementation(
+    db: Session,
+    project_job: Job,
+    sha: str,
+    branch: str,
+) -> None:
+    run_id = upgraded_implementation_id(project_job)
+    if not run_id:
+        return
+    original = db.get(ImplementationRun, run_id)
+    if not original:
+        return
+    original.status = JobStatus.completed
+    original.stage = "completed"
+    original.last_failure = None
+    scope = db.get(DesignScope, original.scope_id)
+    if scope:
+        scope.status = DesignStatus.implemented
+        scope.implementation_status = "up_to_date"
+        scope.implemented_revision = original.design_revision
+    original_job = db.get(Job, original.job_id) if original.job_id else None
+    if original_job:
+        original_job.status = JobStatus.completed
+        original_job.progress = 100
+        original_job.error = None
+        original_job.message = "升级后的项目任务已完成，原组件任务已满足"
+        result = (
+            original_job.result
+            if isinstance(original_job.result, dict)
+            else {}
+        )
+        original_job.result = result | {
+            "commit_sha": sha,
+            "branch": branch,
+            "upgraded_project_action_id": project_job.result.get(
+                "project_action_id"
+            ),
+        }
+    db.add(
+        GitCheckpoint(
+            implementation_id=original.id,
+            commit_sha=sha,
+            branch=branch,
+        )
+    )
+    refresh_batch_status(db, original)
+    refresh_dependent_jobs(db, original)
+
+
+def fail_upgraded_implementation(
+    db: Session,
+    project_job: Job,
+    error: str,
+) -> None:
+    run_id = upgraded_implementation_id(project_job)
+    if not run_id:
+        return
+    original = db.get(ImplementationRun, run_id)
+    if not original:
+        return
+    original.status = JobStatus.failed
+    original.stage = "failed"
+    original.last_failure = {
+        "exception_type": "UpgradedTaskFailure",
+        "message": error,
+    }
+    scope = db.get(DesignScope, original.scope_id)
+    if scope:
+        scope.status = DesignStatus.approved
+        scope.implementation_status = "failed"
+    original_job = db.get(Job, original.job_id) if original.job_id else None
+    if original_job:
+        original_job.status = JobStatus.failed
+        original_job.error = error
+        original_job.message = "升级后的项目任务失败"
+    refresh_batch_status(db, original)
+    refresh_dependent_jobs(db, original)
+
+
 def earlier_implementation_is_active(db: Session, run: ProjectActionRun) -> bool:
     return (
         db.scalar(
@@ -377,7 +469,14 @@ async def execute_project_action(run_id: str) -> None:
                             run.stage = "waiting_approval"
                             job.status = JobStatus.interrupted
                             job.message = "项目任务等待高风险命令审批"
-                            job.result = {"project_action_id": run.id}
+                            previous_result = (
+                                job.result
+                                if isinstance(job.result, dict)
+                                else {}
+                            )
+                            job.result = previous_result | {
+                                "project_action_id": run.id
+                            }
                             db.commit()
                             await publish_project_action(job, project.id)
                             transaction.cleanup()
@@ -439,7 +538,17 @@ async def execute_project_action(run_id: str) -> None:
                 "project_action_id": run.id,
                 "commit_sha": sha,
                 "branch": branch,
+                **(
+                    {
+                        "upgraded_from_implementation_id": upgraded_implementation_id(
+                            job
+                        )
+                    }
+                    if upgraded_implementation_id(job)
+                    else {}
+                ),
             }
+            complete_upgraded_implementation(db, job, sha, branch)
             if not bool(plan.impact_analysis.get("documentation_only")):
                 allowed_ids = set(
                     db.scalars(
@@ -477,7 +586,11 @@ async def execute_project_action(run_id: str) -> None:
             job.status = JobStatus.failed
             job.error = str(exc)
             job.message = "项目功能任务失败"
-            job.result = {"project_action_id": run.id}
+            previous_result = (
+                job.result if isinstance(job.result, dict) else {}
+            )
+            job.result = previous_result | {"project_action_id": run.id}
+            fail_upgraded_implementation(db, job, str(exc))
             db.commit()
             await publish_project_action(job, project.id)
         finally:

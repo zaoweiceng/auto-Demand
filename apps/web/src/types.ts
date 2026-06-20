@@ -200,6 +200,7 @@ export type ImplementationStage =
   | "repairing"
   | "waiting_solution"
   | "waiting_approval"
+  | "waiting_project_action"
   | "integrating"
   | "completed"
   | "failed";
@@ -258,6 +259,12 @@ export interface ImplementationSolutionOption {
   description: string;
   rationale: string;
   tradeoffs: string[];
+  action?:
+    | "directed_repair"
+    | "retry_scoped"
+    | "upgrade_project"
+    | "upgrade_contract";
+  instruction?: string;
 }
 
 export interface ImplementationTask {

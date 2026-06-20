@@ -63,6 +63,7 @@ from app.services.prompts import (
     COMMAND_AUTO_REVIEW_PROMPT,
     COMMAND_REVISION_PROMPT,
     COMMAND_RISK_ASSESSMENT_PROMPT,
+    IMPLEMENTATION_BOUNDARY_OPTIONS_PROMPT,
     IMPLEMENTATION_DIRECTED_REPAIR_PROMPT,
     IMPLEMENTATION_IMPACT_PROMPT,
     IMPLEMENTATION_PROMPT,
@@ -145,6 +146,12 @@ class ApprovalRequired(RuntimeError):
 
 class UserSolutionRequired(RuntimeError):
     pass
+
+
+class TaskBoundaryViolation(ValueError):
+    def __init__(self, failure: dict[str, Any]) -> None:
+        self.failure = failure
+        super().__init__(str(failure.get("message") or "实现任务违反边界"))
 
 
 def concise_implementation_title(
@@ -674,7 +681,24 @@ def validate_plan_contract_boundaries(
             "contract_changes 包含未实际修改的文件：" + "、".join(undeclared)
         )
     if problems:
-        raise ValueError("实现计划违反任务边界：\n" + "\n".join(problems))
+        raise TaskBoundaryViolation(
+            {
+                "exit_code": 126,
+                "exception_type": "TaskBoundaryViolation",
+                "message": "实现计划违反任务边界：\n" + "\n".join(problems),
+                "output": "\n".join(problems),
+                "boundary_problems": problems,
+                "recommended_escalation": (
+                    "upgrade_contract"
+                    if any(
+                        "共享契约" in problem
+                        or "contract_changes" in problem
+                        for problem in problems
+                    )
+                    else "upgrade_project"
+                ),
+            }
+        )
 
 
 def validate_project_structure(paths: list[Path]) -> None:
@@ -1471,6 +1495,144 @@ def fallback_solution_options(
     )
 
 
+async def generate_boundary_solution_options(
+    db: Session,
+    project: Project,
+    scope: DesignScope,
+    run: ImplementationRun,
+    failure: dict[str, Any],
+) -> ImplementationSolutionOptions:
+    contract = ensure_project_contract(db, project)
+    result = await OpenAICompatibleClient(active_provider(db)).complete_json(
+        system=PRODUCT_DESIGNER.format(language=ui_language_name()),
+        prompt=IMPLEMENTATION_BOUNDARY_OPTIONS_PROMPT.format(
+            project=json.dumps(
+                {
+                    "name": project.name,
+                    "goal": project.goal,
+                    "description": project.description,
+                },
+                ensure_ascii=False,
+            ),
+            scope=json.dumps(
+                {
+                    "id": scope.id,
+                    "name": scope.name,
+                    "design": graph_snapshot(scope),
+                },
+                ensure_ascii=False,
+            )[:20_000],
+            plan=json.dumps(run.plan, ensure_ascii=False)[:50_000],
+            failure=json.dumps(failure, ensure_ascii=False)[:20_000],
+            contract=json.dumps(contract.snapshot, ensure_ascii=False)[:30_000],
+            repository=json.dumps(
+                scan_repository(Path(project.path), max_files=700),
+                ensure_ascii=False,
+            )[:50_000],
+            language=ui_language_name(),
+        ),
+        schema=ImplementationSolutionOptions,
+    )
+    allowed = {
+        "directed_repair",
+        "retry_scoped",
+        "upgrade_project",
+        "upgrade_contract",
+    }
+    if any(option.action not in allowed for option in result.options):
+        raise ValueError("模型返回了框架不支持的边界处理动作")
+    recommended = str(failure.get("recommended_escalation") or "")
+    if recommended and not any(
+        option.action == recommended for option in result.options
+    ):
+        raise ValueError("模型没有提供系统要求的升级方案")
+    return result
+
+
+def fallback_boundary_solution_options(
+    failure: dict[str, Any],
+) -> ImplementationSolutionOptions:
+    detail = str(
+        failure.get("output")
+        or failure.get("message")
+        or "当前计划需要跨越组件边界"
+    )
+    return ImplementationSolutionOptions(
+        summary="当前修复超出了组件任务边界，请选择升级方式或重新生成受限计划。",
+        options=[
+            {
+                "id": "retry_scoped",
+                "title": "在当前组件边界内重试",
+                "description": "放弃跨模块文件修改，基于当前 HEAD 重新生成受限计划。",
+                "rationale": detail,
+                "tradeoffs": ["可能无法解决需要修改公共契约的根因"],
+                "action": "retry_scoped",
+                "instruction": "仅修改当前组件拥有的文件，不修改其他模块或共享契约。",
+            },
+            {
+                "id": "upgrade_project",
+                "title": "升级为项目级任务",
+                "description": "创建独立项目级任务，统一处理多个模块中的源码和配置。",
+                "rationale": detail,
+                "tradeoffs": ["任务影响范围更大，需要项目级完整验证"],
+                "action": "upgrade_project",
+                "instruction": (
+                    "将当前失败升级为跨模块项目级修复，统一修改受影响模块并执行完整验证。"
+                ),
+            },
+            {
+                "id": "upgrade_contract",
+                "title": "升级为项目契约任务",
+                "description": "统一模块名、公共类型、接口、Schema、清单及全部消费者。",
+                "rationale": detail,
+                "tradeoffs": ["会使依赖旧契约的计划失效并重新生成"],
+                "action": "upgrade_contract",
+                "instruction": (
+                    "创建项目契约修复任务，统一共享契约和所有消费者，"
+                    "完成后重新生成依赖该契约的组件计划。"
+                ),
+            },
+        ],
+    )
+
+
+async def require_boundary_solution(
+    db: Session,
+    project: Project,
+    scope: DesignScope,
+    run: ImplementationRun,
+    job: Job,
+    failure: dict[str, Any],
+) -> None:
+    try:
+        solutions = await generate_boundary_solution_options(
+            db, project, scope, run, failure
+        )
+    except Exception:
+        solutions = fallback_boundary_solution_options(failure)
+    run.solution_options = solutions.model_dump()["options"]
+    run.selected_solution = None
+    run.last_failure = failure
+    run.status = JobStatus.interrupted
+    run.stage = "waiting_solution"
+    scope.status = DesignStatus.approved
+    scope.implementation_status = "changes_pending"
+    job.status = JobStatus.interrupted
+    job.progress = 35
+    job.error = None
+    job.message = "当前修复需要升级任务边界，请选择处理方案"
+    job.result = failure | {
+        "run_id": run.id,
+        "scope_id": scope.id,
+        "preflight": "task_boundary_solution_required",
+        "solution_summary": solutions.summary,
+    }
+    refresh_batch_status(db, run)
+    refresh_dependent_jobs(db, run)
+    db.commit()
+    await publish_job(job)
+
+
 async def require_user_solution(
     db: Session,
     project: Project,
@@ -1791,6 +1953,15 @@ async def execute_implementation(run_id: str) -> None:
             db.commit()
             await publish_job(job)
             raise
+        except TaskBoundaryViolation as exc:
+            await require_boundary_solution(
+                db,
+                project,
+                scope,
+                run,
+                job,
+                exc.failure,
+            )
         except Exception as exc:
             if isinstance(exc, (ApprovalRequired, UserSolutionRequired)):
                 return

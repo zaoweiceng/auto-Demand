@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections import deque
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -43,11 +44,18 @@ from app.services.implementation import (
     create_repair_round,
     execute_implementation,
     generate_directed_repair_plan,
+    generate_implementation_plan,
     generate_revised_command,
+    plan_fingerprint,
     preview_implementation,
     refresh_batch_status,
     refresh_dependent_jobs,
     validate_repair_plan,
+)
+from app.services.project_actions import (
+    generate_project_action_plan,
+    launch_project_action,
+    source_fingerprint,
 )
 from app.services.project_contracts import ensure_project_contract
 
@@ -992,7 +1000,168 @@ async def select_repair_solution(
             "source": "custom",
             "title": "用户自定义方案",
             "description": payload.custom_solution,
+            "action": (
+                str(
+                    (run.last_failure or {}).get(
+                        "recommended_escalation",
+                        "upgrade_project",
+                    )
+                )
+                if (run.last_failure or {}).get("exception_type")
+                == "TaskBoundaryViolation"
+                else "directed_repair"
+            ),
+            "instruction": payload.custom_solution,
         }
+    action = str(solution.get("action") or "directed_repair")
+    if action == "retry_scoped":
+        scope = db.get(DesignScope, run.scope_id)
+        if not scope:
+            raise HTTPException(404, "未找到设计层级")
+        try:
+            plan, contract_fingerprint, planned_commit_sha = (
+                await generate_implementation_plan(
+                    db,
+                    project,
+                    scope,
+                    str(solution.get("instruction") or solution["description"]),
+                )
+            )
+        except Exception as exc:
+            raise HTTPException(
+                409, f"无法在当前组件边界内重新生成计划：{exc}"
+            ) from exc
+        run.plan = plan.model_dump()
+        run.contract_fingerprint = contract_fingerprint
+        run.planned_commit_sha = planned_commit_sha
+        run.plan_fingerprint = plan_fingerprint(run.plan)
+        run.selected_solution = solution
+        run.solution_options = []
+        run.last_failure = None
+        run.status = JobStatus.queued
+        run.stage = "queued"
+        job = db.get(Job, run.job_id) if run.job_id else None
+        if job:
+            job.status = JobStatus.queued
+            job.progress = 0
+            job.error = None
+            job.message = "已按当前组件边界重新生成计划并排队"
+            job.result = {"run_id": run.id, "scope_id": run.scope_id}
+        db.commit()
+        if job:
+            await event_bus.publish(
+                {
+                    "type": "job.updated",
+                    "job": JobRead.model_validate(job).model_dump(mode="json"),
+                }
+            )
+        launch(run.id)
+        await publish_workbench_update(run.project_id)
+        return serialize_workbench_task(db, run)
+    if action in {"upgrade_project", "upgrade_contract"}:
+        action_type = (
+            "contract_repair"
+            if action == "upgrade_contract"
+            else "custom"
+        )
+        instruction = str(
+            solution.get("instruction")
+            or solution.get("description")
+            or ""
+        )
+        instruction = (
+            f"原组件任务：{run.summary}\n"
+            f"原边界错误：{json.dumps(run.last_failure or {}, ensure_ascii=False)}\n"
+            f"升级要求：{instruction}\n"
+            "必须解决原任务目标，完成跨模块一致性修复和项目级完整验证。"
+        )
+        try:
+            project_plan = await generate_project_action_plan(
+                db,
+                project,
+                action_type,
+                instruction,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                409, f"无法生成升级后的项目任务：{exc}"
+            ) from exc
+        project_job = Job(
+            project_id=project.id,
+            kind="project_action",
+            status=JobStatus.queued,
+            progress=0,
+            message=(
+                "项目契约修复任务已排队"
+                if action == "upgrade_contract"
+                else "跨模块项目任务已排队"
+            ),
+        )
+        db.add(project_job)
+        db.flush()
+        project_action = ProjectActionRun(
+            project_id=project.id,
+            job_id=project_job.id,
+            action_type=action_type,
+            instruction=instruction,
+            status=JobStatus.queued,
+            stage="queued",
+            plan=project_plan.model_dump(),
+            source_fingerprint=source_fingerprint(project),
+            impact_analysis=project_plan.impact_analysis,
+            auto_command_review=run.auto_command_review,
+        )
+        db.add(project_action)
+        db.flush()
+        project_job.result = {
+            "project_action_id": project_action.id,
+            "upgraded_from_implementation_id": run.id,
+        }
+        run.selected_solution = {
+            **solution,
+            "project_action_id": project_action.id,
+        }
+        run.solution_options = []
+        run.status = JobStatus.interrupted
+        run.stage = "waiting_project_action"
+        scope = db.get(DesignScope, run.scope_id)
+        if scope:
+            scope.status = DesignStatus.approved
+            scope.implementation_status = "changes_pending"
+        job = db.get(Job, run.job_id) if run.job_id else None
+        if job:
+            job.status = JobStatus.interrupted
+            job.error = None
+            job.message = (
+                "组件任务已升级为项目契约任务"
+                if action == "upgrade_contract"
+                else "组件任务已升级为项目级任务"
+            )
+            job.result = {
+                "run_id": run.id,
+                "scope_id": run.scope_id,
+                "project_action_id": project_action.id,
+                "preflight": "task_upgraded",
+            }
+        refresh_batch_status(db, run)
+        refresh_dependent_jobs(db, run)
+        db.commit()
+        if job:
+            await event_bus.publish(
+                {
+                    "type": "job.updated",
+                    "job": JobRead.model_validate(job).model_dump(mode="json"),
+                }
+            )
+        await event_bus.publish(
+            {
+                "type": "job.updated",
+                "job": JobRead.model_validate(project_job).model_dump(mode="json"),
+            }
+        )
+        launch_project_action(project_action.id)
+        await publish_workbench_update(run.project_id)
+        return serialize_workbench_task(db, run)
     try:
         errors: list[str] = []
         decisions = []

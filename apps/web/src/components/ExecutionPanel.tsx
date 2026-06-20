@@ -71,6 +71,7 @@ const stageLabels = {
   repairing: "修复",
   waiting_solution: "方案",
   waiting_approval: "审批",
+  waiting_project_action: "升级任务",
   integrating: "集成",
   completed: "完成",
 } as const;
@@ -343,6 +344,8 @@ export function ExecutionPanel({
                     ? `等待审批${pending ? ` ${pending}` : ""}`
                     : item.run.stage === "waiting_solution"
                       ? "等待方案"
+                      : item.run.stage === "waiting_project_action"
+                        ? "等待升级任务"
                       : jobStatusLabels[item.run.status]}
                 </small>
               </button>
@@ -418,8 +421,16 @@ export function ExecutionPanel({
       {isWaitingSolution && (
         <div className="solution-choice-panel">
           <div>
-            <strong>自动安全修复已达到上限</strong>
-            <p>请选择一个模型建议，或输入你自己的修复方向。</p>
+            <strong>
+              {run.last_failure?.exception_type === "TaskBoundaryViolation"
+                ? "当前修复需要调整任务边界"
+                : "自动安全修复已达到上限"}
+            </strong>
+            <p>
+              {run.last_failure?.exception_type === "TaskBoundaryViolation"
+                ? "可在当前边界内重试，或升级为项目级/契约任务。"
+                : "请选择一个模型建议，或输入你自己的修复方向。"}
+            </p>
           </div>
           {run.solution_options.map((option) => (
             <article className="solution-option-card" key={option.id}>
@@ -440,12 +451,22 @@ export function ExecutionPanel({
                   onSelectSolution?.(task, { option_id: option.id })
                 }
               >
-                使用此方案修复
+                {option.action === "upgrade_project"
+                  ? "升级为项目级任务"
+                  : option.action === "upgrade_contract"
+                    ? "升级为契约任务"
+                    : option.action === "retry_scoped"
+                      ? "按当前边界重试"
+                      : "使用此方案修复"}
               </Button>
             </article>
           ))}
           <div className="solution-option-card">
-            <strong>使用我的方案</strong>
+            <strong>
+              {run.last_failure?.exception_type === "TaskBoundaryViolation"
+                ? "采用我的跨模块方案"
+                : "使用我的方案"}
+            </strong>
             <Input.TextArea
               rows={4}
               value={customSolution}

@@ -287,6 +287,8 @@ export function QueuePanel({
                       ? "等待选择方案"
                       : run.stage === "waiting_approval"
                         ? "等待批准"
+                        : run.stage === "waiting_project_action"
+                          ? "等待升级任务"
                         : jobStatusLabels[run.status]}
                   </Tag>
                 </div>

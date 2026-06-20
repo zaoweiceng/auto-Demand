@@ -7,13 +7,17 @@ from app.main import app
 from app.models import (
     DesignScope,
     DesignStatus,
+    ImplementationRun,
     Job,
     JobStatus,
     Project,
     ProjectActionRun,
 )
 from app.schemas import ProjectActionPlan
-from app.services.project_actions import execute_project_action
+from app.services.project_actions import (
+    complete_upgraded_implementation,
+    execute_project_action,
+)
 from app.services.workspace import git_status, run_git
 
 
@@ -161,3 +165,64 @@ def test_project_action_executes_in_worktree_and_marks_impacted_scope(
     assert scope.implementation_status == "changes_pending"
     assert scope.status == DesignStatus.awaiting_approval
     assert git_status(tmp_path)["dirty"] is False
+
+
+def test_completed_upgrade_releases_original_implementation(db, tmp_path: Path):
+    project = Project(
+        name="Upgrade",
+        slug="upgrade",
+        goal="Release dependencies",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="Handler",
+        status=DesignStatus.approved,
+    )
+    db.add(scope)
+    db.flush()
+    original_job = Job(
+        project_id=project.id,
+        kind="implementation",
+        status=JobStatus.interrupted,
+        result={},
+    )
+    db.add(original_job)
+    db.flush()
+    original = ImplementationRun(
+        project_id=project.id,
+        scope_id=scope.id,
+        job_id=original_job.id,
+        status=JobStatus.interrupted,
+        stage="waiting_project_action",
+        plan={"summary": "old", "files": [], "commands": [], "tests": []},
+        summary="old",
+    )
+    db.add(original)
+    db.flush()
+    project_job = Job(
+        project_id=project.id,
+        kind="project_action",
+        status=JobStatus.running,
+        result={
+            "project_action_id": "action-id",
+            "upgraded_from_implementation_id": original.id,
+        },
+    )
+    db.add(project_job)
+    db.commit()
+
+    complete_upgraded_implementation(
+        db,
+        project_job,
+        "commit-sha",
+        "autodemand/upgrade",
+    )
+    db.commit()
+
+    assert original.status == JobStatus.completed
+    assert original_job.status == JobStatus.completed
+    assert scope.status == DesignStatus.implemented

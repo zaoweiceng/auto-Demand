@@ -253,6 +253,29 @@ IMPLEMENTATION_SOLUTION_OPTIONS_PROMPT = """组件实现已经连续完成 {repa
 不得建议读取凭据、远程 shell、sudo、关机、磁盘操作或项目目录之外的写入。
 所有内容使用{language}。"""
 
+IMPLEMENTATION_BOUNDARY_OPTIONS_PROMPT = """组件实现因任务边界或项目契约冲突而停止。
+请只从框架支持的动作中提供 2-4 个真正可执行的候选方案。
+
+项目：{project}
+当前层级：{scope}
+当前计划：{plan}
+边界错误：{failure}
+项目契约：{contract}
+仓库摘要：{repository}
+
+支持的 action：
+- retry_scoped：仅重新生成当前组件计划，严格限制在当前组件已有 owned_paths，不跨模块修改。
+- upgrade_project：创建独立项目级任务，可跨模块修改源码、配置和依赖。
+- upgrade_contract：创建独立契约任务，专门统一模块名、workspace、公共类型、接口、Schema、
+  Proto、依赖清单和所有消费者。
+- directed_repair：仅当确认不需要跨边界时，在当前任务中执行普通修复。
+
+每个选项返回 id、title、description、rationale、tradeoffs、action 和 instruction。
+instruction 必须是可直接交给对应执行器的具体任务要求，说明修改范围和验收标准。
+不得生成框架不支持的动作。边界错误涉及模块名、公共类型、接口或多个消费者时，
+必须至少提供 upgrade_contract；涉及多个私有模块源码时必须至少提供 upgrade_project。
+所有内容使用{language}。"""
+
 IMPLEMENTATION_DIRECTED_REPAIR_PROMPT = """
 请将用户选择的修复方向转化为一个具体、最小且可验证的修复计划。
 

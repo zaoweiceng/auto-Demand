@@ -31,6 +31,7 @@ const implementationActivityLabels: Record<ImplementationStage, string> = {
   repairing: "自动修复",
   waiting_solution: "等待修复方案",
   waiting_approval: "等待命令审批",
+  waiting_project_action: "等待升级任务",
   integrating: "集成",
   completed: "完成",
   failed: "执行失败",
@@ -83,6 +84,7 @@ export function selectCurrentImplementationTask(
     tasks.find((task) => task.run.status === "running") ??
     tasks.find((task) => task.run.stage === "waiting_solution") ??
     tasks.find((task) => task.run.stage === "waiting_approval") ??
+    tasks.find((task) => task.run.stage === "waiting_project_action") ??
     tasks.find((task) => task.run.status === "queued") ??
     tasks[0]
   );
@@ -131,6 +133,9 @@ export function visibleImplementationStages(
     (task.run.stage === "waiting_approval" || task.approvals.length > 0)
   ) {
     stages.push("waiting_approval");
+  }
+  if (task?.run.stage === "waiting_project_action") {
+    stages.push("waiting_project_action");
   }
   stages.push("integrating", "completed");
   return stages;
