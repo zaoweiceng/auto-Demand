@@ -72,6 +72,13 @@ export interface DesignScope {
   display_depth?: number;
   status: DesignStatus;
   revision: number;
+  implementation_status?:
+    | "not_started"
+    | "up_to_date"
+    | "changes_pending"
+    | "running"
+    | "failed";
+  implemented_revision?: number;
   viewport?: { x: number; y: number; zoom: number };
   created_at: string;
   updated_at: string;
@@ -154,12 +161,160 @@ export interface ImplementationRun {
   attempts: number;
   max_attempts: number;
   plan: {
+    title?: string;
     summary: string;
     files: Array<{ path: string; action: string; content: string }>;
     commands: string[];
     tests: string[];
+    owned_paths?: string[];
+    contract_changes?: string[];
+    provides?: string[];
+    requires?: string[];
   };
   summary: string;
+  stage: ImplementationStage;
+  repair_attempts: number;
+  max_repairs: number;
+  cumulative_repairs: Array<Record<string, unknown>>;
+  last_failure?: Record<string, unknown>;
+  solution_options: ImplementationSolutionOption[];
+  selected_solution?: Record<string, unknown>;
+  batch_id?: string;
+  design_revision?: number;
+  base_commit_sha?: string;
+  plan_type?: "full" | "incremental";
+  auto_command_review?: boolean;
+  planned_commit_sha?: string;
+  contract_fingerprint?: string;
+  plan_fingerprint?: string;
+  contract_repair_attempts?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ImplementationStage =
+  | "queued"
+  | "preparing"
+  | "writing"
+  | "validating"
+  | "repairing"
+  | "waiting_solution"
+  | "waiting_approval"
+  | "integrating"
+  | "completed"
+  | "failed";
+
+export interface ImplementationCommandApproval {
+  id: string;
+  implementation_id: string;
+  repair_round_id?: string;
+  command: string;
+  command_hash: string;
+  reason: string;
+  impact: string;
+  risk: string;
+  status:
+    | "pending"
+    | "approved"
+    | "rejected"
+    | "executing"
+    | "executed"
+    | "failed"
+    | "expired"
+    | "superseded"
+    | "stale";
+  execution_output: string;
+  exit_code?: number;
+  executed_at?: string;
+  auto_review?: {
+    decision: "auto_approve" | "manual_review";
+    confidence: "high" | "medium" | "low";
+    reason: string;
+    safeguards: string[];
+  };
+  auto_reviewed_at?: string;
+  source_commit_sha?: string;
+  contract_fingerprint?: string;
+  plan_fingerprint?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ImplementationRepairRound {
+  id: string;
+  implementation_id: string;
+  round_number: number;
+  diagnosis: string;
+  plan: Record<string, unknown>;
+  failure: Record<string, unknown>;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ImplementationSolutionOption {
+  id: string;
+  title: string;
+  description: string;
+  rationale: string;
+  tradeoffs: string[];
+}
+
+export interface ImplementationTask {
+  run: ImplementationRun;
+  job?: Job;
+  commands: Array<{
+    id: string;
+    command: string;
+    exit_code?: number;
+    output: string;
+    created_at: string;
+  }>;
+  repairs: ImplementationRepairRound[];
+  approvals: ImplementationCommandApproval[];
+}
+
+export interface ImplementationBatch {
+  id: string;
+  project_id: string;
+  root_scope_id: string;
+  status: "draft" | "queued" | "running" | "blocked" | "completed";
+  design_snapshot: {
+    scopes?: Array<{
+      scope_id: string;
+      parent_scope_id?: string;
+      name: string;
+      revision: number;
+    }>;
+  };
+  impact_analysis: {
+    summary?: string;
+    affected?: Array<{ scope_id: string; reason: string }>;
+  };
+  contract_fingerprint?: string;
+  tasks: ImplementationTask[];
+  dependencies: Array<{
+    implementation_id: string;
+    depends_on_id: string;
+  }>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectInitializationRun {
+  id: string;
+  project_id: string;
+  root_scope_id?: string;
+  job_id?: string;
+  status: JobStatus;
+  design_fingerprint: string;
+  plan: {
+    summary?: string;
+    files?: Array<{ path: string; action: string; content: string }>;
+  };
+  files: string[];
+  branch?: string;
+  commit_sha?: string;
   created_at: string;
   updated_at: string;
 }
@@ -230,6 +385,72 @@ export interface SharedResource {
   updated_at: string;
 }
 
+export interface ProjectActionApproval {
+  id: string;
+  project_action_id: string;
+  command: string;
+  command_hash: string;
+  reason: string;
+  impact: string;
+  risk: string;
+  status: string;
+  execution_output: string;
+  exit_code?: number;
+  executed_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectActionRun {
+  id: string;
+  project_id: string;
+  job_id?: string;
+  action_type: string;
+  instruction: string;
+  status: JobStatus;
+  stage: string;
+  plan: {
+    title: string;
+    summary: string;
+    files: Array<{
+      path: string;
+      action: "create" | "update" | "delete";
+      content: string;
+    }>;
+    commands: string[];
+    impact_analysis: {
+      documentation_only?: boolean;
+      summary?: string;
+      affected?: Array<{ scope_id: string; reason: string }>;
+    };
+  };
+  excluded_files: string[];
+  source_fingerprint: string;
+  impact_analysis: Record<string, unknown>;
+  branch?: string;
+  commit_sha?: string;
+  attempts: number;
+  max_attempts: number;
+  repair_attempts: number;
+  max_repairs: number;
+  last_failure?: Record<string, unknown>;
+  auto_command_review: boolean;
+  approvals: ProjectActionApproval[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectActionCatalogItem {
+  action_type: string;
+  title: string;
+  description: string;
+  button_label: string;
+  available: boolean;
+  requires_license: boolean;
+  targets_exist: boolean;
+  latest_run?: ProjectActionRun;
+}
+
 export interface DesignExpansion {
   id: string;
   project_id: string;
@@ -242,6 +463,39 @@ export interface DesignExpansion {
   processed_nodes: number;
   generated_scopes: number;
   failed_branches: Array<Record<string, unknown>>;
+  created_at: string;
+  updated_at: string;
+}
+
+export type RepositoryAnalysisStatus =
+  | "queued"
+  | "scanning"
+  | "static_ready"
+  | "waiting_for_model"
+  | "enriching"
+  | "finalizing"
+  | "completed"
+  | "failed"
+  | "interrupted";
+
+export interface RepositoryAnalysis {
+  id: string;
+  project_id: string;
+  root_scope_id?: string;
+  job_id?: string;
+  status: RepositoryAnalysisStatus;
+  progress: number;
+  message: string;
+  total_files: number;
+  processed_files: number;
+  discovered_nodes: number;
+  source_fingerprint: string;
+  evidence_snapshot: Record<string, unknown>;
+  failed_branches: Array<{
+    branch_id?: string;
+    path?: string;
+    error?: string;
+  }>;
   created_at: string;
   updated_at: string;
 }

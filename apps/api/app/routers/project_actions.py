@@ -1,0 +1,403 @@
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db import get_db
+from app.models import (
+    Job,
+    JobStatus,
+    Project,
+    ProjectActionCommandApproval,
+    ProjectActionRun,
+)
+from app.schemas import (
+    ImplementationCommandRevisionRequest,
+    ProjectActionApproveRequest,
+    ProjectActionCatalogItem,
+    ProjectActionCommandApprovalRead,
+    ProjectActionPreviewRequest,
+    ProjectActionRead,
+    ProjectActionRegenerateRequest,
+)
+from app.services.project_actions import (
+    ACTION_CATALOG,
+    generate_project_action_plan,
+    launch_project_action,
+    publish_project_action,
+    source_fingerprint,
+)
+from app.services.project_contracts import ensure_project_contract
+
+router = APIRouter(tags=["project-actions"])
+
+
+@router.get("/projects/{project_id}/contract")
+def read_project_contract(
+    project_id: str, db: Session = Depends(get_db)
+) -> dict:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    contract = ensure_project_contract(db, project)
+    db.commit()
+    return {
+        "revision": contract.revision,
+        "source_commit_sha": contract.source_commit_sha,
+        "fingerprint": contract.fingerprint,
+        "snapshot": contract.snapshot,
+        "created_at": contract.created_at,
+        "updated_at": contract.updated_at,
+    }
+
+
+def serialize_action(db: Session, run: ProjectActionRun) -> ProjectActionRead:
+    approvals = list(
+        db.scalars(
+            select(ProjectActionCommandApproval)
+            .where(ProjectActionCommandApproval.project_action_id == run.id)
+            .order_by(ProjectActionCommandApproval.created_at)
+        ).all()
+    )
+    payload = ProjectActionRead.model_validate(run)
+    return payload.model_copy(
+        update={
+            "approvals": [
+                ProjectActionCommandApprovalRead.model_validate(item)
+                for item in approvals
+            ]
+        }
+    )
+
+
+@router.get(
+    "/projects/{project_id}/actions/catalog",
+    response_model=list[ProjectActionCatalogItem],
+)
+def project_action_catalog(
+    project_id: str, db: Session = Depends(get_db)
+) -> list[ProjectActionCatalogItem]:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    root = Path(project.path)
+    result: list[ProjectActionCatalogItem] = []
+    for action_type, (title, description) in ACTION_CATALOG.items():
+        latest = db.scalar(
+            select(ProjectActionRun)
+            .where(
+                ProjectActionRun.project_id == project_id,
+                ProjectActionRun.action_type == action_type,
+            )
+            .order_by(ProjectActionRun.created_at.desc())
+        )
+        exists = (
+            (root / "README.md").is_file()
+            if action_type == "readme"
+            else (root / "doc").is_dir()
+            if action_type in {"documentation", "health_check"}
+            else bool(latest and latest.status == JobStatus.completed)
+        )
+        result.append(
+            ProjectActionCatalogItem(
+                action_type=action_type,
+                title=title,
+                description=description,
+                button_label=(
+                    "自定义任务"
+                    if action_type == "custom"
+                    else f"{'更新' if exists else '生成'}{title}"
+                ),
+                requires_license=action_type == "license_security"
+                and not (root / "LICENSE").exists(),
+                targets_exist=exists,
+                latest_run=serialize_action(db, latest) if latest else None,
+            )
+        )
+    return result
+
+
+@router.get(
+    "/projects/{project_id}/project-actions",
+    response_model=list[ProjectActionRead],
+)
+def list_project_actions(
+    project_id: str, db: Session = Depends(get_db)
+) -> list[ProjectActionRead]:
+    if not db.get(Project, project_id):
+        raise HTTPException(404, "未找到项目")
+    runs = list(
+        db.scalars(
+            select(ProjectActionRun)
+            .where(ProjectActionRun.project_id == project_id)
+            .order_by(ProjectActionRun.updated_at.desc())
+            .limit(100)
+        ).all()
+    )
+    return [serialize_action(db, run) for run in runs]
+
+
+@router.get("/projects/{project_id}/execution-workbench")
+def execution_workbench(
+    project_id: str, db: Session = Depends(get_db)
+) -> list[dict]:
+    if not db.get(Project, project_id):
+        raise HTTPException(404, "未找到项目")
+    from app.routers.implementations import (
+        implementation_workbench,
+    )
+
+    implementation_tasks = implementation_workbench(project_id, db)
+    project_tasks = list_project_actions(project_id, db)
+    combined = [
+        {
+            "task_kind": "implementation",
+            "updated_at": task.run.updated_at,
+            "implementation": task.model_dump(mode="json"),
+            "project_action": None,
+        }
+        for task in implementation_tasks
+    ] + [
+        {
+            "task_kind": "project_action",
+            "updated_at": task.updated_at,
+            "implementation": None,
+            "project_action": task.model_dump(mode="json"),
+        }
+        for task in project_tasks
+    ]
+    return sorted(combined, key=lambda item: item["updated_at"], reverse=True)
+
+
+@router.post(
+    "/projects/{project_id}/actions/preview",
+    response_model=ProjectActionRead,
+)
+async def preview_project_action(
+    project_id: str,
+    payload: ProjectActionPreviewRequest,
+    db: Session = Depends(get_db),
+) -> ProjectActionRead:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    try:
+        plan = await generate_project_action_plan(
+            db,
+            project,
+            payload.action_type,
+            payload.instruction,
+            payload.license_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    run = ProjectActionRun(
+        project_id=project.id,
+        action_type=payload.action_type,
+        instruction=(
+            f"{payload.instruction}\n许可证类型：{payload.license_type}".strip()
+            if payload.license_type
+            else payload.instruction
+        ),
+        status=JobStatus.queued,
+        stage="draft",
+        plan=plan.model_dump(),
+        source_fingerprint=source_fingerprint(project),
+        impact_analysis=plan.impact_analysis,
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return serialize_action(db, run)
+
+
+@router.get("/project-actions/{run_id}", response_model=ProjectActionRead)
+def read_project_action(
+    run_id: str, db: Session = Depends(get_db)
+) -> ProjectActionRead:
+    run = db.get(ProjectActionRun, run_id)
+    if not run:
+        raise HTTPException(404, "未找到项目功能任务")
+    return serialize_action(db, run)
+
+
+@router.post(
+    "/project-actions/{run_id}/regenerate",
+    response_model=ProjectActionRead,
+)
+async def regenerate_project_action(
+    run_id: str,
+    payload: ProjectActionRegenerateRequest,
+    db: Session = Depends(get_db),
+) -> ProjectActionRead:
+    run = db.get(ProjectActionRun, run_id)
+    if not run or run.stage != "draft":
+        raise HTTPException(409, "只有暂存计划可以重新生成")
+    project = db.get(Project, run.project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    plan = await generate_project_action_plan(
+        db,
+        project,
+        run.action_type,
+        payload.instruction or run.instruction,
+    )
+    run.instruction = payload.instruction or run.instruction
+    run.excluded_files = payload.excluded_files
+    run.plan = plan.model_dump()
+    run.impact_analysis = plan.impact_analysis
+    run.source_fingerprint = source_fingerprint(project)
+    db.commit()
+    return serialize_action(db, run)
+
+
+@router.post(
+    "/project-actions/{run_id}/approve",
+    response_model=ProjectActionRead,
+)
+async def approve_project_action(
+    run_id: str,
+    payload: ProjectActionApproveRequest,
+    db: Session = Depends(get_db),
+) -> ProjectActionRead:
+    run = db.get(ProjectActionRun, run_id)
+    if not run or run.stage != "draft":
+        raise HTTPException(409, "该计划当前无法确认")
+    job = Job(
+        project_id=run.project_id,
+        kind="project_action",
+        status=JobStatus.queued,
+        message="项目功能任务已排队",
+        result={"project_action_id": run.id},
+    )
+    db.add(job)
+    db.flush()
+    run.job_id = job.id
+    run.stage = "queued"
+    run.status = JobStatus.queued
+    run.excluded_files = payload.excluded_files
+    run.auto_command_review = payload.auto_command_review
+    db.commit()
+    await publish_project_action(job, run.project_id)
+    launch_project_action(run.id)
+    return serialize_action(db, run)
+
+
+@router.post(
+    "/project-actions/{run_id}/retry",
+    response_model=ProjectActionRead,
+)
+async def retry_project_action(
+    run_id: str, db: Session = Depends(get_db)
+) -> ProjectActionRead:
+    run = db.get(ProjectActionRun, run_id)
+    if not run or run.status not in {JobStatus.failed, JobStatus.interrupted}:
+        raise HTTPException(409, "只有失败或中断的项目任务可以重试")
+    job = db.get(Job, run.job_id) if run.job_id else None
+    if not job:
+        raise HTTPException(404, "未找到项目任务 Job")
+    run.status = JobStatus.queued
+    run.stage = "queued"
+    job.status = JobStatus.queued
+    job.error = None
+    job.progress = 0
+    job.message = "项目功能任务已重新排队"
+    db.commit()
+    await publish_project_action(job, run.project_id)
+    launch_project_action(run.id)
+    return serialize_action(db, run)
+
+
+@router.post(
+    "/project-action-command-approvals/{approval_id}/approve",
+    response_model=ProjectActionRead,
+)
+async def approve_project_action_command(
+    approval_id: str, db: Session = Depends(get_db)
+) -> ProjectActionRead:
+    approval = db.get(ProjectActionCommandApproval, approval_id)
+    if not approval or approval.status != "pending":
+        raise HTTPException(409, "该命令当前无法批准")
+    run = db.get(ProjectActionRun, approval.project_action_id)
+    job = db.get(Job, run.job_id) if run and run.job_id else None
+    if not run or not job:
+        raise HTTPException(404, "未找到项目功能任务")
+    approval.status = "approved"
+    run.status = JobStatus.queued
+    run.stage = "queued"
+    job.status = JobStatus.queued
+    job.message = "命令已批准，项目功能任务重新排队"
+    db.commit()
+    await publish_project_action(job, run.project_id)
+    launch_project_action(run.id)
+    return serialize_action(db, run)
+
+
+@router.post(
+    "/project-action-command-approvals/{approval_id}/reject",
+    response_model=ProjectActionRead,
+)
+async def reject_project_action_command(
+    approval_id: str, db: Session = Depends(get_db)
+) -> ProjectActionRead:
+    approval = db.get(ProjectActionCommandApproval, approval_id)
+    if not approval or approval.status != "pending":
+        raise HTTPException(409, "该命令当前无法拒绝")
+    run = db.get(ProjectActionRun, approval.project_action_id)
+    job = db.get(Job, run.job_id) if run and run.job_id else None
+    if not run or not job:
+        raise HTTPException(404, "未找到项目功能任务")
+    approval.status = "rejected"
+    run.status = JobStatus.failed
+    run.stage = "failed"
+    run.last_failure = {
+        "exception_type": "CommandRejected",
+        "failed_command": approval.command,
+        "message": "用户拒绝执行项目任务命令",
+    }
+    job.status = JobStatus.failed
+    job.message = "项目功能任务因命令被拒绝而停止"
+    db.commit()
+    await publish_project_action(job, run.project_id)
+    return serialize_action(db, run)
+
+
+@router.post(
+    "/project-action-command-approvals/{approval_id}/revise",
+    response_model=ProjectActionRead,
+)
+async def revise_project_action_command(
+    approval_id: str,
+    payload: ImplementationCommandRevisionRequest,
+    db: Session = Depends(get_db),
+) -> ProjectActionRead:
+    approval = db.get(ProjectActionCommandApproval, approval_id)
+    if not approval or approval.status != "pending":
+        raise HTTPException(409, "该命令当前无法修改")
+    run = db.get(ProjectActionRun, approval.project_action_id)
+    project = db.get(Project, run.project_id) if run else None
+    job = db.get(Job, run.job_id) if run and run.job_id else None
+    if not run or not project or not job:
+        raise HTTPException(404, "未找到项目功能任务")
+    revised_instruction = (
+        f"{run.instruction}\n\n原待审批命令：{approval.command}\n"
+        f"用户修改意见：{payload.suggestion}\n"
+        "请重新生成完整计划，使用满足意见的更安全命令或文件修复方案。"
+    )
+    plan = await generate_project_action_plan(
+        db, project, run.action_type, revised_instruction
+    )
+    approval.status = "rejected"
+    run.instruction = revised_instruction
+    run.plan = plan.model_dump()
+    run.impact_analysis = plan.impact_analysis
+    run.status = JobStatus.queued
+    run.stage = "queued"
+    job.status = JobStatus.queued
+    job.error = None
+    job.message = "已按用户建议修改项目任务计划并重新排队"
+    db.commit()
+    await publish_project_action(job, run.project_id)
+    launch_project_action(run.id)
+    return serialize_action(db, run)

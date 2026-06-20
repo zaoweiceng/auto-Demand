@@ -4,7 +4,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.db import SessionLocal
-from app.main import app
+from app.main import app, recover_interrupted_implementations
 from app.models import (
     DesignExpansionRun,
     DesignNode,
@@ -17,14 +17,28 @@ from app.models import (
     RuntimeSession,
     SharedResource,
     StartupConfig,
+    TechnologyRoute,
 )
+from app.routers.designs import approve as approve_design
 from app.routers.designs import child_generation_locks, generate_child_scope
 from app.routers.runtime import run_runtime
 from app.routers.workspace_features import create_expansion
-from app.schemas import GenerateScopeRequest
+from app.schemas import (
+    ApprovalRequest,
+    GenerateScopeRequest,
+    ProjectInitializationPlan,
+)
 from app.services.design import shared_context
-from app.services.implementation import _execute, execute_implementation
-from app.services.workspace import run_git
+from app.services.expansion import execute_expansion
+from app.services.implementation import (
+    _execute,
+    execute_implementation,
+)
+from app.services.initialization import (
+    create_initialization,
+    execute_initialization,
+)
+from app.services.workspace import git_status, run_git
 
 
 def test_project_creation_and_listing(tmp_path: Path):
@@ -51,6 +65,163 @@ def test_project_creation_and_listing(tmp_path: Path):
         assert [item["id"] for item in projects.json()] == [project["id"]]
 
 
+def test_restart_interruption_becomes_retryable_and_unlocks_scope(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    monkeypatch.setattr("app.routers.implementations.launch", lambda run_id: None)
+    project = Project(
+        name="Restart Recovery",
+        slug="restart-recovery",
+        goal="Recover interrupted implementation",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="Data Layer",
+        status=DesignStatus.implementing,
+    )
+    db.add(scope)
+    db.flush()
+    job = Job(
+        project_id=project.id,
+        kind="implementation",
+        status=JobStatus.running,
+        progress=40,
+        message="文件已写入隔离工作区",
+        result={},
+    )
+    db.add(job)
+    db.flush()
+    run = ImplementationRun(
+        project_id=project.id,
+        scope_id=scope.id,
+        job_id=job.id,
+        status=JobStatus.running,
+        stage="writing",
+        attempts=5,
+        plan={
+            "summary": "Implement data layer",
+            "files": [],
+            "commands": [],
+            "tests": [],
+        },
+        summary="Implement data layer",
+    )
+    db.add(run)
+    db.commit()
+
+    recover_interrupted_implementations(db)
+    db.commit()
+    db.refresh(run)
+    db.refresh(scope)
+    db.refresh(job)
+
+    assert run.status == JobStatus.interrupted
+    assert run.stage == "failed"
+    assert scope.status == DesignStatus.approved
+    assert job.status == JobStatus.interrupted
+    assert job.result["preflight"] == "application_restart"
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/implementations/{run.id}/retry")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "queued"
+    assert response.json()["attempts"] == 0
+
+
+def test_implemented_scope_edit_becomes_incremental_change(db, tmp_path: Path):
+    project = Project(
+        name="Incremental Edit",
+        slug="incremental-edit",
+        goal="Edit an implemented module",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="Implemented Module",
+        status=DesignStatus.implemented,
+        revision=2,
+        implementation_status="up_to_date",
+        implemented_revision=2,
+    )
+    db.add(scope)
+    db.commit()
+
+    with TestClient(app) as client:
+        response = client.put(
+            f"/api/v1/scopes/{scope.id}",
+            json={
+                "nodes": [],
+                "edges": [],
+                "reason": "新增导出功能",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()["scope"]
+    assert payload["status"] == "awaiting_approval"
+    assert payload["revision"] == 3
+    assert payload["implementation_status"] == "changes_pending"
+    assert payload["implemented_revision"] == 2
+
+
+def test_existing_project_starts_repository_analysis_without_manual_goal(
+    monkeypatch,
+    tmp_path: Path,
+):
+    target = tmp_path / "imported-project"
+    target.mkdir()
+    (target / "main.py").write_text("def main():\n    return 'ready'\n")
+    launched: list[str] = []
+    monkeypatch.setattr(
+        "app.routers.projects.launch_repository_analysis",
+        lambda run_id: launched.append(run_id),
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/projects",
+            json={
+                "name": "Imported Project",
+                "path": str(target),
+                "kind": "existing",
+                "share_repository_context": True,
+            },
+        )
+        assert response.status_code == 200, response.text
+        project = response.json()
+        assert project["goal"] == ""
+
+        analysis = client.get(
+            f"/api/v1/projects/{project['id']}/repository-analysis"
+        )
+        assert analysis.status_code == 200, analysis.text
+        assert analysis.json()["status"] == "queued"
+        assert launched == [analysis.json()["id"]]
+
+
+def test_new_project_still_requires_goal(tmp_path: Path):
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/projects",
+            json={
+                "name": "Missing Goal",
+                "path": str(tmp_path / "missing-goal"),
+                "kind": "new",
+            },
+        )
+    assert response.status_code == 422
+
+
 def test_health_and_settings_are_local():
     with TestClient(app) as client:
         assert client.get("/api/health").json() == {"status": "ok"}
@@ -59,6 +230,21 @@ def test_health_and_settings_are_local():
         payload = settings.json()
         assert payload["data_dir"]
         assert payload["default_projects_root"]
+
+
+def test_legacy_single_scope_implementation_endpoints_are_removed():
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/v1/implementations/preview",
+            json={"scope_id": "legacy"},
+        ).status_code in {404, 405}
+        assert client.post(
+            "/api/v1/implementations/approve",
+            json={"run_id": "legacy"},
+        ).status_code in {404, 405}
+        assert client.get(
+            "/api/v1/scopes/legacy/implementation-plan"
+        ).status_code in {404, 405}
 
 
 def test_project_technology_shared_catalog_and_startup_detection(tmp_path: Path):
@@ -324,6 +510,109 @@ def test_non_root_expansion_persists_auto_approval(monkeypatch, db, tmp_path: Pa
     assert launched == [run.id]
 
 
+def test_confirming_root_design_auto_approves_recursive_descendants(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    calls: list[bool] = []
+    project = Project(
+        name="Recursive Approval",
+        slug="recursive-approval",
+        goal="Approve generated descendants",
+        path=str(tmp_path),
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        TechnologyRoute(
+            project_id=project.id,
+            revision=1,
+            status="approved",
+            content={"summary": "Python", "items": []},
+        )
+    )
+    scope = DesignScope(
+        project_id=project.id,
+        name="项目",
+        status=DesignStatus.awaiting_approval,
+    )
+    db.add(scope)
+    db.commit()
+
+    monkeypatch.setattr(
+        "app.routers.designs.create_expansion",
+        lambda db, scope, auto_approve_descendants=False: calls.append(
+            auto_approve_descendants
+        ),
+    )
+
+    asyncio.run(approve_design(scope.id, ApprovalRequest(recursive=True), db))
+
+    assert calls == [True]
+
+
+def test_successful_root_expansion_starts_project_initialization(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    created: list[tuple[str, str]] = []
+    launched: list[str] = []
+
+    class Initialization:
+        id = "initialization-run"
+
+    def fake_create_initialization(db, project, root):
+        created.append((project.id, root.id))
+        return Initialization()
+
+    monkeypatch.setattr(
+        "app.services.expansion.create_initialization",
+        fake_create_initialization,
+    )
+    monkeypatch.setattr(
+        "app.services.expansion.launch_initialization",
+        lambda run_id: launched.append(run_id),
+    )
+    project = Project(
+        name="Expandable Project",
+        slug="expandable-project",
+        goal="Initialize after recursive design",
+        path=str(tmp_path),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    root = DesignScope(
+        project_id=project.id,
+        name="项目",
+        status=DesignStatus.approved,
+    )
+    db.add(root)
+    db.flush()
+    job = Job(
+        project_id=project.id,
+        kind="design_expansion",
+        status=JobStatus.queued,
+    )
+    db.add(job)
+    db.flush()
+    run = DesignExpansionRun(
+        project_id=project.id,
+        root_scope_id=root.id,
+        job_id=job.id,
+        status=JobStatus.queued,
+    )
+    db.add(run)
+    db.commit()
+
+    asyncio.run(execute_expansion(run.id))
+
+    assert created == [(project.id, root.id)]
+    assert launched == ["initialization-run"]
+
+
 def test_operation_log_is_listed_with_jobs(tmp_path: Path):
     target = tmp_path / "logged-project"
     with TestClient(app) as client:
@@ -354,59 +643,19 @@ def test_operation_log_is_listed_with_jobs(tmp_path: Path):
         assert jobs.json()[0]["message"] == "画布设计已保存"
 
 
-def test_approve_implementation_starts_background_task(monkeypatch, tmp_path: Path):
-    launched: list[str] = []
-
-    async def noop(run_id: str) -> None:
-        launched.append(run_id)
-
-    def fake_launch(run_id: str) -> None:
-        asyncio.create_task(noop(run_id))
-
-    monkeypatch.setattr("app.routers.implementations.launch", fake_launch)
-    with SessionLocal() as db:
-        project = Project(
-            name="Implementation Project",
-            slug="implementation-project",
-            goal="Approve generated code",
-            path=str(tmp_path),
-        )
-        db.add(project)
-        db.flush()
-        scope = DesignScope(
-            project_id=project.id,
-            name="组件",
-            status=DesignStatus.approved,
-        )
-        db.add(scope)
-        db.flush()
-        run = ImplementationRun(
-            project_id=project.id,
-            scope_id=scope.id,
-            status=JobStatus.queued,
-            plan={"summary": "noop", "files": [], "commands": [], "tests": []},
-            summary="noop",
-        )
-        db.add(run)
-        db.commit()
-        run_id = run.id
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/implementations/approve",
-            json={"run_id": run_id},
-        )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["id"] == run_id
-    assert launched == [run_id]
-
-
 def test_concurrent_child_generation_reuses_existing_scope(monkeypatch, tmp_path: Path):
     child_generation_locks.clear()
     calls = 0
 
-    async def fake_generate_scope(db, project, parent, source_node):
+    async def fake_generate_scope(
+        db,
+        project,
+        parent,
+        source_node,
+        *,
+        allow_unapproved_parent=False,
+    ):
+        del allow_unapproved_parent
         nonlocal calls
         calls += 1
         await asyncio.sleep(0.01)
@@ -637,7 +886,144 @@ def test_dirty_git_workspace_does_not_lock_design(db, tmp_path: Path):
     job = db.get(Job, run.job_id)
 
     assert run.status == JobStatus.failed
+    assert run.stage == "failed"
     assert scope.status == DesignStatus.approved
     assert job
     assert job.result["failed_command"] == "git status --porcelain"
     assert "manual-change.txt" in job.result["command_output"]
+
+
+def test_project_initialization_is_idempotent_and_committed(db, tmp_path: Path):
+    project = Project(
+        name="Initialized Project",
+        slug="initialized-project",
+        goal="Create a clean project skeleton",
+        path=str(tmp_path),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        TechnologyRoute(
+            project_id=project.id,
+            revision=1,
+            status="approved",
+            content={"summary": "Python", "items": []},
+        )
+    )
+    root = DesignScope(
+        project_id=project.id,
+        name="项目",
+        status=DesignStatus.approved,
+    )
+    db.add(root)
+    db.commit()
+
+    run = create_initialization(db, project, root)
+    run.plan = ProjectInitializationPlan(
+        summary="Initialize project",
+        files=[
+            {
+                "path": "README.md",
+                "action": "create",
+                "content": "# Initialized Project\n",
+            },
+            {
+                "path": "src/.gitkeep",
+                "action": "create",
+                "content": "",
+            },
+        ],
+    ).model_dump()
+    db.commit()
+
+    asyncio.run(execute_initialization(run.id))
+    db.refresh(run)
+
+    assert run.status == JobStatus.completed
+    assert run.commit_sha
+    assert (tmp_path / "README.md").read_text() == "# Initialized Project\n"
+    assert (tmp_path / "src" / ".gitkeep").is_file()
+    assert git_status(tmp_path)["dirty"] is False
+    assert create_initialization(db, project, root).id == run.id
+
+
+def test_first_implementation_initializes_and_failure_does_not_dirty_main(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    async def fake_initialization_plan(db, project):
+        return ProjectInitializationPlan(
+            summary="Initialize project",
+            files=[
+                {
+                    "path": "README.md",
+                    "action": "create",
+                    "content": "# Worktree Project\n",
+                },
+                {
+                    "path": "src/.gitkeep",
+                    "action": "create",
+                    "content": "",
+                },
+            ],
+        )
+
+    monkeypatch.setattr(
+        "app.services.initialization.generate_initialization_plan",
+        fake_initialization_plan,
+    )
+    project = Project(
+        name="Worktree Project",
+        slug="worktree-project",
+        goal="Keep failed implementations isolated",
+        path=str(tmp_path),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        TechnologyRoute(
+            project_id=project.id,
+            revision=1,
+            status="approved",
+            content={"summary": "Python", "items": []},
+        )
+    )
+    scope = DesignScope(
+        project_id=project.id,
+        name="组件",
+        status=DesignStatus.approved,
+    )
+    db.add(scope)
+    db.flush()
+    run = ImplementationRun(
+        project_id=project.id,
+        scope_id=scope.id,
+        status=JobStatus.queued,
+        plan={
+            "summary": "Fail validation",
+            "files": [
+                {
+                    "path": "src/component.py",
+                    "action": "create",
+                    "content": "VALUE = 1\n",
+                }
+            ],
+            "commands": ["test -f missing.txt"],
+            "tests": [],
+        },
+        summary="Fail validation",
+    )
+    db.add(run)
+    db.commit()
+
+    asyncio.run(execute_implementation(run.id))
+    db.refresh(run)
+
+    assert run.status == JobStatus.interrupted
+    assert run.stage == "waiting_solution"
+    assert (tmp_path / "README.md").is_file()
+    assert not (tmp_path / "src" / "component.py").exists()
+    assert git_status(tmp_path)["dirty"] is False

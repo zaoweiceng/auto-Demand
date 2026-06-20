@@ -16,17 +16,28 @@ from app.models import (
     JobStatus,
     Project,
     ProjectBriefRevision,
+    ProjectInitializationRun,
     ProjectPlanRevision,
 )
 from app.schemas import (
     DirectoryEntry,
     JobRead,
     ProjectCreate,
+    ProjectInitializationRead,
     ProjectRead,
     ProjectUpdate,
     ScopeRead,
 )
 from app.services.design import create_intake
+from app.services.initialization import (
+    create_initialization,
+    latest_initialization,
+    launch_initialization,
+)
+from app.services.repository_analysis import (
+    create_repository_analysis,
+    launch_repository_analysis,
+)
 from app.services.workspace import git_status, run_git, scan_repository
 
 router = APIRouter(tags=["projects"])
@@ -61,7 +72,9 @@ def list_projects(db: Session = Depends(get_db)) -> list[Project]:
 
 
 @router.post("/projects", response_model=ProjectRead)
-def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> Project:
+async def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> Project:
+    if payload.kind == "new" and not payload.goal.strip():
+        raise HTTPException(422, "创建新项目必须填写项目目标")
     slug = unique_slug(db, payload.name)
     path = Path(payload.path).expanduser() if payload.path else projects_root(db) / slug
     path = path.resolve()
@@ -87,6 +100,9 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> Pro
     db.add(project)
     db.commit()
     db.refresh(project)
+    if project.kind == "existing":
+        run = create_repository_analysis(db, project)
+        launch_repository_analysis(run.id)
     return project
 
 
@@ -96,6 +112,42 @@ def read_project(project_id: str, db: Session = Depends(get_db)) -> Project:
     if not project:
         raise HTTPException(404, "未找到项目")
     return project
+
+
+@router.get(
+    "/projects/{project_id}/initialization",
+    response_model=ProjectInitializationRead,
+)
+def read_project_initialization(
+    project_id: str,
+    db: Session = Depends(get_db),
+) -> ProjectInitializationRun:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    run = latest_initialization(db, project.id)
+    if not run:
+        raise HTTPException(404, "项目尚未执行初始化")
+    return run
+
+
+@router.post(
+    "/projects/{project_id}/initialize",
+    response_model=ProjectInitializationRead,
+)
+async def initialize_project(
+    project_id: str,
+    db: Session = Depends(get_db),
+) -> ProjectInitializationRun:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    try:
+        run = create_initialization(db, project)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    launch_initialization(run.id)
+    return run
 
 
 @router.patch("/projects/{project_id}", response_model=ProjectRead)

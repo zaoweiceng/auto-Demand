@@ -524,9 +524,27 @@ def normalize_architecture_layer(raw_layer: str, kind: str) -> str:
 
 
 def update_scope(db: Session, scope: DesignScope, update: ScopeGraphUpdate) -> DesignScope:
+    queue = deque([scope.id])
+    while queue:
+        parent_id = queue.popleft()
+        children = list(
+            db.scalars(
+                select(DesignScope).where(
+                    DesignScope.parent_scope_id == parent_id
+                )
+            ).all()
+        )
+        if any(child.status == DesignStatus.implementing for child in children):
+            raise ValueError("存在正在实现的子级，完成或中断后才能修改父级设计")
+        queue.extend(child.id for child in children)
     save_revision(db, scope, f"修改前：{update.reason}")
     scope.revision += 1
     scope.status = DesignStatus.awaiting_approval
+    scope.implementation_status = (
+        "changes_pending"
+        if scope.implemented_revision is not None
+        else "not_started"
+    )
     scope.viewport = update.viewport
     replace_graph(db, scope, update.nodes, update.edges)
     mark_descendants_stale(db, scope.id)
@@ -548,6 +566,8 @@ def mark_descendants_stale(db: Session, scope_id: str) -> list[str]:
             if child.status != DesignStatus.stale:
                 child.status = DesignStatus.stale
                 changed.append(child.id)
+            if child.implemented_revision is not None:
+                child.implementation_status = "changes_pending"
             queue.append(child.id)
     return changed
 
@@ -658,7 +678,7 @@ def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
 
 
 def can_implement(db: Session, scope: DesignScope) -> tuple[bool, str]:
-    if scope.status != DesignStatus.approved:
+    if scope.status not in {DesignStatus.approved, DesignStatus.implemented}:
         return False, "所选设计层级尚未确认"
     queue = deque([scope.id])
     while queue:

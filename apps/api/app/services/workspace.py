@@ -1,8 +1,12 @@
 import os
 import re
+import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from app.config import get_settings
 
 IGNORED_NAMES = {
     ".git",
@@ -115,10 +119,23 @@ def git_status(root: Path) -> dict[str, Any]:
     return {"is_repository": True, "branch": branch, "dirty": bool(changes), "changes": changes}
 
 
+def configure_git_identity(root: Path) -> None:
+    if not run_git(root, "config", "user.name", check=False).stdout.strip():
+        run_git(root, "config", "user.name", "AutoDemand")
+    if not run_git(root, "config", "user.email", check=False).stdout.strip():
+        run_git(root, "config", "user.email", "autodemand@localhost")
+
+
 def ensure_git_branch(root: Path, slug: str) -> str:
     if not (root / ".git").exists():
         run_git(root, "init")
     branch = f"autodemand/{slug}"
+    configure_git_identity(root)
+    head = run_git(root, "rev-parse", "--verify", "HEAD", check=False)
+    if head.returncode != 0:
+        run_git(root, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        run_git(root, "commit", "--allow-empty", "-m", "chore: initialize AutoDemand branch")
+        return branch
     existing = run_git(root, "branch", "--list", branch, check=False).stdout.strip()
     if existing:
         run_git(root, "switch", branch)
@@ -128,13 +145,125 @@ def ensure_git_branch(root: Path, slug: str) -> str:
 
 
 def commit_changes(root: Path, message: str) -> str:
-    if not run_git(root, "config", "user.name", check=False).stdout.strip():
-        run_git(root, "config", "user.name", "AutoDemand")
-    if not run_git(root, "config", "user.email", check=False).stdout.strip():
-        run_git(root, "config", "user.email", "autodemand@localhost")
+    configure_git_identity(root)
     run_git(root, "add", "--all")
     staged = run_git(root, "diff", "--cached", "--quiet", check=False)
     if staged.returncode == 0:
         return run_git(root, "rev-parse", "HEAD", check=False).stdout.strip()
     run_git(root, "commit", "-m", message)
     return run_git(root, "rev-parse", "HEAD").stdout.strip()
+
+
+def managed_worktrees_root() -> Path:
+    root = get_settings().data_dir / "worktrees"
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
+
+
+def cleanup_managed_worktrees(root: Path) -> None:
+    root = root.resolve()
+    if not (root / ".git").exists():
+        return
+    managed_root = managed_worktrees_root()
+    listing = run_git(root, "worktree", "list", "--porcelain", check=False).stdout
+    for line in listing.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        path = Path(line.removeprefix("worktree ")).resolve()
+        try:
+            path.relative_to(managed_root)
+        except ValueError:
+            continue
+        run_git(root, "worktree", "remove", "--force", str(path), check=False)
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+    run_git(root, "worktree", "prune", check=False)
+    branches = run_git(
+        root,
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/heads/autodemand-task/",
+        check=False,
+    ).stdout.splitlines()
+    for branch in branches:
+        run_git(root, "branch", "-D", branch.strip(), check=False)
+
+
+@dataclass
+class GitWorktreeTransaction:
+    root: Path
+    slug: str
+    task_id: str
+
+    def __post_init__(self) -> None:
+        self.root = self.root.resolve()
+        self.branch = f"autodemand/{self.slug}"
+        safe_task_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", self.task_id)
+        self.task_branch = f"autodemand-task/{safe_task_id}"
+        self.path = managed_worktrees_root() / safe_task_id
+        self._prepared = False
+
+    def prepare(self) -> Path:
+        status = git_status(self.root)
+        if status["is_repository"] and status["dirty"]:
+            raise ValueError("实现前必须保持项目 Git 工作区干净")
+        run_git(
+            self.root,
+            "worktree",
+            "remove",
+            "--force",
+            str(self.path),
+            check=False,
+        )
+        if self.path.exists():
+            shutil.rmtree(self.path, ignore_errors=True)
+        run_git(self.root, "branch", "-D", self.task_branch, check=False)
+        run_git(self.root, "worktree", "prune", check=False)
+        self.branch = ensure_git_branch(self.root, self.slug)
+        if git_status(self.root)["dirty"]:
+            raise ValueError("准备 AutoDemand 分支后项目 Git 工作区不干净")
+        run_git(
+            self.root,
+            "worktree",
+            "add",
+            "-b",
+            self.task_branch,
+            str(self.path),
+            self.branch,
+        )
+        self._prepared = True
+        return self.path
+
+    def commit_and_integrate(self, message: str) -> tuple[str, str]:
+        if not self._prepared:
+            raise RuntimeError("临时工作区尚未准备")
+        sha = commit_changes(self.path, message)
+        status = git_status(self.root)
+        if status["dirty"]:
+            raise RuntimeError(
+                "integration_dirty_worktree\n"
+                + str(status.get("changes") or "")
+            )
+        if status["branch"] != self.branch:
+            raise RuntimeError(
+                f"integration_branch_changed\n当前分支：{status['branch'] or '(detached)'}"
+            )
+        run_git(self.root, "merge", "--ff-only", self.task_branch)
+        integrated_sha = run_git(self.root, "rev-parse", "HEAD").stdout.strip()
+        return integrated_sha or sha, self.branch
+
+    def cleanup(self) -> None:
+        if self._prepared:
+            run_git(
+                self.root,
+                "worktree",
+                "remove",
+                "--force",
+                str(self.path),
+                check=False,
+            )
+        if self.path.exists():
+            shutil.rmtree(self.path, ignore_errors=True)
+        run_git(self.root, "branch", "-D", self.task_branch, check=False)
+        run_git(self.root, "worktree", "prune", check=False)
+        self._prepared = False

@@ -8,7 +8,7 @@ import {
   PlayCircleOutlined,
 } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Breadcrumb, Button, Tooltip } from "antd";
+import { App as AntApp, Breadcrumb, Button, Tooltip } from "antd";
 import {
   useEffect,
   useMemo,
@@ -41,6 +41,7 @@ type WorkspaceStyle = CSSProperties & Record<`--${string}`, string>;
 
 export default function App() {
   useEventStream();
+  const { message } = AntApp.useApp();
   const queryClient = useQueryClient();
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -82,14 +83,32 @@ export default function App() {
     queryFn: () => api.graph(selectedScopeId!),
     enabled: Boolean(selectedScopeId),
   });
+  const repositoryAnalysisQuery = useQuery({
+    queryKey: ["repositoryAnalysis", selectedProjectId],
+    queryFn: () => api.repositoryAnalysis(selectedProjectId!),
+    enabled: Boolean(selectedProjectId),
+    refetchInterval: 3_000,
+  });
   const jobsQuery = useQuery({
     queryKey: ["jobs", selectedProjectId],
     queryFn: () => api.jobs(selectedProjectId),
     refetchInterval: 5_000,
   });
-  const queueQuery = useQuery({
-    queryKey: ["implementationQueue", selectedProjectId],
-    queryFn: () => api.implementationQueue(selectedProjectId),
+  const workbenchQuery = useQuery({
+    queryKey: ["implementationWorkbench", selectedProjectId],
+    queryFn: () => api.implementationWorkbench(selectedProjectId!),
+    enabled: Boolean(selectedProjectId),
+    refetchInterval: 5_000,
+  });
+  const expansionsQuery = useQuery({
+    queryKey: ["expansions", selectedProjectId],
+    queryFn: () => api.expansions(selectedProjectId!),
+    enabled: Boolean(selectedProjectId),
+    refetchInterval: 5_000,
+  });
+  const projectActionsQuery = useQuery({
+    queryKey: ["projectActions", selectedProjectId],
+    queryFn: () => api.projectActions(selectedProjectId!),
     enabled: Boolean(selectedProjectId),
     refetchInterval: 5_000,
   });
@@ -130,54 +149,107 @@ export default function App() {
   const project = projects.find((item) => item.id === selectedProjectId);
   const scope = scopes.find((item) => item.id === selectedScopeId);
   const provider = providersQuery.data?.find((item) => item.is_active);
-  const implementationQueue = queueQuery.data ?? [];
+  const implementationTasks = workbenchQuery.data ?? [];
+  const expansionTasks = expansionsQuery.data ?? [];
+  const projectActionTasks = projectActionsQuery.data ?? [];
   const runningCount = useMemo(
     () => jobs.filter((job) => job.status === "running" || job.status === "queued").length,
     [jobs],
   );
-  const queueCount = implementationQueue.length;
+  const queueCount =
+    implementationTasks.length + expansionTasks.length + projectActionTasks.length;
   const bottomOpen = Boolean(activeBottomTab);
   const invalidateExecutionState = () => {
     void queryClient.invalidateQueries({ queryKey: ["jobs", selectedProjectId] });
-    void queryClient.invalidateQueries({ queryKey: ["implementationQueue", selectedProjectId] });
+    void queryClient.invalidateQueries({
+      queryKey: ["implementationWorkbench", selectedProjectId],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["expansions", selectedProjectId],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["projectActions", selectedProjectId],
+    });
     void queryClient.invalidateQueries({ queryKey: ["scopes", selectedProjectId] });
   };
-  const retryImplementationMutation = useMutation({
-    mutationFn: (jobId: string) => api.retryImplementationJob(jobId),
-    onSuccess: (run) => {
+  const approveCommandMutation = useMutation({
+    mutationFn: (approvalId: string) =>
+      api.approveImplementationCommand(approvalId),
+    onSuccess: (task) => {
       setActiveBottomTab("execution");
       invalidateExecutionState();
       recordOperation({
         projectId: selectedProjectId,
-        message: "组件实现任务已重新启动",
-        result: { run_id: run.id, scope_id: run.scope_id },
+        message: "已批准高风险命令执行一次",
+        result: { run_id: task.run.id, approval: "approved" },
       });
     },
     onError: (error) => {
       recordOperation({
         projectId: selectedProjectId,
         status: "failed",
-        message: "重试组件实现失败",
+        message: "批准高风险命令失败",
         error: error.message,
       });
     },
   });
-  const confirmCommandMutation = useMutation({
-    mutationFn: (jobId: string) => api.confirmImplementationCommand(jobId),
-    onSuccess: (run) => {
+  const rejectCommandMutation = useMutation({
+    mutationFn: (approvalId: string) =>
+      api.rejectImplementationCommand(approvalId),
+    onSuccess: (task) => {
       setActiveBottomTab("execution");
       invalidateExecutionState();
       recordOperation({
         projectId: selectedProjectId,
-        message: "已确认失败命令并继续组件实现",
-        result: { run_id: run.id, scope_id: run.scope_id },
+        message: "已拒绝高风险命令并寻找替代方案",
+        result: { run_id: task.run.id, approval: "rejected" },
+      });
+    },
+  });
+  const reviseCommandMutation = useMutation({
+    mutationFn: ({
+      approvalId,
+      suggestion,
+    }: {
+      approvalId: string;
+      suggestion: string;
+    }) => api.reviseImplementationCommand(approvalId, suggestion),
+    onSuccess: (task) => {
+      setActiveBottomTab("execution");
+      invalidateExecutionState();
+      message.success(
+        task.run.stage === "waiting_approval"
+          ? "已按建议生成新命令，请继续审批"
+          : "已按建议生成安全命令并重新排队",
+      );
+    },
+    onError: (error) => {
+      invalidateExecutionState();
+      message.error(`修改命令失败：${error.message}`);
+    },
+  });
+  const selectSolutionMutation = useMutation({
+    mutationFn: ({
+      runId,
+      payload,
+    }: {
+      runId: string;
+      payload: { option_id?: string; custom_solution?: string };
+    }) => api.selectImplementationRepairSolution(runId, payload),
+    onSuccess: (task) => {
+      setActiveBottomTab("execution");
+      invalidateExecutionState();
+      recordOperation({
+        projectId: selectedProjectId,
+        message: "用户修复方案已生成并继续执行",
+        result: { run_id: task.run.id, selected_solution: true },
       });
     },
     onError: (error) => {
       recordOperation({
         projectId: selectedProjectId,
         status: "failed",
-        message: "确认失败命令失败",
+        message: "生成用户修复方案失败",
         error: error.message,
       });
     },
@@ -202,16 +274,95 @@ export default function App() {
       });
     },
   });
+  const updateAutoReviewMutation = useMutation({
+    mutationFn: ({
+      runId,
+      enabled,
+    }: {
+      runId: string;
+      enabled: boolean;
+    }) => api.updateImplementationAutoReview(runId, enabled),
+    onSuccess: (task) => {
+      invalidateExecutionState();
+      message.success(
+        task.run.auto_command_review
+          ? "已开启命令自动审核"
+          : "已关闭命令自动审核",
+      );
+    },
+    onError: (error) => {
+      invalidateExecutionState();
+      message.error(`更新自动审核失败：${error.message}`);
+    },
+  });
+  const retryProjectActionMutation = useMutation({
+    mutationFn: api.retryProjectAction,
+    onSuccess: invalidateExecutionState,
+    onError: (error) => message.error(error.message),
+  });
+  const approveProjectCommandMutation = useMutation({
+    mutationFn: (approvalId: string) =>
+      api.approveProjectActionCommand(approvalId),
+    onSuccess: invalidateExecutionState,
+    onError: (error) => message.error(error.message),
+  });
+  const rejectProjectCommandMutation = useMutation({
+    mutationFn: (approvalId: string) =>
+      api.rejectProjectActionCommand(approvalId),
+    onSuccess: invalidateExecutionState,
+    onError: (error) => message.error(error.message),
+  });
   const retryQueueMutation = useMutation({
     mutationFn: (runId: string) => api.retryImplementation(runId),
+    onMutate: async (runId) => {
+      await queryClient.cancelQueries({
+        queryKey: ["implementationWorkbench", selectedProjectId],
+      });
+      queryClient.setQueryData(
+        ["implementationWorkbench", selectedProjectId],
+        (current: typeof implementationTasks | undefined) =>
+          current?.map((task) =>
+            task.run.id === runId
+              ? {
+                  ...task,
+                  run: { ...task.run, status: "queued", stage: "queued" },
+                  job: task.job
+                    ? {
+                        ...task.job,
+                        status: "queued",
+                        progress: 0,
+                        error: undefined,
+                        message: "组件实现任务已手动重试排队",
+                      }
+                    : task.job,
+                }
+              : task,
+          ),
+      );
+      setActiveBottomTab("execution");
+    },
     onSuccess: (run) => {
-      setActiveBottomTab("queue");
+      setActiveBottomTab("execution");
       invalidateExecutionState();
+      message.success("实现任务已重新排队，正在准备执行");
       recordOperation({
         projectId: selectedProjectId,
         message: "实现队列任务已重试",
         result: { run_id: run.id, scope_id: run.scope_id },
       });
+    },
+    onError: (error) => {
+      invalidateExecutionState();
+      message.error(`重试失败：${error.message}`);
+      recordOperation({
+        projectId: selectedProjectId,
+        status: "failed",
+        message: "重试实现任务失败",
+        error: error.message,
+      });
+    },
+    onSettled: () => {
+      invalidateExecutionState();
     },
   });
   const completeQueueMutation = useMutation({
@@ -429,11 +580,21 @@ export default function App() {
         </div>
       </header>
       <main className="canvas-area">
-        <DesignCanvas scopeId={selectedScopeId} scopes={scopes} />
+        <DesignCanvas
+          scopeId={selectedScopeId}
+          scopes={scopes}
+          readOnly={Boolean(
+            scope?.status === "implementing" ||
+              (project?.kind === "existing" &&
+                repositoryAnalysisQuery.data &&
+                repositoryAnalysisQuery.data.status !== "completed"),
+          )}
+        />
       </main>
       <InspectorPanel
         project={project}
         scope={scope}
+        repositoryAnalysis={repositoryAnalysisQuery.data ?? undefined}
         hasProvider={Boolean(provider?.has_api_key)}
         onImplementationStarted={() => {
           setActiveBottomTab("execution");
@@ -512,29 +673,107 @@ export default function App() {
             <div className="bottom-workbench__content">
             {activeBottomTab === "execution" && (
               <ExecutionPanel
-                jobs={jobs}
+                tasks={implementationTasks}
+                projectActions={projectActionTasks}
                 open
-                confirmingJobId={confirmCommandMutation.variables}
-                retryingJobId={retryImplementationMutation.variables}
-                onConfirmCommand={(job) => confirmCommandMutation.mutate(job.id)}
-                onRetry={(job) => retryImplementationMutation.mutate(job.id)}
+                decidingApprovalId={
+                  approveCommandMutation.isPending
+                    ? approveCommandMutation.variables
+                    : rejectCommandMutation.isPending
+                      ? rejectCommandMutation.variables
+                      : undefined
+                }
+                revisingApprovalId={
+                  reviseCommandMutation.isPending
+                    ? reviseCommandMutation.variables?.approvalId
+                    : undefined
+                }
+                selectingSolutionRunId={
+                  selectSolutionMutation.isPending
+                    ? selectSolutionMutation.variables?.runId
+                    : undefined
+                }
+                retryingRunId={
+                  retryQueueMutation.isPending
+                    ? retryQueueMutation.variables
+                    : undefined
+                }
+                updatingAutoReviewRunId={
+                  updateAutoReviewMutation.isPending
+                    ? updateAutoReviewMutation.variables?.runId
+                    : undefined
+                }
+                onToggleAutoReview={(task, enabled) =>
+                  updateAutoReviewMutation.mutate({
+                    runId: task.run.id,
+                    enabled,
+                  })
+                }
+                onApproveCommand={(approval) =>
+                  approveCommandMutation.mutate(approval.id)
+                }
+                onRejectCommand={(approval) =>
+                  rejectCommandMutation.mutate(approval.id)
+                }
+                onReviseCommand={(approval, suggestion) =>
+                  reviseCommandMutation.mutate({
+                    approvalId: approval.id,
+                    suggestion,
+                  })
+                }
+                onSelectSolution={(task, payload) =>
+                  selectSolutionMutation.mutate({
+                    runId: task.run.id,
+                    payload,
+                  })
+                }
+                onRetry={(task) => retryQueueMutation.mutate(task.run.id)}
+                onRetryProjectAction={(run) =>
+                  retryProjectActionMutation.mutate(run.id)
+                }
+                onApproveProjectCommand={(approval) =>
+                  approveProjectCommandMutation.mutate(approval.id)
+                }
+                onRejectProjectCommand={(approval) =>
+                  rejectProjectCommandMutation.mutate(approval.id)
+                }
               />
             )}
             {activeBottomTab === "queue" && (
               <QueuePanel
-                queue={implementationQueue}
+                tasks={implementationTasks}
+                expansions={expansionTasks}
+                projectActions={projectActionTasks}
                 jobs={jobs}
                 open
-                updatingRunId={updateQueueMutation.variables?.runId}
-                retryingRunId={retryQueueMutation.variables}
-                completingRunId={completeQueueMutation.variables}
-                cancellingJobId={cancelQueueMutation.variables}
-                onUpdate={(run, patch) =>
-                  updateQueueMutation.mutate({ runId: run.id, patch })
+                updatingRunId={
+                  updateQueueMutation.isPending
+                    ? updateQueueMutation.variables?.runId
+                    : undefined
                 }
-                onRetry={(run) => retryQueueMutation.mutate(run.id)}
-                onComplete={(run) => completeQueueMutation.mutate(run.id)}
-                onCancel={(run) => run.job_id && cancelQueueMutation.mutate(run.job_id)}
+                retryingRunId={
+                  retryQueueMutation.isPending
+                    ? retryQueueMutation.variables
+                    : undefined
+                }
+                completingRunId={
+                  completeQueueMutation.isPending
+                    ? completeQueueMutation.variables
+                    : undefined
+                }
+                cancellingJobId={
+                  cancelQueueMutation.isPending
+                    ? cancelQueueMutation.variables
+                    : undefined
+                }
+                onUpdate={(task, patch) =>
+                  updateQueueMutation.mutate({ runId: task.run.id, patch })
+                }
+                onRetry={(task) => retryQueueMutation.mutate(task.run.id)}
+                onComplete={(task) => completeQueueMutation.mutate(task.run.id)}
+                onCancel={(task) =>
+                  task.run.job_id && cancelQueueMutation.mutate(task.run.job_id)
+                }
               />
             )}
             {activeBottomTab === "tasks" && <TaskLog jobs={jobs} open />}

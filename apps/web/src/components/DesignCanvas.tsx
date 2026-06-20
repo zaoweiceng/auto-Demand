@@ -106,9 +106,10 @@ function flowEdges(graph: ScopeGraph): Edge[] {
 interface Props {
   scopeId?: string;
   scopes: DesignScope[];
+  readOnly?: boolean;
 }
 
-export function DesignCanvas({ scopeId, scopes }: Props) {
+export function DesignCanvas({ scopeId, scopes, readOnly = false }: Props) {
   const { message } = App.useApp();
   const queryClient = useQueryClient();
   const setScope = useWorkspaceStore((state) => state.setScope);
@@ -285,6 +286,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
         copiedNode.current = structuredClone(selectedNode);
       }
       if (event.key.toLowerCase() === "v" && copiedNode.current) {
+        if (readOnly) return;
         event.preventDefault();
         remember();
         const source = copiedNode.current;
@@ -315,7 +317,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [remember, scopeId, selectedNode, setNode, setNodes]);
+  }, [readOnly, remember, scopeId, selectedNode, setNode, setNodes]);
 
   const saveMutation = useMutation({
     mutationFn: () => {
@@ -413,6 +415,10 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
     node: DesignNode,
     mode: "open" | "expand",
   ) => {
+    if (readOnly) {
+      message.info("仓库解析完成前只能浏览已生成结构");
+      return;
+    }
     const parentScopeId = node.scope_id;
     const key = childRequestKey(parentScopeId, node);
     if (pendingChildKeys.current.has(key)) {
@@ -464,6 +470,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   };
 
   const onConnect = (connection: Connection) => {
+    if (readOnly) return;
     if (isRootScope) {
       message.info("顶层架构图只表达分层和模块归属，不需要连线");
       recordOperation({ message: "已拦截顶层架构连线操作" });
@@ -478,6 +485,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   };
 
   const addNode = () => {
+    if (readOnly) return;
     remember();
     const selectedIsLayer = selectedNode && isArchitectureLayerNode(selectedNode);
     const createModule = Boolean(isRootScope && selectedIsLayer);
@@ -537,6 +545,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
   };
 
   const deleteSelected = () => {
+    if (readOnly) return;
     if (!selectedNode) return;
     remember();
     const removed = new Set([selectedNode.node_key]);
@@ -579,6 +588,8 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
       deleteKeyCode={null}
       minZoom={0.2}
       maxZoom={2.5}
+      nodesDraggable={!readOnly}
+      nodesConnectable={!readOnly}
     >
       <Background color="#d5d9e2" gap={20} />
       <Controls position="bottom-right" />
@@ -586,12 +597,13 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
       <Panel position="top-left" className="canvas-toolbar">
         <Space size={4}>
           <Tooltip title={isRootScope ? "新增层 / 模块" : "新增组件"}>
-            <Button icon={<PlusOutlined />} onClick={addNode} />
+            <Button icon={<PlusOutlined />} disabled={readOnly} onClick={addNode} />
           </Tooltip>
-          <Tooltip title="删除选中"><Button icon={<DeleteOutlined />} disabled={!selectedNode} onClick={deleteSelected} /></Tooltip>
+          <Tooltip title="删除选中"><Button icon={<DeleteOutlined />} disabled={readOnly || !selectedNode} onClick={deleteSelected} /></Tooltip>
           <Tooltip title="撤销">
             <Button
               icon={<UndoOutlined />}
+              disabled={readOnly}
               onClick={() => {
                 const previous = history.current.pop();
                 if (previous) {
@@ -608,6 +620,7 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
           <Tooltip title="自动布局">
             <Button
               icon={<ApartmentOutlined />}
+              disabled={readOnly}
               onClick={() => {
                 remember();
                 setNodes((current) =>
@@ -623,12 +636,13 @@ export function DesignCanvas({ scopeId, scopes }: Props) {
             />
           </Tooltip>
           <Tooltip title="原地展开">
-            <Button icon={<DownSquareOutlined />} disabled={!selectedNode} onClick={expandSelected} />
+            <Button icon={<DownSquareOutlined />} disabled={readOnly || !selectedNode} onClick={expandSelected} />
           </Tooltip>
           <Button
             type="primary"
             icon={<SaveOutlined />}
             loading={saveMutation.isPending}
+            disabled={readOnly}
             onClick={() => saveMutation.mutate()}
           >
             保存

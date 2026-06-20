@@ -4,55 +4,51 @@ import {
   LoadingOutlined,
   PauseCircleOutlined,
 } from "@ant-design/icons";
-import { App, Button, Empty, InputNumber, Space, Tag } from "antd";
+import { App, Button, Empty, InputNumber, Space, Tag, Tooltip } from "antd";
 
 import { jobStatusLabels, localizeTaskMessage } from "../localization";
-import type { ImplementationRun, Job } from "../types";
+import type {
+  DesignExpansion,
+  ImplementationTask,
+  Job,
+  ProjectActionRun,
+} from "../types";
+import {
+  implementationTaskDetail,
+  implementationTaskTitle,
+  newestFirst,
+} from "../utils/execution";
 
 interface Props {
-  queue: ImplementationRun[];
+  tasks: ImplementationTask[];
+  expansions: DesignExpansion[];
+  projectActions: ProjectActionRun[];
   jobs: Job[];
   open: boolean;
   updatingRunId?: string;
   retryingRunId?: string;
   completingRunId?: string;
   cancellingJobId?: string;
-  onUpdate: (run: ImplementationRun, patch: { priority?: number; max_attempts?: number }) => void;
-  onRetry: (run: ImplementationRun) => void;
-  onComplete: (run: ImplementationRun) => void;
-  onCancel: (run: ImplementationRun) => void;
+  onUpdate: (
+    task: ImplementationTask,
+    patch: { priority?: number; max_attempts?: number },
+  ) => void;
+  onRetry: (task: ImplementationTask) => void;
+  onComplete: (task: ImplementationTask) => void;
+  onCancel: (task: ImplementationTask) => void;
 }
 
-function resultRecord(result: unknown): Record<string, unknown> | undefined {
-  return result && typeof result === "object" && !Array.isArray(result)
-    ? result as Record<string, unknown>
-    : undefined;
-}
-
-function resultText(
-  result: Record<string, unknown> | undefined,
-  key: string,
-): string | undefined {
-  const value = result?.[key];
-  return typeof value === "string" ? value : undefined;
-}
-
-function jobForRun(jobs: Job[], run: ImplementationRun): Job | undefined {
-  return jobs.find((job) => {
-    if (job.id === run.job_id) return true;
-    return resultRecord(job.result)?.run_id === run.id;
-  });
-}
-
-function statusIcon(run: ImplementationRun) {
-  if (run.status === "running") return <LoadingOutlined />;
-  if (run.status === "failed" || run.status === "interrupted") return <CloseCircleOutlined />;
-  if (run.status === "completed") return <CheckCircleOutlined />;
+function statusIcon(task: ImplementationTask) {
+  if (task.run.status === "running") return <LoadingOutlined />;
+  if (task.run.status === "failed") return <CloseCircleOutlined />;
+  if (task.run.status === "completed") return <CheckCircleOutlined />;
   return <PauseCircleOutlined />;
 }
 
 export function QueuePanel({
-  queue,
+  tasks,
+  expansions,
+  projectActions,
   jobs,
   open,
   updatingRunId,
@@ -66,40 +62,233 @@ export function QueuePanel({
 }: Props) {
   const { modal } = App.useApp();
   if (!open) return null;
+  const queue = tasks;
+  const queueEntries = newestFirst(
+    [
+      ...expansions.map((expansion) => ({
+        kind: "expansion" as const,
+        createdAt: expansion.created_at,
+        expansion,
+      })),
+      ...queue.map((task) => ({
+        kind: "implementation" as const,
+        createdAt: task.run.created_at,
+        task,
+      })),
+      ...projectActions.map((projectAction) => ({
+        kind: "project_action" as const,
+        createdAt: projectAction.created_at,
+        projectAction,
+      })),
+    ],
+    (entry) => entry.createdAt,
+  );
 
   return (
     <section className="queue-panel bottom-panel">
       <div className="bottom-panel__header">
-        <strong>执行队列</strong>
-        <Tag>{queue.length} 项</Tag>
+        <strong>任务队列与历史</strong>
+        <Tag>{queue.length + expansions.length + projectActions.length} 项</Tag>
       </div>
-      {queue.length === 0 ? (
-        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无排队实现任务" />
+      {queue.length === 0 &&
+      expansions.length === 0 &&
+      projectActions.length === 0 ? (
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无任务记录" />
       ) : (
         <div className="queue-list">
-          {queue.map((run) => {
-            const job = jobForRun(jobs, run);
-            const result = resultRecord(job?.result);
-            const failedCommand = resultText(result, "failed_command");
-            const commandOutput = resultText(result, "command_output");
-            const canConfigure = run.status !== "running";
-            const canRetry = run.status === "failed" || run.status === "interrupted";
-            const canCancel = run.job_id && (run.status === "queued" || run.status === "running");
-            const canComplete = ["queued", "running", "failed", "interrupted"].includes(run.status);
-
+          {queueEntries.map((entry) => {
+            if (entry.kind === "project_action") {
+              const { projectAction } = entry;
+              const job = jobs.find(
+                (item) =>
+                  item.id === projectAction.job_id &&
+                  item.kind === "project_action",
+              );
+              const historical = ["completed", "cancelled"].includes(
+                projectAction.status,
+              );
+              return (
+                <article
+                  className={`queue-item${historical ? " is-history" : ""}`}
+                  key={`project-action-${projectAction.id}`}
+                >
+                  <div className="queue-item__header">
+                    <span
+                      className={`queue-item__status queue-item__status--${projectAction.status}`}
+                    >
+                      {projectAction.status === "running" ? (
+                        <LoadingOutlined />
+                      ) : projectAction.status === "completed" ? (
+                        <CheckCircleOutlined />
+                      ) : projectAction.status === "failed" ? (
+                        <CloseCircleOutlined />
+                      ) : (
+                        <PauseCircleOutlined />
+                      )}
+                    </span>
+                    <div>
+                      <Tooltip title={projectAction.plan.summary}>
+                        <strong>
+                          {projectAction.plan.title || "项目功能任务"}
+                        </strong>
+                      </Tooltip>
+                      <small>{job?.message || "项目级任务"}</small>
+                    </div>
+                    <Tag>{jobStatusLabels[projectAction.status]}</Tag>
+                  </div>
+                  <div className="queue-item__meta">
+                    <span>类型：{projectAction.action_type}</span>
+                    <span>
+                      {projectAction.plan.files.length} 个文件 ·{" "}
+                      {projectAction.plan.commands.length} 条命令
+                    </span>
+                    <span>
+                      自动修复 {projectAction.repair_attempts}/
+                      {projectAction.max_repairs}
+                    </span>
+                  </div>
+                  <details className="queue-item__plan">
+                    <summary>查看项目功能计划</summary>
+                    <div>
+                      {projectAction.plan.files.map((file) => (
+                        <span key={file.path}>
+                          {file.action} · {file.path}
+                        </span>
+                      ))}
+                      {projectAction.commit_sha && (
+                        <span>提交：{projectAction.commit_sha}</span>
+                      )}
+                    </div>
+                  </details>
+                  {projectAction.approvals
+                    .filter((approval) => approval.status === "pending")
+                    .map((approval) => (
+                      <div className="command-approval-card" key={approval.id}>
+                        <strong>等待项目命令审批</strong>
+                        <pre>{approval.command}</pre>
+                        <p>{approval.reason}</p>
+                      </div>
+                    ))}
+                  {projectAction.last_failure && (
+                    <div className="queue-item__error">
+                      <strong>失败原因</strong>
+                      <pre>
+                        {String(
+                          projectAction.last_failure.message ??
+                            JSON.stringify(projectAction.last_failure),
+                        )}
+                      </pre>
+                    </div>
+                  )}
+                </article>
+              );
+            }
+            if (entry.kind === "expansion") {
+              const { expansion } = entry;
+            const job = jobs.find(
+              (item) =>
+                item.id === expansion.job_id && item.kind === "design_expansion",
+            );
+            const historical = ["completed", "cancelled"].includes(expansion.status);
             return (
-              <article className="queue-item" key={run.id}>
+              <article
+                className={`queue-item${historical ? " is-history" : ""}`}
+                key={`expansion-${expansion.id}`}
+              >
                 <div className="queue-item__header">
-                  <span className={`queue-item__status queue-item__status--${run.status}`}>
-                    {statusIcon(run)}
+                  <span
+                    className={`queue-item__status queue-item__status--${expansion.status}`}
+                  >
+                    {expansion.status === "running" ? (
+                      <LoadingOutlined />
+                    ) : expansion.status === "completed" ? (
+                      <CheckCircleOutlined />
+                    ) : expansion.status === "failed" ? (
+                      <CloseCircleOutlined />
+                    ) : (
+                      <PauseCircleOutlined />
+                    )}
                   </span>
                   <div>
-                    <strong>{run.summary || run.plan.summary || "组件实现任务"}</strong>
+                    <strong>递归细化设计</strong>
                     <small>
-                      {job ? localizeTaskMessage(job.message, job.kind) : "等待执行"}
+                      {job
+                        ? localizeTaskMessage(job.message, job.kind)
+                        : "设计细化任务"}
                     </small>
                   </div>
-                  <Tag>{jobStatusLabels[run.status]}</Tag>
+                  <Tag>{jobStatusLabels[expansion.status]}</Tag>
+                </div>
+                <div className="queue-item__meta">
+                  <span>已处理 {expansion.processed_nodes} 个节点</span>
+                  <span>生成 {expansion.generated_scopes} 个层级</span>
+                  <span>
+                    {expansion.auto_approve_descendants
+                      ? "完成后自动确认子组件"
+                      : "完成后不自动确认"}
+                  </span>
+                </div>
+                <details className="queue-item__plan">
+                  <summary>查看任务详情</summary>
+                  <div>
+                    <span>最大深度：{expansion.max_depth}</span>
+                    <span>节点上限：{expansion.node_limit}</span>
+                    <span>失败分支：{expansion.failed_branches.length}</span>
+                    {job?.error && <pre>{job.error}</pre>}
+                  </div>
+                </details>
+              </article>
+            );
+            }
+            const { task } = entry;
+            const { run, job } = task;
+            const failure = run.last_failure;
+            const pendingApprovals = task.approvals.filter(
+              (approval) => approval.status === "pending",
+            );
+            const canConfigure = run.status !== "running";
+            const historical = ["completed", "cancelled"].includes(run.status);
+            const canRetry =
+              run.status === "failed" || run.status === "interrupted";
+            const canCancel =
+              run.job_id && (run.status === "queued" || run.status === "running");
+            const canComplete = ["queued", "running", "failed", "interrupted"].includes(
+              run.status,
+            );
+
+            return (
+              <article
+                className={`queue-item${historical ? " is-history" : ""}`}
+                key={run.id}
+              >
+                <div className="queue-item__header">
+                  <span className={`queue-item__status queue-item__status--${run.status}`}>
+                    {statusIcon(task)}
+                  </span>
+                  <div>
+                    <Tooltip
+                      title={
+                        <div>
+                          <strong>{run.summary || "组件实现任务"}</strong>
+                          <div>{implementationTaskDetail(task)}</div>
+                        </div>
+                      }
+                    >
+                      <strong>{implementationTaskTitle(task, 36)}</strong>
+                    </Tooltip>
+                    <small>
+                      {job
+                        ? localizeTaskMessage(job.message, job.kind)
+                        : "等待执行"}
+                    </small>
+                  </div>
+                  <Tag>
+                    {run.stage === "waiting_solution"
+                      ? "等待选择方案"
+                      : run.stage === "waiting_approval"
+                        ? "等待批准"
+                        : jobStatusLabels[run.status]}
+                  </Tag>
                 </div>
 
                 <div className="queue-item__meta">
@@ -108,9 +297,10 @@ export function QueuePanel({
                     <InputNumber
                       size="small"
                       value={run.priority}
-                      disabled={!canConfigure}
+                      disabled={!canConfigure || historical}
                       onChange={(value) =>
-                        value !== null && onUpdate(run, { priority: Number(value) })
+                        value !== null &&
+                        onUpdate(task, { priority: Number(value) })
                       }
                     />
                   </label>
@@ -121,22 +311,22 @@ export function QueuePanel({
                       min={1}
                       max={5}
                       value={run.max_attempts}
-                      disabled={!canConfigure}
+                      disabled={!canConfigure || historical}
                       onChange={(value) =>
-                        value !== null && onUpdate(run, { max_attempts: Number(value) })
+                        value !== null &&
+                        onUpdate(task, { max_attempts: Number(value) })
                       }
                     />
                   </label>
+                  <span>已尝试 {run.attempts}/{run.max_attempts}</span>
+                  <span>自动修复 {run.repair_attempts}/{run.max_repairs}</span>
                   <span>
-                    已尝试 {run.attempts}/{run.max_attempts}
-                  </span>
-                  <span>
-                    {run.plan.files.length} 个文件 · {run.plan.commands.length} 条命令
+                    {run.plan.files.length} 个文件 · {run.plan.commands.length} 条验证命令
                   </span>
                 </div>
 
                 <details className="queue-item__plan">
-                  <summary>查看实现计划</summary>
+                  <summary>查看累计实现计划</summary>
                   <div>
                     <strong>文件变更</strong>
                     {run.plan.files.map((file) => (
@@ -147,18 +337,42 @@ export function QueuePanel({
                   </div>
                 </details>
 
-                {(run.status === "failed" || job?.status === "failed") && (
+                {pendingApprovals.length > 0 && (
+                  <div className="command-approval-card">
+                    <strong>等待批准 {pendingApprovals.length} 条高风险命令</strong>
+                    <pre>{pendingApprovals.map((item) => item.command).join("\n")}</pre>
+                    <p>请在“执行”面板逐条查看原因和影响范围。</p>
+                  </div>
+                )}
+                {run.stage === "waiting_solution" && (
+                  <div className="solution-option-card">
+                    <strong>需要用户选择后续修复方案</strong>
+                    <p>请在“执行”面板查看模型建议或输入自定义方案。</p>
+                  </div>
+                )}
+
+                {(run.status === "failed" || run.status === "interrupted") && (
                   <div className="queue-item__error">
                     <strong>失败原因</strong>
-                    <p>{job?.error || job?.message || "任务执行失败"}</p>
-                    {failedCommand && (
+                    <p>
+                      {job?.error ||
+                        job?.message ||
+                        (run.status === "interrupted"
+                          ? "任务执行被中断，可从当前累计计划重试"
+                          : "任务执行失败")}
+                    </p>
+                    {typeof failure?.failed_command === "string" && (
                       <>
                         <strong>失败命令</strong>
-                        <pre>{failedCommand}</pre>
+                        <pre>{failure.failed_command}</pre>
                       </>
                     )}
                     <strong>日志</strong>
-                    <pre>{commandOutput || job?.error || "未记录命令输出"}</pre>
+                    <pre>
+                      {typeof failure?.command_output === "string"
+                        ? failure.command_output
+                        : job?.error || "未记录命令输出"}
+                    </pre>
                   </div>
                 )}
 
@@ -167,7 +381,7 @@ export function QueuePanel({
                     <Button
                       size="small"
                       loading={retryingRunId === run.id}
-                      onClick={() => onRetry(run)}
+                      onClick={() => onRetry(task)}
                     >
                       重试
                     </Button>
@@ -180,8 +394,8 @@ export function QueuePanel({
                       onClick={() =>
                         modal.confirm({
                           title: "标记该实现任务已完成？",
-                          content: "适用于你已经在项目中手动完成变更和验证的情况。",
-                          onOk: () => onComplete(run),
+                          content: "仅适用于你已经在项目中手动完成变更和验证的情况。",
+                          onOk: () => onComplete(task),
                         })
                       }
                     >
@@ -193,7 +407,7 @@ export function QueuePanel({
                       size="small"
                       danger
                       loading={cancellingJobId === run.job_id}
-                      onClick={() => onCancel(run)}
+                      onClick={() => onCancel(task)}
                     >
                       取消
                     </Button>

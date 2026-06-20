@@ -15,6 +15,7 @@ from app.models import (
 )
 from app.schemas import DesignExpansionRead, JobRead
 from app.services.design import approve_descendant_scopes, generate_scope
+from app.services.initialization import create_initialization, launch_initialization
 
 running_expansions: dict[str, asyncio.Task] = {}
 
@@ -160,6 +161,13 @@ async def execute_expansion(run_id: str) -> None:
             }
             db.commit()
             await publish(run, job)
+            if (
+                not failures
+                and root.parent_scope_id is None
+                and project.kind == "new"
+            ):
+                initialization = create_initialization(db, project, root)
+                launch_initialization(initialization.id)
         except Exception as exc:
             run.status = JobStatus.failed
             job.status = JobStatus.failed

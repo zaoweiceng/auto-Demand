@@ -141,6 +141,10 @@ class DesignScope(TimestampMixin, Base):
     )
     revision: Mapped[int] = mapped_column(Integer, default=1)
     viewport: Mapped[Any | None] = mapped_column(JSON)
+    implementation_status: Mapped[str] = mapped_column(
+        String(30), default="not_started"
+    )
+    implemented_revision: Mapped[int | None] = mapped_column(Integer)
 
     project: Mapped[Project] = relationship(back_populates="scopes")
     nodes: Mapped[list["DesignNode"]] = relationship(
@@ -229,6 +233,126 @@ class ImplementationRun(TimestampMixin, Base):
     max_attempts: Mapped[int] = mapped_column(Integer, default=3)
     plan: Mapped[Any] = mapped_column(JSON)
     summary: Mapped[str] = mapped_column(Text, default="")
+    stage: Mapped[str] = mapped_column(String(40), default="queued")
+    repair_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_repairs: Mapped[int] = mapped_column(Integer, default=3)
+    cumulative_repairs: Mapped[Any] = mapped_column(JSON, default=list)
+    last_failure: Mapped[Any | None] = mapped_column(JSON)
+    solution_options: Mapped[Any] = mapped_column(JSON, default=list)
+    selected_solution: Mapped[Any | None] = mapped_column(JSON)
+    batch_id: Mapped[str | None] = mapped_column(
+        ForeignKey("implementation_batches.id", ondelete="SET NULL")
+    )
+    design_revision: Mapped[int] = mapped_column(Integer, default=1)
+    base_commit_sha: Mapped[str | None] = mapped_column(String(100))
+    plan_type: Mapped[str] = mapped_column(String(30), default="full")
+    auto_command_review: Mapped[bool] = mapped_column(Boolean, default=False)
+    planned_commit_sha: Mapped[str | None] = mapped_column(String(100))
+    contract_fingerprint: Mapped[str] = mapped_column(String(100), default="")
+    plan_fingerprint: Mapped[str] = mapped_column(String(100), default="")
+    contract_repair_attempts: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class ImplementationBatch(TimestampMixin, Base):
+    __tablename__ = "implementation_batches"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE")
+    )
+    root_scope_id: Mapped[str] = mapped_column(
+        ForeignKey("design_scopes.id", ondelete="CASCADE")
+    )
+    status: Mapped[str] = mapped_column(String(40), default="draft")
+    design_snapshot: Mapped[Any] = mapped_column(JSON, default=dict)
+    impact_analysis: Mapped[Any] = mapped_column(JSON, default=dict)
+    contract_fingerprint: Mapped[str] = mapped_column(String(100), default="")
+
+
+class ImplementationDependency(TimestampMixin, Base):
+    __tablename__ = "implementation_dependencies"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    batch_id: Mapped[str] = mapped_column(
+        ForeignKey("implementation_batches.id", ondelete="CASCADE")
+    )
+    implementation_id: Mapped[str] = mapped_column(
+        ForeignKey("implementation_runs.id", ondelete="CASCADE")
+    )
+    depends_on_id: Mapped[str] = mapped_column(
+        ForeignKey("implementation_runs.id", ondelete="CASCADE")
+    )
+
+
+class ProjectInitializationRun(TimestampMixin, Base):
+    __tablename__ = "project_initialization_runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    root_scope_id: Mapped[str | None] = mapped_column(
+        ForeignKey("design_scopes.id", ondelete="SET NULL")
+    )
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"))
+    status: Mapped[JobStatus] = mapped_column(Enum(JobStatus), default=JobStatus.queued)
+    design_fingerprint: Mapped[str] = mapped_column(String(100), default="")
+    plan: Mapped[Any] = mapped_column(JSON, default=dict)
+    files: Mapped[Any] = mapped_column(JSON, default=list)
+    branch: Mapped[str | None] = mapped_column(String(300))
+    commit_sha: Mapped[str | None] = mapped_column(String(100))
+
+
+class ProjectActionRun(TimestampMixin, Base):
+    __tablename__ = "project_action_runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"))
+    action_type: Mapped[str] = mapped_column(String(80))
+    instruction: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[JobStatus] = mapped_column(Enum(JobStatus), default=JobStatus.queued)
+    stage: Mapped[str] = mapped_column(String(40), default="draft")
+    plan: Mapped[Any] = mapped_column(JSON, default=dict)
+    excluded_files: Mapped[Any] = mapped_column(JSON, default=list)
+    source_fingerprint: Mapped[str] = mapped_column(String(100), default="")
+    impact_analysis: Mapped[Any] = mapped_column(JSON, default=dict)
+    branch: Mapped[str | None] = mapped_column(String(300))
+    commit_sha: Mapped[str | None] = mapped_column(String(100))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    repair_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_repairs: Mapped[int] = mapped_column(Integer, default=3)
+    last_failure: Mapped[Any | None] = mapped_column(JSON)
+    auto_command_review: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class ProjectActionCommandRun(TimestampMixin, Base):
+    __tablename__ = "project_action_command_runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_action_id: Mapped[str] = mapped_column(
+        ForeignKey("project_action_runs.id", ondelete="CASCADE")
+    )
+    command: Mapped[str] = mapped_column(Text)
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    output: Mapped[str] = mapped_column(Text, default="")
+
+
+class ProjectActionCommandApproval(TimestampMixin, Base):
+    __tablename__ = "project_action_command_approvals"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_action_id: Mapped[str] = mapped_column(
+        ForeignKey("project_action_runs.id", ondelete="CASCADE")
+    )
+    command: Mapped[str] = mapped_column(Text)
+    command_hash: Mapped[str] = mapped_column(String(100))
+    reason: Mapped[str] = mapped_column(Text, default="")
+    impact: Mapped[str] = mapped_column(Text, default="")
+    risk: Mapped[str] = mapped_column(String(40), default="approval_required")
+    status: Mapped[str] = mapped_column(String(40), default="pending")
+    execution_output: Mapped[str] = mapped_column(Text, default="")
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class DesignExpansionRun(TimestampMixin, Base):
@@ -246,6 +370,26 @@ class DesignExpansionRun(TimestampMixin, Base):
     auto_approve_descendants: Mapped[bool] = mapped_column(Boolean, default=False)
     processed_nodes: Mapped[int] = mapped_column(Integer, default=0)
     generated_scopes: Mapped[int] = mapped_column(Integer, default=0)
+    failed_branches: Mapped[Any] = mapped_column(JSON, default=list)
+
+
+class RepositoryAnalysisRun(TimestampMixin, Base):
+    __tablename__ = "repository_analysis_runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    root_scope_id: Mapped[str | None] = mapped_column(
+        ForeignKey("design_scopes.id", ondelete="SET NULL")
+    )
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"))
+    status: Mapped[str] = mapped_column(String(40), default="queued")
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    message: Mapped[str] = mapped_column(Text, default="")
+    total_files: Mapped[int] = mapped_column(Integer, default=0)
+    processed_files: Mapped[int] = mapped_column(Integer, default=0)
+    discovered_nodes: Mapped[int] = mapped_column(Integer, default=0)
+    source_fingerprint: Mapped[str] = mapped_column(String(100), default="")
+    evidence_snapshot: Mapped[Any] = mapped_column(JSON, default=dict)
     failed_branches: Mapped[Any] = mapped_column(JSON, default=list)
 
 
@@ -286,6 +430,48 @@ class CommandRun(TimestampMixin, Base):
     output: Mapped[str] = mapped_column(Text, default="")
 
 
+class ImplementationRepairRound(TimestampMixin, Base):
+    __tablename__ = "implementation_repair_rounds"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    implementation_id: Mapped[str] = mapped_column(
+        ForeignKey("implementation_runs.id", ondelete="CASCADE")
+    )
+    round_number: Mapped[int] = mapped_column(Integer)
+    diagnosis: Mapped[str] = mapped_column(Text, default="")
+    plan: Mapped[Any] = mapped_column(JSON, default=dict)
+    failure: Mapped[Any] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(40), default="generated")
+
+
+class ImplementationCommandApproval(TimestampMixin, Base):
+    __tablename__ = "implementation_command_approvals"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    implementation_id: Mapped[str] = mapped_column(
+        ForeignKey("implementation_runs.id", ondelete="CASCADE")
+    )
+    repair_round_id: Mapped[str | None] = mapped_column(
+        ForeignKey("implementation_repair_rounds.id", ondelete="CASCADE")
+    )
+    command: Mapped[str] = mapped_column(Text)
+    command_hash: Mapped[str] = mapped_column(String(100))
+    reason: Mapped[str] = mapped_column(Text, default="")
+    impact: Mapped[str] = mapped_column(Text, default="")
+    risk: Mapped[str] = mapped_column(String(40), default="approval_required")
+    status: Mapped[str] = mapped_column(String(40), default="pending")
+    execution_output: Mapped[str] = mapped_column(Text, default="")
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    auto_review: Mapped[Any | None] = mapped_column(JSON)
+    auto_reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    source_commit_sha: Mapped[str | None] = mapped_column(String(100))
+    contract_fingerprint: Mapped[str] = mapped_column(String(100), default="")
+    plan_fingerprint: Mapped[str] = mapped_column(String(100), default="")
+
+
 class GitCheckpoint(TimestampMixin, Base):
     __tablename__ = "git_checkpoints"
 
@@ -295,3 +481,16 @@ class GitCheckpoint(TimestampMixin, Base):
     )
     commit_sha: Mapped[str] = mapped_column(String(100))
     branch: Mapped[str] = mapped_column(String(300))
+
+
+class ProjectContractRevision(TimestampMixin, Base):
+    __tablename__ = "project_contract_revisions"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE")
+    )
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    source_commit_sha: Mapped[str | None] = mapped_column(String(100))
+    fingerprint: Mapped[str] = mapped_column(String(100))
+    snapshot: Mapped[Any] = mapped_column(JSON, default=dict)

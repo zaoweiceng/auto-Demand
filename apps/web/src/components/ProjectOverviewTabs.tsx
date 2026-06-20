@@ -2,14 +2,19 @@ import {
   CheckOutlined,
   DeleteOutlined,
   EditOutlined,
+  FileTextOutlined,
   PlusOutlined,
   SaveOutlined,
+  ToolOutlined,
 } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Alert,
   App,
   Button,
+  Checkbox,
+  Collapse,
+  Divider,
   Form,
   Input,
   List,
@@ -18,11 +23,17 @@ import {
   Space,
   Tabs,
   Tag,
+  Typography,
 } from "antd";
 import { useEffect, useState } from "react";
 
 import { api } from "../api";
-import type { SharedResource, TechnologyItem } from "../types";
+import type {
+  ProjectActionCatalogItem,
+  ProjectActionRun,
+  SharedResource,
+  TechnologyItem,
+} from "../types";
 
 interface Props {
   projectId: string;
@@ -97,7 +108,7 @@ const categoryLabels = Object.fromEntries(
 );
 
 export function ProjectOverviewTabs({ projectId }: Props) {
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const queryClient = useQueryClient();
   const technologyQuery = useQuery({
     queryKey: ["technology", projectId],
@@ -107,10 +118,27 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     queryKey: ["shared", projectId],
     queryFn: () => api.sharedResources(projectId),
   });
+  const actionCatalogQuery = useQuery({
+    queryKey: ["projectActionCatalog", projectId],
+    queryFn: () => api.projectActionCatalog(projectId),
+    refetchInterval: 5_000,
+  });
+  const projectActionsQuery = useQuery({
+    queryKey: ["projectActions", projectId],
+    queryFn: () => api.projectActions(projectId),
+    refetchInterval: 5_000,
+  });
   const [summary, setSummary] = useState("");
   const [items, setItems] = useState<TechnologyItem[]>([]);
   const [sharedOpen, setSharedOpen] = useState(false);
   const [editingShared, setEditingShared] = useState<SharedResource>();
+  const [selectedAction, setSelectedAction] =
+    useState<ProjectActionCatalogItem>();
+  const [actionInstruction, setActionInstruction] = useState("");
+  const [licenseType, setLicenseType] = useState<string>();
+  const [actionDraft, setActionDraft] = useState<ProjectActionRun>();
+  const [excludedFiles, setExcludedFiles] = useState<string[]>([]);
+  const [autoCommandReview, setAutoCommandReview] = useState(false);
   const [form] = Form.useForm();
   const sharedCategory = Form.useWatch("category", form);
   const isExternal = String(sharedCategory ?? "").startsWith("external_");
@@ -159,6 +187,95 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     mutationFn: api.deleteSharedResource,
     onSuccess: () =>
       void queryClient.invalidateQueries({ queryKey: ["shared", projectId] }),
+  });
+  const refreshProjectActions = () => {
+    void queryClient.invalidateQueries({
+      queryKey: ["projectActionCatalog", projectId],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["projectActions", projectId],
+    });
+    void queryClient.invalidateQueries({ queryKey: ["jobs", projectId] });
+  };
+  const previewProjectAction = useMutation({
+    mutationFn: () =>
+      api.previewProjectAction(projectId, {
+        action_type: selectedAction!.action_type,
+        instruction: actionInstruction,
+        license_type: licenseType,
+      }),
+    onSuccess: (run) => {
+      setActionDraft(run);
+      setExcludedFiles([]);
+      message.success("项目功能计划已生成，请检查后确认");
+      refreshProjectActions();
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const regenerateProjectAction = useMutation({
+    mutationFn: () =>
+      api.regenerateProjectAction(actionDraft!.id, {
+        instruction: actionInstruction,
+        excluded_files: excludedFiles,
+      }),
+    onSuccess: (run) => {
+      setActionDraft(run);
+      message.success("项目功能计划已重新生成");
+      refreshProjectActions();
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const approveProjectAction = useMutation({
+    mutationFn: () =>
+      api.approveProjectAction(actionDraft!.id, {
+        excluded_files: excludedFiles,
+        auto_command_review: autoCommandReview,
+      }),
+    onSuccess: () => {
+      setActionDraft(undefined);
+      setSelectedAction(undefined);
+      setActionInstruction("");
+      setLicenseType(undefined);
+      message.success("项目功能任务已提交执行队列");
+      refreshProjectActions();
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const retryProjectAction = useMutation({
+    mutationFn: api.retryProjectAction,
+    onSuccess: () => {
+      message.success("项目功能任务已重新排队");
+      refreshProjectActions();
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const decideProjectActionCommand = useMutation({
+    mutationFn: ({
+      approvalId,
+      decision,
+    }: {
+      approvalId: string;
+      decision: "approve" | "reject";
+    }) =>
+      decision === "approve"
+        ? api.approveProjectActionCommand(approvalId)
+        : api.rejectProjectActionCommand(approvalId),
+    onSuccess: refreshProjectActions,
+    onError: (error) => message.error(error.message),
+  });
+  const reviseProjectActionCommand = useMutation({
+    mutationFn: ({
+      approvalId,
+      suggestion,
+    }: {
+      approvalId: string;
+      suggestion: string;
+    }) => api.reviseProjectActionCommand(approvalId, suggestion),
+    onSuccess: () => {
+      message.success("已按用户建议重新生成项目任务计划");
+      refreshProjectActions();
+    },
+    onError: (error) => message.error(error.message),
   });
 
   const openShared = (item?: SharedResource) => {
@@ -338,8 +455,283 @@ export function ProjectOverviewTabs({ projectId }: Props) {
               </div>
             ),
           },
+          {
+            key: "project-actions",
+            label: `项目功能 ${projectActionsQuery.data?.length ?? 0}`,
+            children: (
+              <div className="overview-editor project-action-workbench">
+                <Alert
+                  type="info"
+                  showIcon
+                  message="项目级任务会先生成预览，确认后在隔离工作区执行"
+                  description="项目级写入任务独占执行，避免与组件实现发生集成冲突。"
+                />
+                <div className="project-action-grid">
+                  {(actionCatalogQuery.data ?? []).map((item) => (
+                    <article className="project-action-card" key={item.action_type}>
+                      <div>
+                        {item.action_type === "readme" ||
+                        item.action_type === "documentation" ? (
+                          <FileTextOutlined />
+                        ) : (
+                          <ToolOutlined />
+                        )}
+                        <strong>{item.title}</strong>
+                      </div>
+                      <p>{item.description}</p>
+                      {item.latest_run && (
+                        <small>
+                          最近：{item.latest_run.stage} ·{" "}
+                          {new Date(item.latest_run.updated_at).toLocaleString()}
+                          {item.latest_run.commit_sha
+                            ? ` · ${item.latest_run.commit_sha.slice(0, 8)}`
+                            : ""}
+                        </small>
+                      )}
+                      <Button
+                        size="small"
+                        type="primary"
+                        onClick={() => {
+                          setSelectedAction(item);
+                          setActionInstruction("");
+                          setLicenseType(undefined);
+                        }}
+                      >
+                        {item.button_label}
+                      </Button>
+                    </article>
+                  ))}
+                </div>
+                <Divider />
+                <strong>任务历史</strong>
+                <List
+                  size="small"
+                  dataSource={projectActionsQuery.data ?? []}
+                  locale={{ emptyText: "尚无项目功能任务" }}
+                  renderItem={(run) => {
+                    const pending = run.approvals.filter(
+                      (approval) => approval.status === "pending",
+                    );
+                    return (
+                      <List.Item
+                        actions={[
+                          ...(run.status === "failed" ||
+                          run.status === "interrupted"
+                            ? [
+                                <Button
+                                  key="retry"
+                                  size="small"
+                                  loading={
+                                    retryProjectAction.isPending &&
+                                    retryProjectAction.variables === run.id
+                                  }
+                                  onClick={() => retryProjectAction.mutate(run.id)}
+                                >
+                                  重试
+                                </Button>,
+                              ]
+                            : []),
+                        ]}
+                      >
+                        <List.Item.Meta
+                          title={
+                            <Space>
+                              <span>{run.plan.title || run.action_type}</span>
+                              <Tag>{run.stage}</Tag>
+                            </Space>
+                          }
+                          description={
+                            <div>
+                              <div>{run.plan.summary}</div>
+                              {run.commit_sha && (
+                                <small>提交：{run.commit_sha}</small>
+                              )}
+                              {pending.map((approval) => (
+                                <div
+                                  className="project-action-approval"
+                                  key={approval.id}
+                                >
+                                  <pre>{approval.command}</pre>
+                                  <span>{approval.reason}</span>
+                                  <Space>
+                                    <Button
+                                      size="small"
+                                      type="primary"
+                                      onClick={() =>
+                                        decideProjectActionCommand.mutate({
+                                          approvalId: approval.id,
+                                          decision: "approve",
+                                        })
+                                      }
+                                    >
+                                      批准执行一次
+                                    </Button>
+                                    <Button
+                                      size="small"
+                                      danger
+                                      onClick={() =>
+                                        decideProjectActionCommand.mutate({
+                                          approvalId: approval.id,
+                                          decision: "reject",
+                                        })
+                                      }
+                                    >
+                                      拒绝
+                                    </Button>
+                                    <Button
+                                      size="small"
+                                      onClick={() => {
+                                        let suggestion = "";
+                                        modal.confirm({
+                                          title: "用户建议修改命令",
+                                          content: (
+                                            <Input.TextArea
+                                              rows={4}
+                                              placeholder="说明希望如何修改命令或采用何种替代方案"
+                                              onChange={(event) => {
+                                                suggestion = event.target.value;
+                                              }}
+                                            />
+                                          ),
+                                          okText: "重新生成方案",
+                                          onOk: () => {
+                                            if (!suggestion.trim()) {
+                                              message.warning("请填写修改意见");
+                                              return Promise.reject();
+                                            }
+                                            return reviseProjectActionCommand.mutateAsync({
+                                              approvalId: approval.id,
+                                              suggestion,
+                                            });
+                                          },
+                                        });
+                                      }}
+                                    >
+                                      用户建议修改
+                                    </Button>
+                                  </Space>
+                                </div>
+                              ))}
+                            </div>
+                          }
+                        />
+                      </List.Item>
+                    );
+                  }}
+                />
+              </div>
+            ),
+          },
         ]}
       />
+      <Modal
+        title={selectedAction?.button_label ?? "项目功能"}
+        open={Boolean(selectedAction && !actionDraft)}
+        confirmLoading={previewProjectAction.isPending}
+        okText="生成预览计划"
+        onOk={() => previewProjectAction.mutate()}
+        onCancel={() => setSelectedAction(undefined)}
+      >
+        <Typography.Paragraph>
+          {selectedAction?.description}
+        </Typography.Paragraph>
+        {selectedAction?.requires_license && (
+          <Select
+            style={{ width: "100%", marginBottom: 12 }}
+            placeholder="请选择许可证类型"
+            value={licenseType}
+            options={[
+              { value: "MIT", label: "MIT" },
+              { value: "Apache-2.0", label: "Apache 2.0" },
+              { value: "GPL-3.0", label: "GPL 3.0" },
+              { value: "BSD-3-Clause", label: "BSD 3-Clause" },
+              { value: "Proprietary", label: "专有许可证" },
+            ]}
+            onChange={setLicenseType}
+          />
+        )}
+        <Input.TextArea
+          rows={5}
+          value={actionInstruction}
+          onChange={(event) => setActionInstruction(event.target.value)}
+          placeholder={
+            selectedAction?.action_type === "custom"
+              ? "描述需要执行的项目级修改、约束与验收标准"
+              : "可选：补充本次任务的具体要求"
+          }
+        />
+      </Modal>
+      <Modal
+        width={900}
+        title={actionDraft?.plan.title ?? "项目功能计划预览"}
+        open={Boolean(actionDraft)}
+        okText="确认并提交执行"
+        confirmLoading={approveProjectAction.isPending}
+        onOk={() => approveProjectAction.mutate()}
+        onCancel={() => setActionDraft(undefined)}
+        footer={(_, { OkBtn, CancelBtn }) => (
+          <Space wrap>
+            <CancelBtn />
+            <Button
+              loading={regenerateProjectAction.isPending}
+              onClick={() => regenerateProjectAction.mutate()}
+            >
+              按意见重新生成
+            </Button>
+            <OkBtn />
+          </Space>
+        )}
+      >
+        <Typography.Paragraph>{actionDraft?.plan.summary}</Typography.Paragraph>
+        <Input.TextArea
+          rows={3}
+          value={actionInstruction}
+          onChange={(event) => setActionInstruction(event.target.value)}
+          placeholder="填写修改意见后点击重新生成"
+        />
+        <Checkbox
+          checked={autoCommandReview}
+          onChange={(event) => setAutoCommandReview(event.target.checked)}
+        >
+          启用命令自动审核
+        </Checkbox>
+        <Collapse
+          items={(actionDraft?.plan.files ?? []).map((file) => ({
+            key: file.path,
+            label: (
+              <Space>
+                <Checkbox
+                  checked={!excludedFiles.includes(file.path)}
+                  onClick={(event) => event.stopPropagation()}
+                  onChange={(event) =>
+                    setExcludedFiles((current) =>
+                      event.target.checked
+                        ? current.filter((path) => path !== file.path)
+                        : [...current, file.path],
+                    )
+                  }
+                />
+                <Tag color={file.action === "delete" ? "red" : undefined}>
+                  {file.action}
+                </Tag>
+                <span>{file.path}</span>
+              </Space>
+            ),
+            children: (
+              <pre className="project-action-file-preview">
+                {file.action === "delete" ? "该文件将被删除" : file.content}
+              </pre>
+            ),
+          }))}
+        />
+        {(actionDraft?.plan.commands.length ?? 0) > 0 && (
+          <>
+            <Divider />
+            <strong>验证命令</strong>
+            <pre>{actionDraft?.plan.commands.join("\n")}</pre>
+          </>
+        )}
+      </Modal>
       <Modal
         title={editingShared ? "编辑共享能力" : "添加共享能力"}
         open={sharedOpen}

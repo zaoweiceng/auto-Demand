@@ -1,17 +1,92 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app import models  # noqa: F401
 from app.config import get_settings
 from app.db import SessionLocal, create_schema, migrate_schema
 from app.events import event_bus
 from app.locale import current_locale
-from app.models import ImplementationRun, Job, JobStatus
-from app.routers import designs, implementations, projects, runtime, settings, workspace_features
+from app.models import (
+    DesignScope,
+    DesignStatus,
+    ImplementationBatch,
+    ImplementationRun,
+    Job,
+    JobStatus,
+    Project,
+    ProjectActionRun,
+    ProjectInitializationRun,
+)
+from app.routers import (
+    designs,
+    implementations,
+    project_actions,
+    projects,
+    repository_analyses,
+    runtime,
+    settings,
+    workspace_features,
+)
+from app.services.workspace import cleanup_managed_worktrees
+
+
+def recover_interrupted_implementations(db) -> None:
+    runs = list(
+        db.scalars(
+            select(ImplementationRun).where(
+                ImplementationRun.status.in_(
+                    [JobStatus.running, JobStatus.interrupted]
+                )
+            )
+        )
+    )
+    for run in runs:
+        scope = db.get(DesignScope, run.scope_id)
+        job = db.get(Job, run.job_id) if run.job_id else None
+        restart_interruption = run.status == JobStatus.running or (
+            run.status == JobStatus.interrupted
+            and scope is not None
+            and scope.status == DesignStatus.implementing
+        )
+        if not restart_interruption:
+            continue
+        run.status = JobStatus.interrupted
+        run.stage = "failed"
+        if scope and scope.status == DesignStatus.implementing:
+            scope.status = DesignStatus.approved
+            scope.implementation_status = "failed"
+        if job:
+            job.status = JobStatus.interrupted
+            job.message = "应用重启导致任务中断，可从当前累计计划重试"
+            job.error = None
+            result = job.result if isinstance(job.result, dict) else {}
+            job.result = result | {
+                "run_id": run.id,
+                "scope_id": run.scope_id,
+                "preflight": "application_restart",
+            }
+        if run.batch_id:
+            batch = db.get(ImplementationBatch, run.batch_id)
+            if batch:
+                batch.status = "blocked"
+
+
+def reconcile_legacy_implementation_state(db) -> None:
+    scopes = list(db.scalars(select(DesignScope)).all())
+    for scope in scopes:
+        if scope.status == DesignStatus.implemented:
+            scope.implementation_status = "up_to_date"
+            scope.implemented_revision = scope.revision
+        elif (
+            scope.status == DesignStatus.implementing
+            and scope.implementation_status == "not_started"
+        ):
+            scope.implementation_status = "running"
 
 
 @asynccontextmanager
@@ -21,6 +96,8 @@ async def lifespan(_: FastAPI):
     else:
         create_schema()
     with SessionLocal() as db:
+        reconcile_legacy_implementation_state(db)
+        recover_interrupted_implementations(db)
         db.execute(
             update(Job)
             .where(Job.status == JobStatus.running)
@@ -35,11 +112,37 @@ async def lifespan(_: FastAPI):
             .values(status=JobStatus.interrupted)
         )
         db.execute(
-            update(ImplementationRun)
-            .where(ImplementationRun.status == JobStatus.running)
+            update(ProjectInitializationRun)
+            .where(ProjectInitializationRun.status == JobStatus.running)
             .values(status=JobStatus.interrupted)
         )
+        db.execute(
+            update(ProjectActionRun)
+            .where(ProjectActionRun.status == JobStatus.running)
+            .values(
+                status=JobStatus.interrupted,
+                stage="failed",
+                last_failure={
+                    "exception_type": "ApplicationRestart",
+                    "message": "应用重启导致项目功能任务中断，可从累计计划重试",
+                },
+            )
+        )
+        db.execute(
+            update(models.RepositoryAnalysisRun)
+            .where(
+                models.RepositoryAnalysisRun.status.in_(
+                    ["scanning", "enriching", "finalizing"]
+                )
+            )
+            .values(
+                status="interrupted",
+                message="应用重启导致仓库解析中断",
+            )
+        )
         db.commit()
+        for project in db.query(Project).all():
+            cleanup_managed_worktrees(Path(project.path))
     implementations.ensure_queue_worker()
     yield
 
@@ -71,8 +174,10 @@ async def capture_ui_language(request: Request, call_next):
 for router in (
     settings.router,
     projects.router,
+    repository_analyses.router,
     designs.router,
     implementations.router,
+    project_actions.router,
     workspace_features.router,
     runtime.router,
 ):

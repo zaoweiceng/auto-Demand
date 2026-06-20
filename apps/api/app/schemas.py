@@ -39,7 +39,7 @@ class ProviderRead(ORMModel):
 
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    goal: str = Field(min_length=1)
+    goal: str = ""
     description: str = ""
     path: str | None = None
     kind: Literal["new", "existing"] = "new"
@@ -163,6 +163,8 @@ class ScopeRead(ORMModel):
     display_depth: int | None = None
     status: DesignStatus
     revision: int
+    implementation_status: str = "not_started"
+    implemented_revision: int | None = None
     viewport: dict[str, Any] | None
     created_at: datetime
     updated_at: datetime
@@ -241,19 +243,180 @@ class OperationLogWrite(BaseModel):
 
 
 class ImplementationPlan(BaseModel):
+    title: str = Field(default="", max_length=200)
     summary: str
     files: list[dict[str, Any]]
     commands: list[str]
     tests: list[str]
+    owned_paths: list[str] = Field(default_factory=list)
+    contract_changes: list[str] = Field(default_factory=list)
+    provides: list[str] = Field(default_factory=list)
+    requires: list[str] = Field(default_factory=list)
 
 
-class ImplementationPreviewRequest(BaseModel):
-    scope_id: str
+class RepairCommand(BaseModel):
+    command: str
+    reason: str
+    impact: str = ""
+
+
+class CommandRiskDecision(BaseModel):
+    command: str
+    risk: Literal["safe", "approval_required", "forbidden"]
+    reason: str
+    impact: str = ""
+
+
+class CommandRiskAssessment(BaseModel):
+    decisions: list[CommandRiskDecision]
+
+
+class ImplementationRepairPlan(BaseModel):
+    diagnosis: str
+    files: list[dict[str, Any]]
+    commands: list[RepairCommand] = Field(default_factory=list)
+
+
+class ImplementationSolutionOption(BaseModel):
+    id: str
+    title: str
+    description: str
+    rationale: str
+    tradeoffs: list[str] = Field(default_factory=list)
+
+
+class ImplementationSolutionOptions(BaseModel):
+    summary: str
+    options: list[ImplementationSolutionOption] = Field(min_length=2, max_length=5)
+
+
+class ImplementationSolutionSelection(BaseModel):
+    option_id: str | None = None
+    custom_solution: str | None = Field(default=None, min_length=3, max_length=5000)
+
+    @model_validator(mode="after")
+    def exactly_one_solution(self) -> "ImplementationSolutionSelection":
+        if bool(self.option_id) == bool(self.custom_solution):
+            raise ValueError("必须选择一个候选方案或填写自定义方案")
+        return self
+
+
+class ImplementationCommandRevisionRequest(BaseModel):
+    suggestion: str = Field(min_length=3, max_length=5000)
+
+
+class ProjectInitializationPlan(BaseModel):
+    summary: str
+    files: list[dict[str, Any]]
+
+
+class ProjectInitializationRead(ORMModel):
+    id: str
+    project_id: str
+    root_scope_id: str | None
+    job_id: str | None
+    status: JobStatus
+    design_fingerprint: str
+    plan: dict[str, Any]
+    files: list[str]
+    branch: str | None
+    commit_sha: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectActionPreviewRequest(BaseModel):
+    action_type: str = Field(min_length=1, max_length=80)
+    instruction: str = Field(default="", max_length=10_000)
+    license_type: str | None = Field(default=None, max_length=100)
+
+
+class ProjectActionRegenerateRequest(BaseModel):
+    instruction: str = Field(default="", max_length=10_000)
+    excluded_files: list[str] = Field(default_factory=list)
+
+
+class ProjectActionApproveRequest(BaseModel):
+    excluded_files: list[str] = Field(default_factory=list)
+    auto_command_review: bool = False
+
+
+class ProjectActionPlan(BaseModel):
+    title: str = Field(max_length=200)
+    summary: str
+    files: list[dict[str, Any]]
+    commands: list[str] = Field(default_factory=list)
+    impact_analysis: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectActionCommandApprovalRead(ORMModel):
+    id: str
+    project_action_id: str
+    command: str
+    command_hash: str
+    reason: str
+    impact: str
+    risk: str
+    status: str
+    execution_output: str
+    exit_code: int | None
+    executed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectActionRead(ORMModel):
+    id: str
+    project_id: str
+    job_id: str | None
+    action_type: str
+    instruction: str
+    status: JobStatus
+    stage: str
+    plan: dict[str, Any]
+    excluded_files: list[str]
+    source_fingerprint: str
+    impact_analysis: dict[str, Any]
+    branch: str | None
+    commit_sha: str | None
+    attempts: int
+    max_attempts: int
+    repair_attempts: int
+    max_repairs: int
+    last_failure: dict[str, Any] | None
+    auto_command_review: bool
+    approvals: list[ProjectActionCommandApprovalRead] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectActionCatalogItem(BaseModel):
+    action_type: str
+    title: str
+    description: str
+    button_label: str
+    available: bool = True
+    requires_license: bool = False
+    targets_exist: bool = False
+    latest_run: ProjectActionRead | None = None
+
+
+class ImplementationBatchPreviewRequest(BaseModel):
     instruction: str = ""
 
 
-class ImplementationApproveRequest(BaseModel):
-    run_id: str
+class ImplementationBatchRegenerateRequest(BaseModel):
+    instruction: str = ""
+
+
+class ImplementationImpactItem(BaseModel):
+    scope_id: str
+    reason: str
+
+
+class ImplementationImpactAnalysis(BaseModel):
+    summary: str
+    affected: list[ImplementationImpactItem]
 
 
 class ImplementationRunRead(ORMModel):
@@ -267,6 +430,89 @@ class ImplementationRunRead(ORMModel):
     max_attempts: int = 3
     plan: dict[str, Any]
     summary: str
+    stage: str = "queued"
+    repair_attempts: int = 0
+    max_repairs: int = 3
+    cumulative_repairs: list[dict[str, Any]] = Field(default_factory=list)
+    last_failure: dict[str, Any] | None = None
+    solution_options: list[dict[str, Any]] = Field(default_factory=list)
+    selected_solution: dict[str, Any] | None = None
+    batch_id: str | None = None
+    design_revision: int = 1
+    base_commit_sha: str | None = None
+    plan_type: str = "full"
+    auto_command_review: bool = False
+    planned_commit_sha: str | None = None
+    contract_fingerprint: str = ""
+    plan_fingerprint: str = ""
+    contract_repair_attempts: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class ImplementationCommandApprovalRead(ORMModel):
+    id: str
+    implementation_id: str
+    repair_round_id: str | None
+    command: str
+    command_hash: str
+    reason: str
+    impact: str
+    risk: str
+    status: str
+    execution_output: str
+    exit_code: int | None
+    executed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    auto_review: dict[str, Any] | None = None
+    auto_reviewed_at: datetime | None = None
+    source_commit_sha: str | None = None
+    contract_fingerprint: str = ""
+    plan_fingerprint: str = ""
+
+
+class ImplementationAutoReviewUpdate(BaseModel):
+    enabled: bool
+
+
+class CommandAutoReviewDecision(BaseModel):
+    decision: Literal["auto_approve", "manual_review"]
+    confidence: Literal["high", "medium", "low"]
+    reason: str
+    safeguards: list[str] = Field(default_factory=list)
+
+
+class ImplementationRepairRoundRead(ORMModel):
+    id: str
+    implementation_id: str
+    round_number: int
+    diagnosis: str
+    plan: dict[str, Any]
+    failure: dict[str, Any]
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ImplementationTaskRead(BaseModel):
+    run: ImplementationRunRead
+    job: JobRead | None
+    commands: list[dict[str, Any]]
+    repairs: list[ImplementationRepairRoundRead]
+    approvals: list[ImplementationCommandApprovalRead]
+
+
+class ImplementationBatchRead(ORMModel):
+    id: str
+    project_id: str
+    root_scope_id: str
+    status: str
+    design_snapshot: dict[str, Any]
+    impact_analysis: dict[str, Any]
+    contract_fingerprint: str = ""
+    tasks: list[ImplementationTaskRead] = Field(default_factory=list)
+    dependencies: list[dict[str, str]] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -415,6 +661,28 @@ class DesignExpansionRead(ORMModel):
 class DesignExpansionRetryRequest(BaseModel):
     max_depth: int | None = Field(default=None, ge=1, le=128)
     node_limit: int | None = Field(default=None, ge=10, le=5000)
+
+
+class RepositoryAnalysisRead(ORMModel):
+    id: str
+    project_id: str
+    root_scope_id: str | None
+    job_id: str | None
+    status: str
+    progress: int
+    message: str
+    total_files: int
+    processed_files: int
+    discovered_nodes: int
+    source_fingerprint: str
+    evidence_snapshot: dict[str, Any]
+    failed_branches: list[dict[str, Any]]
+    created_at: datetime
+    updated_at: datetime
+
+
+class RepositoryAnalysisRetryRequest(BaseModel):
+    branch_ids: list[str] = Field(default_factory=list)
 
 
 class StartupConfigWrite(BaseModel):

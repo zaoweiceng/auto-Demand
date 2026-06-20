@@ -58,8 +58,11 @@ def test_safe_validation_commands_are_allowed():
         ["cd", "accounting_assistant"],
         ["flutter", "pub", "get"],
     ]
-    placeholder_steps = validate_command("cd /path/to/project && npm install")
-    assert [step.argv for step in placeholder_steps] == [["npm", "install"]]
+    assert [step.argv for step in validate_command("dart pub get")] == [
+        ["dart", "pub", "get"]
+    ]
+    with pytest.raises(ValueError, match="依赖"):
+        validate_command("cd /path/to/project && npm install")
 
 
 def test_cd_cannot_leave_project():

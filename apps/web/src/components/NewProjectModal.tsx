@@ -30,7 +30,9 @@ export function NewProjectModal({ open, defaultRoot, onClose }: Props) {
   const mutation = useMutation({
     mutationFn: (values: Values) => api.createProject(values),
     onSuccess: (project) => {
-      message.success("项目已创建");
+      message.success(
+        project.kind === "existing" ? "项目已导入，正在后台解析" : "项目已创建",
+      );
       recordOperation({
         projectId: project.id,
         message: project.kind === "existing" ? "已导入项目" : "已创建项目",
@@ -60,7 +62,7 @@ export function NewProjectModal({ open, defaultRoot, onClose }: Props) {
     <Modal
       title="新建或导入项目"
       open={open}
-      okText="创建项目"
+      okText={kind === "existing" ? "导入并解析" : "创建项目"}
       cancelText="取消"
       confirmLoading={mutation.isPending}
       onCancel={onClose}
@@ -84,11 +86,19 @@ export function NewProjectModal({ open, defaultRoot, onClose }: Props) {
         <Form.Item
           name="goal"
           label="项目目标"
-          rules={[{ required: true, message: "请输入项目目标" }]}
+          rules={
+            kind === "existing"
+              ? []
+              : [{ required: true, message: "请输入项目目标" }]
+          }
         >
           <Input.TextArea
             rows={3}
-            placeholder="描述这个项目需要解决的问题和可衡量结果"
+            placeholder={
+              kind === "existing"
+                ? "可选；留空时将根据 README、清单和源码自动识别"
+                : "描述这个项目需要解决的问题和可衡量结果"
+            }
           />
         </Form.Item>
         <Form.Item name="description" label="项目介绍">
@@ -134,8 +144,8 @@ export function NewProjectModal({ open, defaultRoot, onClose }: Props) {
               ]}
             >
               <Checkbox>
-                我确认需求细化时可将过滤后的文件列表、项目清单和 README
-                发送到已配置的大模型服务
+                我确认可将过滤后的文件列表、项目清单、README 和静态源码证据
+                发送到已配置的大模型服务，用于语义分层与摘要
               </Checkbox>
             </Form.Item>
           </>

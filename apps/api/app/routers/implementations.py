@@ -1,29 +1,55 @@
 import asyncio
+from collections import deque
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db import SessionLocal, get_db
 from app.events import event_bus
 from app.models import (
+    CommandRun,
     DesignScope,
     DesignStatus,
+    ImplementationBatch,
+    ImplementationCommandApproval,
+    ImplementationDependency,
+    ImplementationRepairRound,
     ImplementationRun,
     Job,
     JobStatus,
     Project,
+    ProjectActionRun,
 )
 from app.schemas import (
-    ImplementationApproveRequest,
+    ImplementationAutoReviewUpdate,
+    ImplementationBatchPreviewRequest,
+    ImplementationBatchRead,
+    ImplementationBatchRegenerateRequest,
+    ImplementationCommandRevisionRequest,
     ImplementationPlan,
-    ImplementationPreviewRequest,
     ImplementationQueueUpdate,
     ImplementationRunRead,
+    ImplementationSolutionSelection,
+    ImplementationTaskRead,
     JobRead,
     OperationLogWrite,
 )
-from app.services.implementation import execute_implementation, preview_implementation
+from app.services.implementation import (
+    analyze_implementation_impact,
+    assess_command_risks,
+    auto_review_pending_commands,
+    command_hash,
+    create_repair_round,
+    execute_implementation,
+    generate_directed_repair_plan,
+    generate_revised_command,
+    preview_implementation,
+    refresh_batch_status,
+    refresh_dependent_jobs,
+    validate_repair_plan,
+)
+from app.services.project_contracts import ensure_project_contract
 
 router = APIRouter(tags=["implementation"])
 running_tasks: dict[str, asyncio.Task] = {}
@@ -61,7 +87,8 @@ async def process_implementation_queue() -> None:
 
 def next_queued_run_id() -> str | None:
     with SessionLocal() as db:
-        run = db.scalar(
+        candidates = list(
+            db.scalars(
             select(ImplementationRun)
             .join(Job, ImplementationRun.job_id == Job.id)
             .where(
@@ -72,7 +99,42 @@ def next_queued_run_id() -> str | None:
                 ImplementationRun.priority.desc(),
                 ImplementationRun.created_at.asc(),
             )
+            ).all()
         )
+        run = None
+        for candidate in candidates:
+            earlier_project_action = db.scalar(
+                select(ProjectActionRun.id).where(
+                    ProjectActionRun.project_id == candidate.project_id,
+                    ProjectActionRun.created_at <= candidate.created_at,
+                    ProjectActionRun.status.in_(
+                        [JobStatus.queued, JobStatus.running, JobStatus.interrupted]
+                    ),
+                    ProjectActionRun.stage != "draft",
+                )
+            )
+            if earlier_project_action:
+                continue
+            dependency_ids = list(
+                db.scalars(
+                    select(ImplementationDependency.depends_on_id).where(
+                        ImplementationDependency.implementation_id == candidate.id
+                    )
+                ).all()
+            )
+            if not dependency_ids:
+                run = candidate
+                break
+            statuses = list(
+                db.scalars(
+                    select(ImplementationRun.status).where(
+                        ImplementationRun.id.in_(dependency_ids)
+                    )
+                ).all()
+            )
+            if statuses and all(status == JobStatus.completed for status in statuses):
+                run = candidate
+                break
         if not run:
             return None
         run.attempts += 1
@@ -92,7 +154,13 @@ def should_auto_retry(run_id: str) -> bool:
             return False
         job = db.get(Job, run.job_id) if run.job_id else None
         result = job.result if job and isinstance(job.result, dict) else {}
-        if result.get("preflight") == "dirty_worktree":
+        if run.last_failure or run.repair_attempts:
+            return False
+        if result.get("preflight") in {
+            "dirty_worktree",
+            "initialization_failed",
+            "integration_dirty_worktree",
+        }:
             return False
         if run.attempts >= run.max_attempts:
             return False
@@ -115,61 +183,376 @@ def should_auto_retry(run_id: str) -> bool:
 
 def reset_run_for_queue(run: ImplementationRun, job: Job | None, message: str) -> None:
     run.status = JobStatus.queued
+    run.stage = "queued"
     run.attempts = 0
     if job:
-        result = job.result if isinstance(job.result, dict) else {}
         job.status = JobStatus.queued
         job.progress = 0
         job.error = None
         job.message = message
-        job.result = result | {"run_id": run.id, "scope_id": run.scope_id}
+        job.result = {
+            "run_id": run.id,
+            "scope_id": run.scope_id,
+            **({"batch_id": run.batch_id} if run.batch_id else {}),
+        }
 
 
-@router.post("/implementations/preview", response_model=ImplementationRunRead)
-async def preview(
-    payload: ImplementationPreviewRequest,
+def collect_scope_subtree(db: Session, root: DesignScope) -> list[DesignScope]:
+    result: list[DesignScope] = []
+    queue = deque([root])
+    while queue:
+        current = queue.popleft()
+        result.append(current)
+        queue.extend(
+            db.scalars(
+                select(DesignScope)
+                .where(DesignScope.parent_scope_id == current.id)
+                .order_by(DesignScope.created_at)
+            ).all()
+        )
+    return result
+
+
+def serialize_implementation_batch(
+    db: Session,
+    batch: ImplementationBatch,
+) -> ImplementationBatchRead:
+    runs = list(
+        db.scalars(
+            select(ImplementationRun)
+            .join(DesignScope, ImplementationRun.scope_id == DesignScope.id)
+            .where(ImplementationRun.batch_id == batch.id)
+            .order_by(DesignScope.depth.desc(), ImplementationRun.created_at)
+        ).all()
+    )
+    dependencies = list(
+        db.scalars(
+            select(ImplementationDependency).where(
+                ImplementationDependency.batch_id == batch.id
+            )
+        ).all()
+    )
+    return ImplementationBatchRead(
+        id=batch.id,
+        project_id=batch.project_id,
+        root_scope_id=batch.root_scope_id,
+        status=batch.status,
+        design_snapshot=dict(batch.design_snapshot or {}),
+        impact_analysis=dict(batch.impact_analysis or {}),
+        contract_fingerprint=batch.contract_fingerprint,
+        tasks=[serialize_workbench_task(db, run) for run in runs],
+        dependencies=[
+            {
+                "implementation_id": item.implementation_id,
+                "depends_on_id": item.depends_on_id,
+            }
+            for item in dependencies
+        ],
+        created_at=batch.created_at,
+        updated_at=batch.updated_at,
+    )
+
+
+@router.post(
+    "/scopes/{scope_id}/implementation-batches/preview",
+    response_model=ImplementationBatchRead,
+)
+async def preview_implementation_batch(
+    scope_id: str,
+    payload: ImplementationBatchPreviewRequest,
     db: Session = Depends(get_db),
-) -> ImplementationRun:
-    scope = db.get(DesignScope, payload.scope_id)
-    if not scope:
+) -> ImplementationBatchRead:
+    root = db.get(DesignScope, scope_id)
+    if not root:
         raise HTTPException(404, "未找到设计层级")
-    project = db.get(Project, scope.project_id)
+    project = db.get(Project, root.project_id)
     if not project:
         raise HTTPException(404, "未找到项目")
-    try:
-        return await preview_implementation(db, project, scope, payload.instruction)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@router.post("/implementations/approve", response_model=ImplementationRunRead)
-async def approve_implementation(
-    payload: ImplementationApproveRequest,
-    db: Session = Depends(get_db),
-) -> ImplementationRun:
-    run = db.get(ImplementationRun, payload.run_id)
-    if not run:
-        raise HTTPException(404, "未找到实现任务")
-    if run.status not in {JobStatus.queued, JobStatus.failed}:
-        raise HTTPException(409, "实现任务已在运行或已经完成")
-    job = Job(
-        project_id=run.project_id,
-        kind="implementation",
-        status=JobStatus.queued,
-        progress=0,
-        message="组件实现任务已排队",
-        result={"run_id": run.id, "scope_id": run.scope_id},
+    scopes = collect_scope_subtree(db, root)
+    invalid = [
+        scope.name
+        for scope in scopes
+        if scope.status not in {DesignStatus.approved, DesignStatus.implemented}
+    ]
+    if invalid:
+        raise HTTPException(409, f"以下设计尚未确认：{'、'.join(invalid)}")
+    analysis = await analyze_implementation_impact(db, project, scopes)
+    contract = ensure_project_contract(db, project)
+    affected_ids = {item.scope_id for item in analysis.affected}
+    for scope in scopes:
+        if (
+            scope.id not in affected_ids
+            and scope.implemented_revision is not None
+            and scope.revision == scope.implemented_revision
+        ):
+            scope.implementation_status = "up_to_date"
+    batch = ImplementationBatch(
+        project_id=project.id,
+        root_scope_id=root.id,
+        status="draft",
+        design_snapshot={
+            "scopes": [
+                {
+                    "scope_id": scope.id,
+                    "parent_scope_id": scope.parent_scope_id,
+                    "name": scope.name,
+                    "revision": scope.revision,
+                }
+                for scope in scopes
+            ]
+        },
+        impact_analysis=analysis.model_dump(),
+        contract_fingerprint=contract.fingerprint,
     )
-    db.add(job)
+    db.add(batch)
     db.flush()
-    reset_run_for_queue(run, job, "组件实现任务已排队")
-    run.job_id = job.id
+    runs_by_scope: dict[str, ImplementationRun] = {}
+    reasons = {item.scope_id: item.reason for item in analysis.affected}
+    for scope in sorted(scopes, key=lambda item: item.depth, reverse=True):
+        if scope.id not in affected_ids:
+            continue
+        run = await preview_implementation(
+            db,
+            project,
+            scope,
+            "\n".join(
+                part
+                for part in [
+                    payload.instruction.strip(),
+                    f"影响分析：{reasons.get(scope.id, '')}",
+                ]
+                if part
+            ),
+            batch_id=batch.id,
+            force_new=True,
+        )
+        runs_by_scope[scope.id] = run
+    for scope_id_value, run in runs_by_scope.items():
+        for child in scopes:
+            if (
+                child.parent_scope_id == scope_id_value
+                and child.id in runs_by_scope
+            ):
+                db.add(
+                    ImplementationDependency(
+                        batch_id=batch.id,
+                        implementation_id=run.id,
+                        depends_on_id=runs_by_scope[child.id].id,
+                    )
+                )
+    file_owners: dict[str, str] = {}
+    collisions: list[str] = []
+    providers: dict[str, str] = {}
+    plans: dict[str, ImplementationPlan] = {}
+    for scope_id_value, run in runs_by_scope.items():
+        plan = ImplementationPlan.model_validate(run.plan)
+        plans[scope_id_value] = plan
+        for item in plan.files:
+            path = str(item.get("path") or "")
+            previous = file_owners.get(path)
+            if previous and previous != scope_id_value:
+                collisions.append(path)
+            file_owners[path] = scope_id_value
+        for provided in plan.provides:
+            if provided in providers and providers[provided] != scope_id_value:
+                collisions.append(f"公共契约 {provided}")
+            providers[provided] = scope_id_value
+    if collisions:
+        for run in runs_by_scope.values():
+            db.delete(run)
+        db.delete(batch)
+        db.commit()
+        raise HTTPException(
+            409,
+            "递归实现计划存在跨任务写入或公共契约冲突，"
+            "请先创建项目级契约任务统一处理："
+            + "、".join(sorted(set(collisions))),
+        )
+    existing_dependencies = {
+        (item.implementation_id, item.depends_on_id)
+        for item in db.scalars(
+            select(ImplementationDependency).where(
+                ImplementationDependency.batch_id == batch.id
+            )
+        ).all()
+    }
+    def dependency_reaches(start: str, target: str) -> bool:
+        edges: dict[str, set[str]] = {}
+        for implementation_id, depends_on_id in existing_dependencies:
+            edges.setdefault(implementation_id, set()).add(depends_on_id)
+        pending = [start]
+        visited: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current == target:
+                return True
+            if current in visited:
+                continue
+            visited.add(current)
+            pending.extend(edges.get(current, set()))
+        return False
+
+    dependency_conflicts: list[str] = []
+    for consumer_scope_id, plan in plans.items():
+        consumer = runs_by_scope[consumer_scope_id]
+        for required in plan.requires:
+            provider_scope_id = providers.get(required)
+            if not provider_scope_id or provider_scope_id == consumer_scope_id:
+                continue
+            provider = runs_by_scope[provider_scope_id]
+            pair = (consumer.id, provider.id)
+            if pair not in existing_dependencies:
+                if dependency_reaches(provider.id, consumer.id):
+                    dependency_conflicts.append(required)
+                    continue
+                db.add(
+                    ImplementationDependency(
+                        batch_id=batch.id,
+                        implementation_id=consumer.id,
+                        depends_on_id=provider.id,
+                    )
+                )
+                existing_dependencies.add(pair)
+    if dependency_conflicts:
+        for run in runs_by_scope.values():
+            db.delete(run)
+        db.delete(batch)
+        db.commit()
+        raise HTTPException(
+            409,
+            "公共契约依赖与设计树执行顺序形成循环，"
+            "请将这些契约提升为项目级任务先行实现："
+            + "、".join(sorted(set(dependency_conflicts))),
+        )
+    if not runs_by_scope:
+        batch.status = "completed"
     db.commit()
-    await event_bus.publish(
-        {"type": "job.updated", "job": JobRead.model_validate(job).model_dump(mode="json")}
+    db.refresh(batch)
+    return serialize_implementation_batch(db, batch)
+
+
+@router.get(
+    "/implementation-batches/{batch_id}",
+    response_model=ImplementationBatchRead,
+)
+def read_implementation_batch(
+    batch_id: str,
+    db: Session = Depends(get_db),
+) -> ImplementationBatchRead:
+    batch = db.get(ImplementationBatch, batch_id)
+    if not batch:
+        raise HTTPException(404, "未找到递归实现批次")
+    return serialize_implementation_batch(db, batch)
+
+
+@router.get(
+    "/scopes/{scope_id}/implementation-batch",
+    response_model=ImplementationBatchRead | None,
+)
+def latest_scope_implementation_batch(
+    scope_id: str,
+    db: Session = Depends(get_db),
+) -> ImplementationBatchRead | None:
+    if not db.get(DesignScope, scope_id):
+        raise HTTPException(404, "未找到设计层级")
+    batch = db.scalar(
+        select(ImplementationBatch)
+        .outerjoin(
+            ImplementationRun,
+            ImplementationRun.batch_id == ImplementationBatch.id,
+        )
+        .where(
+            or_(
+                ImplementationBatch.root_scope_id == scope_id,
+                ImplementationRun.scope_id == scope_id,
+            )
+        )
+        .order_by(ImplementationBatch.updated_at.desc())
     )
-    launch(run.id)
-    return run
+    return serialize_implementation_batch(db, batch) if batch else None
+
+
+@router.post(
+    "/implementation-batches/{batch_id}/scopes/{scope_id}/regenerate",
+    response_model=ImplementationBatchRead,
+)
+async def regenerate_batch_scope(
+    batch_id: str,
+    scope_id: str,
+    payload: ImplementationBatchRegenerateRequest,
+    db: Session = Depends(get_db),
+) -> ImplementationBatchRead:
+    batch = db.get(ImplementationBatch, batch_id)
+    scope = db.get(DesignScope, scope_id)
+    if not batch or not scope:
+        raise HTTPException(404, "未找到批次或设计层级")
+    if batch.status != "draft":
+        raise HTTPException(409, "只有暂存批次可以重新生成计划")
+    run = db.scalar(
+        select(ImplementationRun).where(
+            ImplementationRun.batch_id == batch.id,
+            ImplementationRun.scope_id == scope.id,
+        )
+    )
+    if not run:
+        raise HTTPException(404, "该层级不在当前实现批次中")
+    project = db.get(Project, batch.project_id)
+    regenerated = await preview_implementation(
+        db,
+        project,
+        scope,
+        payload.instruction,
+        batch_id=batch.id,
+    )
+    if regenerated.id != run.id:
+        raise HTTPException(409, "无法复用当前批次计划")
+    return serialize_implementation_batch(db, batch)
+
+
+@router.post(
+    "/implementation-batches/{batch_id}/approve",
+    response_model=ImplementationBatchRead,
+)
+async def approve_implementation_batch(
+    batch_id: str,
+    db: Session = Depends(get_db),
+) -> ImplementationBatchRead:
+    batch = db.get(ImplementationBatch, batch_id)
+    if not batch:
+        raise HTTPException(404, "未找到递归实现批次")
+    if batch.status != "draft":
+        raise HTTPException(409, "该批次已经提交")
+    runs = list(
+        db.scalars(
+            select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)
+        ).all()
+    )
+    if not runs:
+        batch.status = "completed"
+        db.commit()
+        return serialize_implementation_batch(db, batch)
+    for run in runs:
+        job = Job(
+            project_id=run.project_id,
+            kind="implementation",
+            status=JobStatus.queued,
+            progress=0,
+            message="递归实现任务已排队，等待子级依赖完成",
+            result={
+                "run_id": run.id,
+                "scope_id": run.scope_id,
+                "batch_id": batch.id,
+            },
+        )
+        db.add(job)
+        db.flush()
+        run.job_id = job.id
+        reset_run_for_queue(run, job, "递归实现任务已排队")
+    batch.status = "queued"
+    db.commit()
+    launch()
+    await publish_workbench_update(batch.project_id)
+    return serialize_implementation_batch(db, batch)
 
 
 @router.post("/implementations/{run_id}/retry", response_model=ImplementationRunRead)
@@ -180,9 +563,12 @@ async def retry_implementation(
     run = db.get(ImplementationRun, run_id)
     if not run:
         raise HTTPException(404, "未找到实现任务")
-    if run.status != JobStatus.failed:
-        raise HTTPException(409, "只有失败的实现任务可以重试")
+    if run.status not in {JobStatus.failed, JobStatus.interrupted}:
+        raise HTTPException(409, "只有失败或中断的实现任务可以重试")
     job = db.get(Job, run.job_id) if run.job_id else None
+    scope = db.get(DesignScope, run.scope_id)
+    if scope and scope.status == DesignStatus.implementing:
+        scope.status = DesignStatus.approved
     reset_run_for_queue(run, job, "组件实现任务已手动重试排队")
     db.commit()
     if job:
@@ -204,8 +590,11 @@ async def retry_implementation_job(
     run = db.scalar(select(ImplementationRun).where(ImplementationRun.job_id == job.id))
     if not run:
         raise HTTPException(404, "未找到实现任务")
-    if run.status != JobStatus.failed:
-        raise HTTPException(409, "只有失败的实现任务可以重试")
+    if run.status not in {JobStatus.failed, JobStatus.interrupted}:
+        raise HTTPException(409, "只有失败或中断的实现任务可以重试")
+    scope = db.get(DesignScope, run.scope_id)
+    if scope and scope.status == DesignStatus.implementing:
+        scope.status = DesignStatus.approved
     reset_run_for_queue(run, job, "组件实现任务已手动重试排队")
     db.commit()
     await event_bus.publish(
@@ -215,33 +604,488 @@ async def retry_implementation_job(
     return run
 
 
-@router.post("/jobs/{job_id}/confirm-implementation-command", response_model=ImplementationRunRead)
-async def confirm_implementation_command(
-    job_id: str,
+def serialize_workbench_task(
+    db: Session,
+    run: ImplementationRun,
+) -> ImplementationTaskRead:
+    job = db.get(Job, run.job_id) if run.job_id else None
+    if job and job.kind != "implementation":
+        job = None
+    commands = list(
+        db.scalars(
+            select(CommandRun)
+            .where(CommandRun.implementation_id == run.id)
+            .order_by(CommandRun.created_at)
+        ).all()
+    )
+    repairs = list(
+        db.scalars(
+            select(ImplementationRepairRound)
+            .where(ImplementationRepairRound.implementation_id == run.id)
+            .order_by(ImplementationRepairRound.round_number)
+        ).all()
+    )
+    approvals = list(
+        db.scalars(
+            select(ImplementationCommandApproval)
+            .where(ImplementationCommandApproval.implementation_id == run.id)
+            .order_by(ImplementationCommandApproval.created_at)
+        ).all()
+    )
+    return ImplementationTaskRead(
+        run=ImplementationRunRead.model_validate(run),
+        job=JobRead.model_validate(job) if job else None,
+        commands=[
+            {
+                "id": item.id,
+                "command": item.command,
+                "exit_code": item.exit_code,
+                "output": item.output,
+                "created_at": item.created_at,
+            }
+            for item in commands
+        ],
+        repairs=repairs,
+        approvals=approvals,
+    )
+
+
+@router.get(
+    "/projects/{project_id}/implementation-workbench",
+    response_model=list[ImplementationTaskRead],
+)
+def implementation_workbench(
+    project_id: str,
     db: Session = Depends(get_db),
-) -> ImplementationRun:
-    job = db.get(Job, job_id)
-    if not job:
-        raise HTTPException(404, "未找到任务")
-    run = db.scalar(select(ImplementationRun).where(ImplementationRun.job_id == job.id))
+) -> list[ImplementationTaskRead]:
+    if not db.get(Project, project_id):
+        raise HTTPException(404, "未找到项目")
+    runs = list(
+        db.scalars(
+            select(ImplementationRun)
+            .where(
+                ImplementationRun.project_id == project_id,
+                ImplementationRun.job_id.is_not(None),
+            )
+            .order_by(ImplementationRun.updated_at.desc())
+            .limit(100)
+        ).all()
+    )
+    return [serialize_workbench_task(db, run) for run in runs]
+
+
+async def publish_workbench_update(project_id: str) -> None:
+    await event_bus.publish(
+        {"type": "implementation.workbench.updated", "project_id": project_id}
+    )
+
+
+@router.patch(
+    "/implementations/{run_id}/auto-command-review",
+    response_model=ImplementationTaskRead,
+)
+async def update_auto_command_review(
+    run_id: str,
+    payload: ImplementationAutoReviewUpdate,
+    db: Session = Depends(get_db),
+) -> ImplementationTaskRead:
+    run = db.get(ImplementationRun, run_id)
     if not run:
         raise HTTPException(404, "未找到实现任务")
-    if run.status != JobStatus.failed:
-        raise HTTPException(409, "只有失败的实现任务可以继续")
-    result = job.result if isinstance(job.result, dict) else {}
-    failed_index = result.get("failed_command_index")
-    if not isinstance(failed_index, int):
-        raise HTTPException(409, "该失败任务没有可确认的命令")
-    plan = ImplementationPlan.model_validate(run.plan)
-    plan.commands = plan.commands[failed_index + 1 :]
-    run.plan = plan.model_dump()
-    reset_run_for_queue(run, job, "已确认失败命令，剩余验证任务已排队")
+    run.auto_command_review = payload.enabled
+    project = db.get(Project, run.project_id)
+    job = db.get(Job, run.job_id) if run.job_id else None
+    if payload.enabled and project:
+        await auto_review_pending_commands(db, project, run)
+        if run.stage == "waiting_approval":
+            queue_after_approval_decision(
+                db,
+                run,
+                job,
+                "待审批命令已通过自动审核，任务重新排队",
+            )
     db.commit()
-    await event_bus.publish(
-        {"type": "job.updated", "job": JobRead.model_validate(job).model_dump(mode="json")}
+    if run.status == JobStatus.queued:
+        launch(run.id)
+    if job:
+        await event_bus.publish(
+            {
+                "type": "job.updated",
+                "job": JobRead.model_validate(job).model_dump(mode="json"),
+            }
+        )
+    await publish_workbench_update(run.project_id)
+    return serialize_workbench_task(db, run)
+
+
+def queue_after_approval_decision(
+    db: Session,
+    run: ImplementationRun,
+    job: Job | None,
+    message: str,
+) -> None:
+    remaining = db.scalar(
+        select(ImplementationCommandApproval.id).where(
+            ImplementationCommandApproval.implementation_id == run.id,
+            ImplementationCommandApproval.status == "pending",
+        )
     )
-    launch(run.id)
-    return run
+    if remaining:
+        return
+    run.status = JobStatus.queued
+    run.stage = "queued"
+    if job:
+        job.status = JobStatus.queued
+        job.progress = 0
+        job.error = None
+        job.message = message
+        job.result = {"run_id": run.id, "scope_id": run.scope_id}
+
+
+def update_repair_round_decision(
+    db: Session,
+    approval: ImplementationCommandApproval,
+) -> None:
+    if not approval.repair_round_id:
+        return
+    statuses = list(
+        db.scalars(
+            select(ImplementationCommandApproval.status).where(
+                ImplementationCommandApproval.repair_round_id
+                == approval.repair_round_id
+            )
+        ).all()
+    )
+    if "pending" in statuses:
+        return
+    repair = db.get(ImplementationRepairRound, approval.repair_round_id)
+    if repair:
+        repair.status = "rejected" if "rejected" in statuses else "approved"
+
+
+@router.post(
+    "/implementation-command-approvals/{approval_id}/approve",
+    response_model=ImplementationTaskRead,
+)
+async def approve_implementation_command(
+    approval_id: str,
+    db: Session = Depends(get_db),
+) -> ImplementationTaskRead:
+    approval = db.get(ImplementationCommandApproval, approval_id)
+    if not approval:
+        raise HTTPException(404, "未找到命令审批")
+    if approval.status != "pending":
+        raise HTTPException(409, "该命令审批已经处理")
+    run = db.get(ImplementationRun, approval.implementation_id)
+    if not run:
+        raise HTTPException(404, "未找到实现任务")
+    if approval.command_hash != command_hash(approval.command):
+        raise HTTPException(409, "命令内容已变化，需要重新生成审批")
+    approval.status = "approved"
+    db.flush()
+    update_repair_round_decision(db, approval)
+    job = db.get(Job, run.job_id) if run.job_id else None
+    queue_after_approval_decision(db, run, job, "高风险命令已批准，任务重新排队")
+    db.commit()
+    if job and run.status == JobStatus.queued:
+        await event_bus.publish(
+            {"type": "job.updated", "job": JobRead.model_validate(job).model_dump(mode="json")}
+        )
+        launch(run.id)
+    await publish_workbench_update(run.project_id)
+    return serialize_workbench_task(db, run)
+
+
+@router.post(
+    "/implementation-command-approvals/{approval_id}/reject",
+    response_model=ImplementationTaskRead,
+)
+async def reject_implementation_command(
+    approval_id: str,
+    db: Session = Depends(get_db),
+) -> ImplementationTaskRead:
+    approval = db.get(ImplementationCommandApproval, approval_id)
+    if not approval:
+        raise HTTPException(404, "未找到命令审批")
+    if approval.status != "pending":
+        raise HTTPException(409, "该命令审批已经处理")
+    run = db.get(ImplementationRun, approval.implementation_id)
+    if not run:
+        raise HTTPException(404, "未找到实现任务")
+    approval.status = "rejected"
+    db.flush()
+    update_repair_round_decision(db, approval)
+    job = db.get(Job, run.job_id) if run.job_id else None
+    queue_after_approval_decision(db, run, job, "命令已拒绝，正在寻找安全替代方案")
+    db.commit()
+    if job and run.status == JobStatus.queued:
+        await event_bus.publish(
+            {"type": "job.updated", "job": JobRead.model_validate(job).model_dump(mode="json")}
+        )
+        launch(run.id)
+    await publish_workbench_update(run.project_id)
+    return serialize_workbench_task(db, run)
+
+
+@router.post(
+    "/implementation-command-approvals/{approval_id}/revise",
+    response_model=ImplementationTaskRead,
+)
+async def revise_implementation_command(
+    approval_id: str,
+    payload: ImplementationCommandRevisionRequest,
+    db: Session = Depends(get_db),
+) -> ImplementationTaskRead:
+    approval = db.get(ImplementationCommandApproval, approval_id)
+    if not approval:
+        raise HTTPException(404, "未找到命令审批")
+    if approval.status != "pending":
+        raise HTTPException(409, "该命令审批已经处理")
+    run = db.get(ImplementationRun, approval.implementation_id)
+    if not run:
+        raise HTTPException(404, "未找到实现任务")
+    project = db.get(Project, run.project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+
+    errors: list[str] = []
+    revised = None
+    decision = None
+    for _ in range(3):
+        suggestion = payload.suggestion
+        if errors:
+            suggestion += (
+                "\n上一版命令不可接受，请根据以下错误继续降低风险："
+                + "；".join(errors)
+            )
+        revised = await generate_revised_command(
+            db,
+            run,
+            approval,
+            suggestion,
+        )
+        decisions = await assess_command_risks(db, project, [revised.command])
+        decision = decisions[0]
+        if decision.risk != "forbidden":
+            break
+        errors.append(decision.reason)
+    else:
+        raise HTTPException(409, f"无法生成可执行的新命令：{'；'.join(errors)}")
+
+    approval.status = "superseded"
+    approval.execution_output = f"用户建议：{payload.suggestion}"
+    round_number = (
+        db.scalar(
+            select(func.max(ImplementationRepairRound.round_number)).where(
+                ImplementationRepairRound.implementation_id == run.id
+            )
+        )
+        or 0
+    ) + 1
+    repair = ImplementationRepairRound(
+        implementation_id=run.id,
+        round_number=round_number,
+        diagnosis=f"根据用户建议改写命令：{payload.suggestion}",
+        plan={
+            "diagnosis": f"根据用户建议改写命令：{payload.suggestion}",
+            "files": [],
+            "commands": [revised.model_dump()],
+        },
+        failure=dict(run.last_failure or {}),
+        status="generated",
+    )
+    db.add(repair)
+    db.flush()
+    run.repair_attempts += 1
+    cumulative = list(run.cumulative_repairs or [])
+    cumulative.append(repair.plan)
+    run.cumulative_repairs = cumulative
+
+    if decision.risk == "approval_required":
+        repair.status = "waiting_approval"
+        db.add(
+            ImplementationCommandApproval(
+                implementation_id=run.id,
+                repair_round_id=repair.id,
+                command=revised.command,
+                command_hash=command_hash(revised.command),
+                reason=revised.reason or decision.reason,
+                impact=revised.impact or decision.impact or decision.reason,
+                risk="approval_required",
+                status="pending",
+            )
+        )
+    else:
+        repair.status = "applied"
+
+    job = db.get(Job, run.job_id) if run.job_id else None
+    db.flush()
+    if decision.risk == "approval_required":
+        await auto_review_pending_commands(db, project, run)
+    still_pending = bool(
+        db.scalar(
+            select(ImplementationCommandApproval.id).where(
+                ImplementationCommandApproval.implementation_id == run.id,
+                ImplementationCommandApproval.status == "pending",
+            )
+        )
+    )
+    queue_after_approval_decision(
+        db,
+        run,
+        job,
+        (
+            "用户建议已生成安全命令，任务重新排队"
+            if not still_pending
+            else "用户建议已生成新命令，请继续审批"
+        ),
+    )
+    if still_pending:
+        run.status = JobStatus.interrupted
+        run.stage = "waiting_approval"
+        if job:
+            job.status = JobStatus.interrupted
+            job.progress = 55
+            job.message = "用户建议已生成新的待审批命令"
+    db.commit()
+    if job:
+        await event_bus.publish(
+            {
+                "type": "job.updated",
+                "job": JobRead.model_validate(job).model_dump(mode="json"),
+            }
+        )
+    if run.status == JobStatus.queued:
+        launch(run.id)
+    await publish_workbench_update(run.project_id)
+    return serialize_workbench_task(db, run)
+
+
+@router.post(
+    "/implementations/{run_id}/select-repair-solution",
+    response_model=ImplementationTaskRead,
+)
+async def select_repair_solution(
+    run_id: str,
+    payload: ImplementationSolutionSelection,
+    db: Session = Depends(get_db),
+) -> ImplementationTaskRead:
+    run = db.get(ImplementationRun, run_id)
+    if not run:
+        raise HTTPException(404, "未找到实现任务")
+    if run.stage != "waiting_solution":
+        raise HTTPException(409, "该实现任务当前不需要选择修复方案")
+    project = db.get(Project, run.project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    options = list(run.solution_options or [])
+    if payload.option_id:
+        option = next(
+            (item for item in options if item.get("id") == payload.option_id),
+            None,
+        )
+        if not option:
+            raise HTTPException(404, "未找到所选修复方案")
+        solution = {"source": "model_option", **option}
+    else:
+        solution = {
+            "source": "custom",
+            "title": "用户自定义方案",
+            "description": payload.custom_solution,
+        }
+    try:
+        errors: list[str] = []
+        decisions = []
+        for _ in range(3):
+            directed_solution = dict(solution)
+            if errors:
+                directed_solution["previous_plan_errors"] = errors
+                directed_solution["instruction"] = (
+                    "上一份计划无法安全执行，请改用独立命令或纯文件修改。"
+                )
+            repair = await generate_directed_repair_plan(
+                db,
+                project,
+                run,
+                directed_solution,
+            )
+            try:
+                validate_repair_plan(repair)
+                decisions = await assess_command_risks(
+                    db,
+                    project,
+                    [item.command for item in repair.commands],
+                )
+                forbidden = [
+                    item for item in decisions if item.risk == "forbidden"
+                ]
+                if forbidden:
+                    raise ValueError(
+                        "；".join(
+                            f"{item.command}：{item.reason}"
+                            for item in forbidden
+                        )
+                    )
+                break
+            except ValueError as exc:
+                errors.append(str(exc))
+        else:
+            raise ValueError("；".join(errors))
+    except Exception as exc:
+        raise HTTPException(409, f"无法生成所选方案的修复计划：{exc}") from exc
+    run.selected_solution = solution
+    _, requires_approval = create_repair_round(
+        db,
+        run,
+        repair,
+        dict(run.last_failure or {}),
+        decisions,
+    )
+    if requires_approval:
+        await auto_review_pending_commands(db, project, run)
+        requires_approval = bool(
+            db.scalar(
+                select(ImplementationCommandApproval.id).where(
+                    ImplementationCommandApproval.implementation_id == run.id,
+                    ImplementationCommandApproval.status == "pending",
+                )
+            )
+        )
+    job = db.get(Job, run.job_id) if run.job_id else None
+    if requires_approval:
+        run.status = JobStatus.interrupted
+        run.stage = "waiting_approval"
+        if job:
+            job.status = JobStatus.interrupted
+            job.progress = 55
+            job.error = None
+            job.message = "用户方案包含高风险命令，请逐条批准"
+            job.result = {
+                "run_id": run.id,
+                "scope_id": run.scope_id,
+                "preflight": "command_approval_required",
+            }
+    else:
+        run.status = JobStatus.queued
+        run.stage = "queued"
+        if job:
+            job.status = JobStatus.queued
+            job.progress = 0
+            job.error = None
+            job.message = "用户选择的修复方案已生成，任务重新排队"
+            job.result = {"run_id": run.id, "scope_id": run.scope_id}
+    db.commit()
+    if job:
+        await event_bus.publish(
+            {
+                "type": "job.updated",
+                "job": JobRead.model_validate(job).model_dump(mode="json"),
+            }
+        )
+    if run.status == JobStatus.queued:
+        launch(run.id)
+    await publish_workbench_update(run.project_id)
+    return serialize_workbench_task(db, run)
 
 
 @router.get("/implementations/queue", response_model=list[ImplementationRunRead])
@@ -315,8 +1159,11 @@ async def complete_implementation_manually(
     if active_task:
         active_task.cancel()
     run.status = JobStatus.completed
+    run.stage = "completed"
     if scope:
         scope.status = DesignStatus.implemented
+        scope.implementation_status = "up_to_date"
+        scope.implemented_revision = run.design_revision
     if job:
         result = job.result if isinstance(job.result, dict) else {}
         job.status = JobStatus.completed
@@ -328,6 +1175,8 @@ async def complete_implementation_manually(
             "scope_id": run.scope_id,
             "manual_completion": True,
         }
+    refresh_batch_status(db, run)
+    refresh_dependent_jobs(db, run)
     db.commit()
     db.refresh(run)
     if job:
@@ -395,9 +1244,23 @@ def cancel_job(job_id: str, db: Session = Depends(get_db)) -> Job:
         if run and run.job_id == job.id:
             task.cancel()
             run.status = JobStatus.cancelled
+            run.stage = "failed"
+            scope = db.get(DesignScope, run.scope_id)
+            if scope:
+                scope.status = DesignStatus.approved
+                scope.implementation_status = "failed"
+            refresh_batch_status(db, run)
+            refresh_dependent_jobs(db, run)
     queued_run = db.scalar(select(ImplementationRun).where(ImplementationRun.job_id == job.id))
     if queued_run and queued_run.status == JobStatus.queued:
         queued_run.status = JobStatus.cancelled
+        queued_run.stage = "failed"
+        scope = db.get(DesignScope, queued_run.scope_id)
+        if scope:
+            scope.status = DesignStatus.approved
+            scope.implementation_status = "failed"
+        refresh_batch_status(db, queued_run)
+        refresh_dependent_jobs(db, queued_run)
     job.status = JobStatus.cancelled
     job.message = "用户已取消任务"
     db.commit()

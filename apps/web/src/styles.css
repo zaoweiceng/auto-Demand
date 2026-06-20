@@ -557,6 +557,18 @@ body.is-resizing-panel .workspace {
   border-radius: 8px;
 }
 
+.queue-item.is-history {
+  color: #8b93a3;
+  background: #f4f5f7;
+  border-color: #e2e5ea;
+  box-shadow: none;
+}
+
+.queue-item.is-history .queue-item__status,
+.queue-item.is-history .ant-tag {
+  opacity: 0.65;
+}
+
 .queue-item__header {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr) auto;

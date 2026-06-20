@@ -1,19 +1,157 @@
-import type { Job, JobStatus } from "../types";
+import type {
+  ImplementationStage,
+  ImplementationTask,
+} from "../types";
 
-const activeStatuses: JobStatus[] = ["running", "queued"];
+export type VisibleImplementationStage = Exclude<ImplementationStage, "failed">;
 
-export function selectCurrentImplementationJob(jobs: Job[]): Job | undefined {
-  const implementationJobs = jobs.filter((job) => job.kind === "implementation");
-  return (
-    implementationJobs.find((job) => activeStatuses.includes(job.status)) ??
-    implementationJobs[0]
+export function implementationTaskTitle(
+  task: ImplementationTask,
+  maxLength = 32,
+): string {
+  const title =
+    task.run.summary ||
+    task.run.plan.title ||
+    task.run.plan.summary ||
+    "组件实现任务";
+  return title.length > maxLength
+    ? `${title.slice(0, maxLength - 1).trimEnd()}…`
+    : title;
+}
+
+export function implementationTaskDetail(task: ImplementationTask): string {
+  return task.run.plan.summary || task.run.summary || "组件实现任务";
+}
+
+const implementationActivityLabels: Record<ImplementationStage, string> = {
+  queued: "等待执行",
+  preparing: "准备",
+  writing: "写入",
+  validating: "验证",
+  repairing: "自动修复",
+  waiting_solution: "等待修复方案",
+  waiting_approval: "等待命令审批",
+  integrating: "集成",
+  completed: "完成",
+  failed: "执行失败",
+};
+
+export function implementationCurrentActivity(
+  task: ImplementationTask,
+): string {
+  const stage = implementationActivityLabels[task.run.stage];
+  const title = implementationTaskTitle(task, 24);
+  const repair =
+    task.run.stage === "repairing"
+      ? ` ${task.run.repair_attempts + 1}/${task.run.max_repairs}`
+      : "";
+  return `${stage}${repair}：${title}`;
+}
+
+export function implementationActivityDetail(
+  task: ImplementationTask,
+): string {
+  const failure = task.run.last_failure;
+  const command =
+    typeof failure?.failed_command === "string"
+      ? failure.failed_command
+      : task.run.plan.commands[0];
+  return [
+    task.job?.message,
+    implementationTaskDetail(task),
+    command ? `当前命令：${command}` : undefined,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function newestFirst<T>(
+  items: T[],
+  createdAt: (item: T) => string,
+): T[] {
+  return [...items].sort(
+    (left, right) =>
+      new Date(createdAt(right)).getTime() -
+      new Date(createdAt(left)).getTime(),
   );
 }
 
-export function implementationStageIndex(job?: Job): number {
-  if (!job) return 0;
-  if (job.status === "completed" || job.progress >= 100) return 3;
-  if (job.progress >= 45) return 2;
-  if (job.progress >= 5 || job.status === "running") return 1;
-  return 0;
+export function selectCurrentImplementationTask(
+  tasks: ImplementationTask[],
+): ImplementationTask | undefined {
+  return (
+    tasks.find((task) => task.run.status === "running") ??
+    tasks.find((task) => task.run.stage === "waiting_solution") ??
+    tasks.find((task) => task.run.stage === "waiting_approval") ??
+    tasks.find((task) => task.run.status === "queued") ??
+    tasks[0]
+  );
+}
+
+export function selectImplementationTask(
+  tasks: ImplementationTask[],
+  selectedRunId?: string,
+): ImplementationTask | undefined {
+  return (
+    tasks.find((task) => task.run.id === selectedRunId) ??
+    selectCurrentImplementationTask(tasks)
+  );
+}
+
+export function visibleImplementationStages(
+  task?: ImplementationTask,
+): VisibleImplementationStage[] {
+  const stages: VisibleImplementationStage[] = [
+    "queued",
+    "preparing",
+    "writing",
+    "validating",
+  ];
+  if (
+    task &&
+    (task.run.repair_attempts > 0 ||
+      task.run.cumulative_repairs.length > 0 ||
+      task.run.stage === "repairing" ||
+      task.run.stage === "waiting_solution" ||
+      task.run.stage === "waiting_approval" ||
+      (task.run.stage === "failed" && (task.job?.progress ?? 0) >= 70))
+  ) {
+    stages.push("repairing");
+  }
+  if (
+    task &&
+    (task.run.stage === "waiting_solution" ||
+      task.run.solution_options.length > 0 ||
+      Boolean(task.run.selected_solution))
+  ) {
+    stages.push("waiting_solution");
+  }
+  if (
+    task &&
+    (task.run.stage === "waiting_approval" || task.approvals.length > 0)
+  ) {
+    stages.push("waiting_approval");
+  }
+  stages.push("integrating", "completed");
+  return stages;
+}
+
+function effectiveStage(task: ImplementationTask): VisibleImplementationStage {
+  if (task.run.stage !== "failed") return task.run.stage;
+  const progress = task.job?.progress ?? 0;
+  if (progress >= 90) return "integrating";
+  if (progress >= 70) return "repairing";
+  if (progress >= 60) return "validating";
+  if (progress >= 40) return "writing";
+  if (progress >= 5) return "preparing";
+  return "queued";
+}
+
+export function implementationStageIndex(
+  task?: ImplementationTask,
+  stages = visibleImplementationStages(task),
+): number {
+  if (!task) return 0;
+  const index = stages.indexOf(effectiveStage(task));
+  return index >= 0 ? index : 0;
 }

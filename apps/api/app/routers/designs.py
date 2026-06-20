@@ -70,6 +70,8 @@ async def generate_child_scope(
     db: Session = Depends(get_db),
 ) -> DesignScope:
     parent = get_scope_or_404(db, scope_id)
+    if parent.status == DesignStatus.implementing:
+        raise HTTPException(409, "当前层级正在实现，暂时不能新增子模块")
     project = db.get(Project, parent.project_id)
     if not project:
         raise HTTPException(404, "未找到项目")
@@ -98,12 +100,13 @@ async def generate_child_scope(
         if existing:
             return existing
         try:
-            if canonical_parent.id != parent.id and parent.status not in {
-                DesignStatus.approved,
-                DesignStatus.implemented,
-            }:
-                raise ValueError("请先确认父级设计，再生成下一层设计")
-            return await generate_scope(db, project, canonical_parent, canonical_node)
+            return await generate_scope(
+                db,
+                project,
+                canonical_parent,
+                canonical_node,
+                allow_unapproved_parent=True,
+            )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -128,7 +131,12 @@ def save_scope(
     db: Session = Depends(get_db),
 ) -> ScopeGraph:
     scope = get_scope_or_404(db, scope_id)
-    update_scope(db, scope, payload)
+    if scope.status == DesignStatus.implementing:
+        raise HTTPException(409, "当前层级正在实现，暂时不能修改设计")
+    try:
+        update_scope(db, scope, payload)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return read_scope(scope.id, db)
 
 
@@ -147,7 +155,7 @@ async def approve(
             create_expansion(
                 db,
                 approved,
-                auto_approve_descendants=approved.depth > 0,
+                auto_approve_descendants=True,
             )
         return approved
     except ValueError as exc:
@@ -161,6 +169,8 @@ async def redesign(
     db: Session = Depends(get_db),
 ) -> ArchitecturePayload:
     scope = get_scope_or_404(db, scope_id)
+    if scope.status == DesignStatus.implementing:
+        raise HTTPException(409, "当前层级正在实现，暂时不能修改设计")
     project = db.get(Project, scope.project_id)
     if not project:
         raise HTTPException(404, "未找到项目")

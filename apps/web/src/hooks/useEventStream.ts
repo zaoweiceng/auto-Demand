@@ -59,6 +59,30 @@ export function useEventStream() {
         void queryClient.invalidateQueries({ queryKey: ["expansions"] });
         void queryClient.invalidateQueries({ queryKey: ["scopes"] });
       }
+      if (event.type === "implementation.workbench.updated") {
+        void queryClient.invalidateQueries({
+          queryKey: ["implementationWorkbench", event.project_id],
+        });
+      }
+      if (event.type === "project-actions.updated") {
+        void queryClient.invalidateQueries({
+          queryKey: ["projectActions", event.project_id],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["projectActionCatalog", event.project_id],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["jobs", event.project_id],
+        });
+      }
+      if (event.type === "repository.analysis.updated") {
+        void queryClient.invalidateQueries({ queryKey: ["repositoryAnalysis"] });
+        void queryClient.invalidateQueries({ queryKey: ["projects"] });
+        void queryClient.invalidateQueries({ queryKey: ["scopes"] });
+        void queryClient.invalidateQueries({ queryKey: ["graph"] });
+        void queryClient.invalidateQueries({ queryKey: ["technology"] });
+        void queryClient.invalidateQueries({ queryKey: ["shared"] });
+      }
     };
     return () => socket.close();
   }, [queryClient, upsertJob]);

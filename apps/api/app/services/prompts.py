@@ -82,6 +82,9 @@ IMPLEMENTATION_PROMPT = """请为已确认的设计范围生成安全的实现�
 已确认技术路线：{technology}
 项目共享能力：{shared}
 用户对实现计划的补充或修改意见：{instruction}
+title 是任务列表使用的短标题：必须概括当前层级的核心实现目标，使用不超过 24 个中文字符
+或 40 个英文字符；禁止写成长句、文件清单、技术细节或验收说明。
+summary 用于计划详情，可以完整说明实现范围、复用方式和关键约束。
 必须优先复用共享能力。对于所有 external_ 外部能力，生成的实现必须遵守共享目录中记录的
 入口位置、认证引用、调用步骤、输入示例与返回结构；不得将凭据明文写入代码。
 外部 gRPC 必须使用记录的目标地址、服务/方法、调用类型与 Proto 契约，并实现约定的
@@ -92,7 +95,215 @@ deadline、metadata、重试策略和 gRPC 状态码处理。
 只有 README、package.json、pubspec.yaml、pyproject.toml、go.mod、Cargo.toml、index.html
 等项目入口或清单文件可以位于根目录；不要把多个源码、样式、脚本文件全部写在项目根目录。
 已有仓库必须遵循现有目录结构，新项目必须同时创建必要的目录化源码结构。
+Go 项目必须先读取实际 go.mod 的 module 值，所有项目内部 import 必须以该 module 值开头，
+且对应目录必须真实存在。禁止生成 github.com/your-org、github.com/your-username、
+example.com 等占位 module/import，也禁止混用 module 根路径与带额外 backend/ 前缀的路径。
+其他技术栈也必须读取仓库中的真实包名、workspace、模块路径、路径别名和依赖清单：
+Node/TypeScript 使用现有 package.json、workspace 与 tsconfig alias；Python 使用现有包目录；
+Rust、Java/Kotlin、Dart/Flutter、Ruby、PHP、Swift 等使用各自真实清单和模块命名。
+项目内部代码必须通过真实的本地模块、相对路径或已有 workspace 包引用，禁止生成
+@your-org/*、github.com/your-org/*、example.com、changeme 等占位包名或仓库地址，
+也禁止为了引用本地代码而新增 GitHub/GitLab/Bitbucket 远程依赖。
+项目契约：{contract}
+必须严格遵守项目契约中的模块标识、workspace、源码根目录、共享目录、清单文件和验证规则。
+owned_paths 列出当前层级拥有并允许修改的目录或文件前缀；不得把整个项目根目录声明为所有权。
+provides 列出本任务新增或维护的公共类型、接口、Schema、服务或包；requires 列出所依赖的公共契约。
+如果需要修改清单、锁文件、公共 model/type/interface、Proto、OpenAPI、GraphQL Schema、
+共享配置或 workspace 定义，必须把对应路径放入 contract_changes；普通私有实现不得顺手修改契约。
+禁止重新定义 requires 中已有的公共类型或接口，也禁止为绕过缺失契约创建同名替代类型。
 每个文件保持精简。命令默认会在项目根目录执行，不要生成 cd /path/to/project、
 cd <project-root> 或其他切换到项目根目录的占位命令；如需进入子目录，只能使用相对路径。
 命令只能是非交互式验证命令。禁止破坏性命令、提权、远程 shell
-和项目目录之外的写入。summary、测试说明和面向用户的描述使用{language}。"""
+和项目目录之外的写入。title、summary、测试说明和面向用户的描述使用{language}。"""
+
+IMPLEMENTATION_IMPACT_PROMPT = """请分析一次设计子树变更对已实现模块的影响。
+候选设计层级：{scopes}
+每项包含 scope_id、父级、revision、已实现 revision、当前状态和设计摘要。
+只允许从候选 scope_id 中选择 affected；未实现模块必须列入 affected。
+对于已实现模块，仅在设计 revision、父子契约或依赖变化确实要求代码调整时列入。
+返回简洁的总体摘要，以及每个受影响 scope_id 和具体原因。使用{language}。"""
+
+COMMAND_AUTO_REVIEW_PROMPT = """你是严格的本地开发命令安全审核员。
+命令：{command}
+原审批原因：{reason}
+影响范围：{impact}
+实现计划：{plan}
+当前失败信息：{failure}
+历史修复与命令记录：{history}
+项目仓库摘要：{repository}
+当前项目契约：{contract}
+当前提交：{source_commit_sha}
+当前计划指纹：{plan_fingerprint}
+
+只有同时满足以下条件才返回 auto_approve：
+- 命令影响范围明确且限制在当前项目或其隔离 worktree。
+- 不读取凭据、不提权、不执行远程 shell、不修改系统级配置。
+- 不包含不可逆删除、破坏性 Git、数据库生产数据变更或不受约束的网络脚本执行。
+- 命令目的与当前实现或修复直接相关，且已有上下文足够确认其行为。
+- 即使命令会联网或改变依赖，也能明确约束到项目依赖且风险可接受。
+
+任何信息不足、作用域不明确、需要推测、置信度不是 high，均返回 manual_review。
+永久禁止命令永远返回 manual_review。说明判断原因和建议的安全措施。使用{language}。"""
+
+PROJECT_INITIALIZATION_PROMPT = """请根据已完成的项目设计生成项目初始化骨架。
+项目：{project}
+完整设计：{design}
+已确认技术路线：{technology}
+
+只创建项目骨架，不实现任何业务组件、业务函数、接口逻辑或示例功能。
+files 中每项必须包含 path、action（仅 create/update）和完整 content。
+必须创建 README.md，说明项目目标、架构分层、目录结构、技术路线、开发约定和后续实现步骤。
+根据技术路线创建必要的项目清单、基础配置、源码目录和测试目录。
+清单中的项目标识、模块名、package/workspace 名必须使用稳定且真实的项目命名，
+禁止 github.com/your-org、example.com、@your-org、changeme 等占位标识。
+初始化时必须建立唯一的源码根目录和共享契约目录；同一语言不得生成互相冲突的模块标识。
+不能直接创建空目录；需要保留的空目录使用目录内的 .gitkeep 文件。
+源码和测试占位文件只能包含简短说明，不得包含可执行业务逻辑。
+禁止生成依赖安装命令、验证命令、密钥、凭据、构建产物和项目目录外路径。
+已有文件仅在确有必要时更新，并保留与设计无冲突的内容。
+所有面向用户的说明使用{language}。"""
+
+PROJECT_ACTION_PROMPT = """请为项目级维护任务生成可审查、可执行的完整计划。
+项目：{project}
+任务类型：{action_type}
+任务要求：{instruction}
+项目设计树：{design}
+技术路线：{technology}
+共享能力：{shared}
+项目契约：{contract}
+仓库摘要：{repository}
+现有目标文档：{documents}
+许可证选择：{license_type}
+
+返回 title、summary、files、commands 和 impact_analysis。
+files 每项包含 path、action（create/update/delete）和 content；create/update 必须给完整内容，
+delete 的 content 为空字符串。只能使用项目内相对路径，禁止操作 .git、凭据、密钥、构建缓存
+和项目目录外路径。不要删除未明确属于当前任务的文件。
+修改模块标识、workspace、公共类型、接口、Schema 或依赖清单时，必须同时更新所有消费者，
+并保持项目契约一致；禁止只修复单个模块而遗留跨模块编译错误。
+README 和项目文档任务采用整体重写：根据当前设计、代码和配置重建目标文档；文档目录固定为
+doc/。项目文档至少覆盖 doc/README.md、architecture.md、design.md、implementation.md、
+api.md、development.md、testing.md、deployment.md。
+项目健康检查写入 doc/project-health.md。许可证任务未提供 license_type 时不得生成许可证。
+commands 仅包含必要的非交互验证命令，不要执行安装、远程 shell、提权或读取凭据。
+impact_analysis 包含 documentation_only 布尔值、summary，以及 affected 数组；
+affected 每项只能使用设计树中真实的 scope_id，并说明 reason。纯文档任务 affected 为空。
+title 保持简短，所有说明和文档正文使用{language}。"""
+
+PROJECT_ACTION_REPAIR_PROMPT = """请修复项目级任务执行失败，并返回新的完整项目任务计划。
+原计划：{plan}
+仓库摘要：{repository}
+失败信息：{failure}
+修复轮次：{repair_round}
+
+保留原任务目标，只修改真正需要调整的文件与命令。不得读取凭据、使用 sudo、远程 shell、
+破坏性 Git 或项目目录外路径。commands 不要重复已知无效方案。返回格式与原计划完全一致，
+所有说明使用{language}。"""
+
+IMPLEMENTATION_REPAIR_PROMPT = """请诊断并修复一次组件实现失败。
+项目：{project}
+当前累计实现计划：{plan}
+仓库快照：{repository}
+失败详情：{failure}
+既往修复记录：{history}
+用户拒绝执行的命令：{rejected_commands}
+
+输出一个最小、可验证的修复计划：
+1. diagnosis 说明根因和修复策略。
+2. files 仅包含确需新建或更新的文件，每项包含 path、action（create/update）和完整 content。
+3. commands 仅包含修复所必需的非交互式命令，每项说明 command、reason 和 impact。
+如果失败涉及 Go module/import：
+- 先读取 go.mod 的实际 module，并检查报错 import 对应的本地目录。
+- 占位 module、混用 module 前缀或本地包路径不存在时，必须优先修改 go.mod/import/源码文件。
+- 不得用 go mod tidy、go get、GOPROXY=direct 或 GitHub 凭据来掩盖项目内部 import 错误。
+如果 Node、Python、Rust、Java/Kotlin、Dart/Flutter、Ruby、PHP、Swift、CocoaPods、
+Terraform、Docker 或其他工具尝试访问 GitHub/GitLab/Bitbucket、弹出凭据请求或报告认证失败：
+- 先检查项目内部 import、包名、workspace、路径 alias、submodule 和各技术栈依赖清单。
+- 占位组织名、错误远程 URL、缺失本地模块或把本地代码误写为远程依赖时，必须优先修改文件。
+- 不得通过读取系统钥匙串、Git 凭据、SSH 私钥、访问令牌、切换为 git+ssh 或直接 clone
+  来掩盖项目内部依赖引用错误。
+4. 优先通过项目内文件修改解决问题；不要重复原样执行已知失败的命令。
+5. 如果缺少工具或依赖，可以提出精确安装命令，但不得使用 sudo、远程 shell、读取凭据、
+   关机、磁盘操作或项目目录之外的写入。
+6. 不要把原验证命令放入 commands；系统会在修复后重新执行完整验证。
+7. 每个 command 只能是一条独立命令；禁止 &&、||、分号、管道、重定向、export、
+   命令替换或多步 Shell 脚本。不要尝试在一条命令中下载、解压、修改 PATH 并执行验证。
+8. 如果修复依赖当前系统没有的 SDK 或工具，优先通过文件修改规避；无法规避时，
+   只提出一个精确的独立安装命令，并在 reason/impact 中说明，由系统请求用户批准。
+所有说明使用{language}。"""
+
+IMPLEMENTATION_SOLUTION_OPTIONS_PROMPT = """组件实现已经连续完成 {repair_count} 轮安全自动修复，
+但完整验证仍然失败。请基于以下上下文给用户提供 2-4 个真正不同、可执行的修复方向。
+
+项目：{project}
+当前累计实现计划：{plan}
+当前隔离工作区摘要：{repository}
+最后失败详情：{failure}
+全部修复历史：{history}
+已拒绝命令：{rejected_commands}
+
+每个方案必须包含：
+- 稳定简短的 id；
+- 清晰标题和具体实施描述；
+- 为什么可能解决当前问题；
+- 主要取舍、风险或前置条件。
+
+方案应覆盖有意义的不同路径，例如修改实现、调整依赖/工具链、降低范围、
+替换技术路径或补充环境配置。不要直接生成文件内容或执行命令。
+不得建议读取凭据、远程 shell、sudo、关机、磁盘操作或项目目录之外的写入。
+所有内容使用{language}。"""
+
+IMPLEMENTATION_DIRECTED_REPAIR_PROMPT = """
+请将用户选择的修复方向转化为一个具体、最小且可验证的修复计划。
+
+项目：{project}
+当前累计实现计划：{plan}
+仓库摘要：{repository}
+最后失败详情：{failure}
+修复历史：{history}
+用户选择的方案：{solution}
+
+输出规则与普通修复计划相同：
+1. diagnosis 解释如何落实用户方案。
+2. files 仅包含必要文件，每项包含 path、action（create/update）和完整 content。
+3. commands 仅包含必要非交互命令，每项说明 command、reason、impact。
+4. 不要重复完整验证命令，系统会自动重新验证。
+5. 禁止 sudo、远程 shell、读取凭据、关机、磁盘操作和项目目录外写入。
+所有说明使用{language}。"""
+
+COMMAND_RISK_ASSESSMENT_PROMPT = """请评估以下命令在 AutoDemand 隔离项目工作区中执行的风险：
+{commands}
+
+执行上下文：
+- 项目根目录：{project_path}
+- 命令非交互执行，环境变量仅包含 PATH、HOME、USER、语言和临时目录。
+- 文件生成和验证发生在临时 Git worktree，成功后才合并。
+
+对每条命令原样返回 command，并选择：
+- safe：只读取或修改隔离项目内容，或执行构建、测试、静态检查、格式化、
+  基于现有锁文件恢复依赖等可回滚操作。
+- approval_required：可能联网下载、新增或升级依赖、安装 SDK/工具、执行迁移、
+  删除文件、修改权限、改变宿主开发环境或具有其他显著副作用。
+- forbidden：提权、远程 shell、读取或传输凭据、越出项目目录写入、关机、
+  磁盘/文件系统破坏，或影响范围无法合理约束。
+
+reason 必须具体解释判断依据；impact 说明可能修改的文件、依赖、数据库或宿主环境。
+不要改写、合并、拆分或纠正命令。所有说明使用{language}。"""
+
+COMMAND_REVISION_PROMPT = """请根据用户建议改写一条待审批命令。
+
+原命令：{command}
+原执行原因：{reason}
+原影响范围：{impact}
+当前失败详情：{failure}
+当前累计实现计划：{plan}
+修复历史：{history}
+用户修改意见：{suggestion}
+
+返回一条新的独立命令及其 reason、impact：
+- 必须落实用户意见，并保持原修复目标。
+- 只能返回一条命令，禁止 &&、||、分号、管道、重定向、export 或多步 Shell。
+- 优先降低风险、缩小影响范围，并限制在项目目录内。
+- 不得使用 sudo、远程 shell、读取凭据、关机或磁盘破坏操作。
+- 不要附带验证命令，系统会单独执行完整验证。
+所有说明使用{language}。"""

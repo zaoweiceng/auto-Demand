@@ -5,9 +5,15 @@ import type {
   DesignScope,
   DesignExpansion,
   ImplementationRun,
+  ImplementationBatch,
+  ImplementationTask,
   Job,
   Project,
+  ProjectActionCatalogItem,
+  ProjectActionRun,
+  ProjectInitializationRun,
   Provider,
+  RepositoryAnalysis,
   ScopeGraph,
   RuntimeSession,
   SharedResource,
@@ -28,27 +34,45 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      "Accept-Language": i18n.language || "zh-CN",
-      ...options?.headers,
-    },
-  });
-  if (!response.ok) {
-    let message = response.statusText;
-    try {
-      const body = await response.json();
-      message = body.detail ?? message;
-    } catch {
-      // Keep the HTTP status text when the response is not JSON.
+async function request<T>(
+  path: string,
+  options?: RequestInit,
+  timeoutMs?: number,
+): Promise<T> {
+  const controller = timeoutMs ? new AbortController() : undefined;
+  const timer = controller
+    ? window.setTimeout(() => controller.abort(), timeoutMs)
+    : undefined;
+  try {
+    const response = await fetch(`${API}${path}`, {
+      ...options,
+      signal: controller?.signal ?? options?.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "Accept-Language": i18n.language || "zh-CN",
+        ...options?.headers,
+      },
+    });
+    if (!response.ok) {
+      let message = response.statusText;
+      try {
+        const body = await response.json();
+        message = body.detail ?? message;
+      } catch {
+        // Keep the HTTP status text when the response is not JSON.
+      }
+      throw new ApiError(message, response.status);
     }
-    throw new ApiError(message, response.status);
+    if (response.status === 204) return undefined as T;
+    return response.json() as Promise<T>;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new ApiError("请求超时，请检查服务状态后重试", 408);
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
   }
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
 }
 
 export const api = {
@@ -90,6 +114,71 @@ export const api = {
     }),
   deleteProject: (projectId: string) =>
     request<void>(`/projects/${projectId}`, { method: "DELETE" }),
+  projectInitialization: (projectId: string) =>
+    request<ProjectInitializationRun>(
+      `/projects/${projectId}/initialization`,
+    ),
+  initializeProject: (projectId: string) =>
+    request<ProjectInitializationRun>(
+      `/projects/${projectId}/initialize`,
+      { method: "POST" },
+    ),
+  projectActionCatalog: (projectId: string) =>
+    request<ProjectActionCatalogItem[]>(
+      `/projects/${projectId}/actions/catalog`,
+    ),
+  projectActions: (projectId: string) =>
+    request<ProjectActionRun[]>(`/projects/${projectId}/project-actions`),
+  previewProjectAction: (
+    projectId: string,
+    payload: {
+      action_type: string;
+      instruction?: string;
+      license_type?: string;
+    },
+  ) =>
+    request<ProjectActionRun>(`/projects/${projectId}/actions/preview`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  regenerateProjectAction: (
+    runId: string,
+    payload: { instruction?: string; excluded_files?: string[] },
+  ) =>
+    request<ProjectActionRun>(`/project-actions/${runId}/regenerate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  approveProjectAction: (
+    runId: string,
+    payload: { excluded_files: string[]; auto_command_review: boolean },
+  ) =>
+    request<ProjectActionRun>(`/project-actions/${runId}/approve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  retryProjectAction: (runId: string) =>
+    request<ProjectActionRun>(`/project-actions/${runId}/retry`, {
+      method: "POST",
+    }),
+  approveProjectActionCommand: (approvalId: string) =>
+    request<ProjectActionRun>(
+      `/project-action-command-approvals/${approvalId}/approve`,
+      { method: "POST" },
+    ),
+  rejectProjectActionCommand: (approvalId: string) =>
+    request<ProjectActionRun>(
+      `/project-action-command-approvals/${approvalId}/reject`,
+      { method: "POST" },
+    ),
+  reviseProjectActionCommand: (approvalId: string, suggestion: string) =>
+    request<ProjectActionRun>(
+      `/project-action-command-approvals/${approvalId}/revise`,
+      {
+        method: "POST",
+        body: JSON.stringify({ suggestion }),
+      },
+    ),
   intake: (projectId: string) =>
     request<Job>(`/projects/${projectId}/intake`, { method: "POST" }),
   latestIntake: (projectId: string) =>
@@ -138,19 +227,44 @@ export const api = {
       `/scopes/${scopeId}/revisions/${revisionId}/restore`,
       { method: "POST" },
     ),
-  previewImplementation: (scope_id: string, instruction = "") =>
-    request<ImplementationRun>("/implementations/preview", {
-      method: "POST",
-      body: JSON.stringify({ scope_id, instruction }),
-    }),
-  approveImplementation: (run_id: string) =>
-    request<ImplementationRun>("/implementations/approve", {
-      method: "POST",
-      body: JSON.stringify({ run_id }),
-    }),
+  previewImplementationBatch: (scopeId: string, instruction = "") =>
+    request<ImplementationBatch>(
+      `/scopes/${scopeId}/implementation-batches/preview`,
+      {
+        method: "POST",
+        body: JSON.stringify({ instruction }),
+      },
+    ),
+  scopeImplementationBatch: (scopeId: string) =>
+    request<ImplementationBatch | null>(
+      `/scopes/${scopeId}/implementation-batch`,
+    ),
+  implementationBatch: (batchId: string) =>
+    request<ImplementationBatch>(`/implementation-batches/${batchId}`),
+  approveImplementationBatch: (batchId: string) =>
+    request<ImplementationBatch>(
+      `/implementation-batches/${batchId}/approve`,
+      { method: "POST" },
+    ),
+  regenerateImplementationBatchScope: (
+    batchId: string,
+    scopeId: string,
+    instruction = "",
+  ) =>
+    request<ImplementationBatch>(
+      `/implementation-batches/${batchId}/scopes/${scopeId}/regenerate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ instruction }),
+      },
+    ),
   implementationQueue: (projectId?: string) =>
     request<ImplementationRun[]>(
       `/implementations/queue${projectId ? `?project_id=${projectId}` : ""}`,
+    ),
+  implementationWorkbench: (projectId: string) =>
+    request<ImplementationTask[]>(
+      `/projects/${projectId}/implementation-workbench`,
     ),
   updateImplementationQueueItem: (
     runId: string,
@@ -160,10 +274,18 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  updateImplementationAutoReview: (runId: string, enabled: boolean) =>
+    request<ImplementationTask>(
+      `/implementations/${runId}/auto-command-review`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      },
+    ),
   retryImplementation: (runId: string) =>
     request<ImplementationRun>(`/implementations/${runId}/retry`, {
       method: "POST",
-    }),
+    }, 15_000),
   completeImplementation: (runId: string) =>
     request<ImplementationRun>(`/implementations/${runId}/complete`, {
       method: "POST",
@@ -176,10 +298,39 @@ export const api = {
     request<ImplementationRun>(`/jobs/${jobId}/retry-implementation`, {
       method: "POST",
     }),
-  confirmImplementationCommand: (jobId: string) =>
-    request<ImplementationRun>(`/jobs/${jobId}/confirm-implementation-command`, {
-      method: "POST",
-    }),
+  approveImplementationCommand: (approvalId: string) =>
+    request<ImplementationTask>(
+      `/implementation-command-approvals/${approvalId}/approve`,
+      {
+        method: "POST",
+      },
+    ),
+  rejectImplementationCommand: (approvalId: string) =>
+    request<ImplementationTask>(
+      `/implementation-command-approvals/${approvalId}/reject`,
+      {
+        method: "POST",
+      },
+    ),
+  reviseImplementationCommand: (approvalId: string, suggestion: string) =>
+    request<ImplementationTask>(
+      `/implementation-command-approvals/${approvalId}/revise`,
+      {
+        method: "POST",
+        body: JSON.stringify({ suggestion }),
+      },
+    ),
+  selectImplementationRepairSolution: (
+    runId: string,
+    payload: { option_id?: string; custom_solution?: string },
+  ) =>
+    request<ImplementationTask>(
+      `/implementations/${runId}/select-repair-solution`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
   jobs: (projectId?: string) =>
     request<Job[]>(`/jobs${projectId ? `?project_id=${projectId}` : ""}`),
   technology: (projectId: string) =>
@@ -225,6 +376,23 @@ export const api = {
     request<DesignExpansion>(`/expansions/${runId}/retry`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  repositoryAnalysis: (projectId: string) =>
+    request<RepositoryAnalysis | null>(
+      `/projects/${projectId}/repository-analysis`,
+    ),
+  startRepositoryAnalysis: (projectId: string) =>
+    request<RepositoryAnalysis>(`/projects/${projectId}/repository-analysis`, {
+      method: "POST",
+    }),
+  retryRepositoryAnalysis: (runId: string, branch_ids: string[] = []) =>
+    request<RepositoryAnalysis>(`/repository-analyses/${runId}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ branch_ids }),
+    }),
+  resumeRepositoryAnalysis: (runId: string) =>
+    request<RepositoryAnalysis>(`/repository-analyses/${runId}/resume`, {
+      method: "POST",
     }),
   startupConfigs: (projectId: string) =>
     request<StartupConfig[]>(`/projects/${projectId}/startup-configs`),

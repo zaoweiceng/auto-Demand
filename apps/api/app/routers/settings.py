@@ -14,6 +14,10 @@ from app.schemas import (
     SettingsUpdate,
 )
 from app.secrets import delete_api_key, get_api_key, keyring_available, store_api_key
+from app.services.repository_analysis import (
+    launch_repository_analysis,
+    resume_waiting_analyses,
+)
 
 router = APIRouter(tags=["settings"])
 
@@ -62,7 +66,7 @@ def list_providers(db: Session = Depends(get_db)) -> list[ProviderRead]:
 
 
 @router.post("/providers", response_model=ProviderRead)
-def create_provider(payload: ProviderWrite, db: Session = Depends(get_db)) -> ProviderRead:
+async def create_provider(payload: ProviderWrite, db: Session = Depends(get_db)) -> ProviderRead:
     db.query(ProviderConfig).update({ProviderConfig.is_active: False})
     provider = ProviderConfig(
         name=payload.name,
@@ -76,11 +80,13 @@ def create_provider(payload: ProviderWrite, db: Session = Depends(get_db)) -> Pr
         provider.secret_ref = store_api_key(provider.id, payload.api_key)
     db.commit()
     db.refresh(provider)
+    for run_id in resume_waiting_analyses(db):
+        launch_repository_analysis(run_id)
     return provider_read(provider)
 
 
 @router.put("/providers/{provider_id}", response_model=ProviderRead)
-def update_provider(
+async def update_provider(
     provider_id: str,
     payload: ProviderWrite,
     db: Session = Depends(get_db),
@@ -100,6 +106,8 @@ def update_provider(
         provider.secret_ref = store_api_key(provider.id, payload.api_key)
     db.commit()
     db.refresh(provider)
+    for run_id in resume_waiting_analyses(db):
+        launch_repository_analysis(run_id)
     return provider_read(provider)
 
 

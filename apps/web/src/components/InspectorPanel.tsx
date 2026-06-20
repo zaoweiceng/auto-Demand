@@ -22,6 +22,7 @@ import {
   Space,
   Spin,
   Tag,
+  Tooltip,
   Typography,
 } from "antd";
 import { useEffect, useState } from "react";
@@ -31,16 +32,16 @@ import {
   architectureLayerLabels,
   architectureRoleLabels,
   designStatusLabels,
-  localizeFileAction,
   localizeRevisionReason,
 } from "../localization";
 import { recordOperation } from "../operationLog";
 import { useWorkspaceStore } from "../store";
 import type {
   DesignScope,
-  ImplementationRun,
+  ImplementationBatch,
   NodeKind,
   Project,
+  RepositoryAnalysis,
 } from "../types";
 import {
   getArchitectureLayer,
@@ -61,9 +62,18 @@ const nodeKinds: Array<{ value: NodeKind; label: string }> = [
   { value: "type", label: "类型声明" },
 ];
 
+const implementationStatusLabels: Record<string, string> = {
+  not_started: "尚未实现",
+  up_to_date: "实现已同步",
+  changes_pending: "存在待实现变更",
+  running: "正在实现",
+  failed: "实现失败",
+};
+
 interface Props {
   project?: Project;
   scope?: DesignScope;
+  repositoryAnalysis?: RepositoryAnalysis;
   hasProvider: boolean;
   onImplementationStarted?: () => void;
   onSettings: () => void;
@@ -72,6 +82,7 @@ interface Props {
 export function InspectorPanel({
   project,
   scope,
+  repositoryAnalysis,
   hasProvider,
   onImplementationStarted,
   onSettings,
@@ -84,11 +95,31 @@ export function InspectorPanel({
   const setPreview = useWorkspaceStore((state) => state.setRedesignPreview);
   const setScope = useWorkspaceStore((state) => state.setScope);
   const [instruction, setInstruction] = useState("");
-  const [implementation, setImplementation] = useState<ImplementationRun>();
   const [implementationModalOpen, setImplementationModalOpen] = useState(false);
   const [implementationInstruction, setImplementationInstruction] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [retryExpansionDepth, setRetryExpansionDepth] = useState(32);
+  const analysisLocked = Boolean(
+    project?.kind === "existing" &&
+      repositoryAnalysis &&
+      repositoryAnalysis.status !== "completed",
+  );
+  const retryRepositoryAnalysis = useMutation({
+    mutationFn: () =>
+      api.retryRepositoryAnalysis(
+        repositoryAnalysis!.id,
+        repositoryAnalysis!.failed_branches
+          .map((branch) => branch.branch_id)
+          .filter((value): value is string => Boolean(value)),
+      ),
+    onSuccess: () => {
+      message.success("仓库解析已重新启动");
+      void queryClient.invalidateQueries({
+        queryKey: ["repositoryAnalysis", project?.id],
+      });
+    },
+    onError: (error) => message.error(error.message),
+  });
 
   const intakeQuery = useQuery({
     queryKey: ["intake", project?.id],
@@ -100,6 +131,13 @@ export function InspectorPanel({
     queryFn: () => api.revisions(scope!.id),
     enabled: Boolean(scope && historyOpen),
   });
+  const implementationBatchQuery = useQuery({
+    queryKey: ["implementationBatch", scope?.id],
+    queryFn: () => api.scopeImplementationBatch(scope!.id),
+    enabled: Boolean(scope),
+    refetchInterval: 5_000,
+  });
+  const implementationBatch = implementationBatchQuery.data ?? undefined;
   const graphQuery = useQuery({
     queryKey: ["graph", scope?.id],
     queryFn: () => api.graph(scope!.id),
@@ -262,56 +300,69 @@ export function InspectorPanel({
       });
     },
   });
-  const implementationMutation = useMutation<ImplementationRun, Error, string>({
-    mutationFn: (requestedInstruction = "") =>
-      api.previewImplementation(scope!.id, requestedInstruction),
-    onSuccess: (run) => {
-      setImplementation(run);
+  useEffect(() => {
+    setImplementationModalOpen(false);
+    setImplementationInstruction("");
+  }, [scope?.id]);
+  const implementationBatchMutation = useMutation<
+    ImplementationBatch,
+    Error,
+    { scopeId: string; instruction: string }
+  >({
+    mutationFn: ({ scopeId, instruction: requestedInstruction }) =>
+      api.previewImplementationBatch(scopeId, requestedInstruction),
+    onSuccess: (batch) => {
+      queryClient.setQueryData(
+        ["implementationBatch", batch.root_scope_id],
+        batch,
+      );
       setImplementationModalOpen(true);
       setImplementationInstruction("");
-      message.success("组件实现计划已生成");
-      recordOperation({
-        projectId: project?.id,
-        message: "组件实现计划已生成",
-        result: { scope_id: scope?.id, run_id: run.id },
-      });
+      message.success(`已生成 ${batch.tasks.length} 个递归实现计划`);
     },
-    onError: (error) => {
-      message.error(error.message);
-      recordOperation({
-        projectId: project?.id,
-        status: "failed",
-        message: "生成组件实现计划失败",
-        error: error.message,
-        result: { scope_id: scope?.id },
-      });
-    },
+    onError: (error) => message.error(error.message),
   });
-  const approveImplementation = useMutation({
-    mutationFn: () => api.approveImplementation(implementation!.id),
-    onSuccess: (run) => {
-      message.success("实现任务已启动");
-      setImplementation(run);
+  const approveImplementationBatch = useMutation({
+    mutationFn: () => api.approveImplementationBatch(implementationBatch!.id),
+    onSuccess: (batch) => {
+      queryClient.setQueryData(
+        ["implementationBatch", batch.root_scope_id],
+        batch,
+      );
       setImplementationModalOpen(false);
       onImplementationStarted?.();
       void queryClient.invalidateQueries({ queryKey: ["jobs", project?.id] });
-      recordOperation({
-        projectId: project?.id,
-        message: "组件实现任务已批准启动",
-        result: { scope_id: scope?.id, run_id: run.id },
+      void queryClient.invalidateQueries({
+        queryKey: ["implementationWorkbench", project?.id],
       });
+      message.success("递归实现批次已提交执行队列");
     },
-    onError: (error) => {
-      message.error(error.message);
-      recordOperation({
-        projectId: project?.id,
-        status: "failed",
-        message: "批准组件实现失败",
-        error: error.message,
-        result: { scope_id: scope?.id },
-      });
-    },
+    onError: (error) => message.error(error.message),
   });
+  const regenerateBatchScope = useMutation({
+    mutationFn: (scopeId: string) =>
+      api.regenerateImplementationBatchScope(
+        implementationBatch!.id,
+        scopeId,
+        implementationInstruction,
+      ),
+    onSuccess: (batch) => {
+      queryClient.setQueryData(
+        ["implementationBatch", batch.root_scope_id],
+        batch,
+      );
+      setImplementationInstruction("");
+      message.success("该层级的实现计划已重新生成");
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const generateImplementation = (requestedInstruction = "") => {
+    if (!scope) return;
+    implementationBatchMutation.mutate({
+      scopeId: scope.id,
+      instruction: requestedInstruction,
+    });
+  };
   const restoreMutation = useMutation({
     mutationFn: (revisionId: string) =>
       api.restoreRevision(scope!.id, revisionId),
@@ -339,7 +390,15 @@ export function InspectorPanel({
     },
   });
   const isRootScope = scope?.depth === 0;
-  const implementationSubmitted = Boolean(implementation?.job_id);
+  const batchDraft = implementationBatch?.status === "draft";
+  const batchSubmitted = Boolean(
+    implementationBatch &&
+      ["queued", "running", "blocked"].includes(implementationBatch.status),
+  );
+  const effectiveImplementationStatus =
+    scope?.status === "implemented"
+      ? "up_to_date"
+      : scope?.implementation_status || "not_started";
   const layerOptions = (graphQuery.data?.nodes ?? [])
     .filter((node) => isArchitectureLayerNode(node))
     .map((node) => ({ value: node.node_key, label: node.label }));
@@ -369,7 +428,11 @@ export function InspectorPanel({
     );
   }
 
-  if (!hasProvider && !scope) {
+  if (
+    !hasProvider &&
+    !scope &&
+    !(project.kind === "existing" && repositoryAnalysis)
+  ) {
     return (
       <aside className="inspector">
         <div className="inspector-title">开始之前</div>
@@ -385,6 +448,47 @@ export function InspectorPanel({
   }
 
   if (!scope) {
+    if (project.kind === "existing" && repositoryAnalysis) {
+      return (
+        <aside className="inspector">
+          <div className="inspector-title">仓库解析</div>
+          <Alert
+            type={
+              repositoryAnalysis.status === "failed" ||
+              repositoryAnalysis.status === "interrupted"
+                ? "warning"
+                : "info"
+            }
+            showIcon
+            message={repositoryAnalysis.message}
+            description={
+              <>
+                <p>
+                  进度 {repositoryAnalysis.progress}% · 已处理{" "}
+                  {repositoryAnalysis.processed_files}/{repositoryAnalysis.total_files}{" "}
+                  个文件 · 识别 {repositoryAnalysis.discovered_nodes} 个结构节点
+                </p>
+                {repositoryAnalysis.status === "waiting_for_model" && (
+                  <Button type="primary" onClick={onSettings}>
+                    配置大模型并继续
+                  </Button>
+                )}
+                {(repositoryAnalysis.status === "failed" ||
+                  repositoryAnalysis.status === "interrupted") && (
+                  <Button
+                    type="primary"
+                    loading={retryRepositoryAnalysis.isPending}
+                    onClick={() => retryRepositoryAnalysis.mutate()}
+                  >
+                    重试仓库解析
+                  </Button>
+                )}
+              </>
+            }
+          />
+        </aside>
+      );
+    }
     const hasIntake = Boolean(intakeQuery.data?.brief);
     return (
       <aside className="inspector">
@@ -430,8 +534,60 @@ export function InspectorPanel({
     <aside className="inspector">
       <div className="inspector-title">
         属性与助手
-        <Tag>{designStatusLabels[scope.status]}</Tag>
+        <Space size={4}>
+          <Tag>{designStatusLabels[scope.status]}</Tag>
+          <Tag color={effectiveImplementationStatus === "changes_pending" ? "orange" : undefined}>
+            {implementationStatusLabels[effectiveImplementationStatus]}
+          </Tag>
+        </Space>
       </div>
+      {analysisLocked && repositoryAnalysis && (
+        <Alert
+          className="form-alert"
+          type={
+            repositoryAnalysis.status === "failed" ||
+            repositoryAnalysis.status === "interrupted"
+              ? "warning"
+              : "info"
+          }
+          showIcon
+          message={repositoryAnalysis.message}
+          description={
+            <Space direction="vertical" size={6}>
+              <span>
+                进度 {repositoryAnalysis.progress}% · 已处理{" "}
+                {repositoryAnalysis.processed_files}/{repositoryAnalysis.total_files}{" "}
+                个文件 · 当前结构只读
+              </span>
+              {repositoryAnalysis.status === "waiting_for_model" && (
+                <Button size="small" type="primary" onClick={onSettings}>
+                  配置大模型并继续
+                </Button>
+              )}
+              {(repositoryAnalysis.status === "failed" ||
+                repositoryAnalysis.status === "interrupted") && (
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={retryRepositoryAnalysis.isPending}
+                  onClick={() => retryRepositoryAnalysis.mutate()}
+                >
+                  重试解析
+                </Button>
+              )}
+            </Space>
+          }
+        />
+      )}
+      {project.kind === "existing" &&
+        repositoryAnalysis?.status === "completed" && (
+          <Alert
+            className="form-alert"
+            type="success"
+            showIcon
+            message="仓库解析完成，全部结构已确认"
+          />
+        )}
       {!hasProvider && (
         <Alert
           type="warning"
@@ -603,62 +759,44 @@ export function InspectorPanel({
       </section>
 
       <div className="inspector-actions">
-        {implementationMutation.isPending && (
+        {implementationBatchMutation.isPending && (
           <Alert
             type="info"
             showIcon
-            message="正在生成组件实现计划"
-            description="模型正在分析设计和仓库结构，完成后会打开实现计划预览。"
+            message="正在生成递归实现批次"
+            description="模型正在分析设计变更和子树依赖，并为各层级生成独立实现计划。"
           />
         )}
-        {implementation && !implementationMutation.isPending && (
+        {implementationBatch && !implementationBatchMutation.isPending && (
           <div className="implementation-staged">
             <div>
               <strong>
-                {implementationSubmitted
-                  ? implementation.status === "running"
-                    ? "实现中"
-                    : "已提交执行队列"
-                  : "已暂存实现计划"}
+                {implementationBatch.status === "draft"
+                  ? "已暂存递归实现批次"
+                  : implementationBatch.status === "completed"
+                    ? "递归实现已完成"
+                    : implementationBatch.status === "blocked"
+                      ? "递归实现部分受阻"
+                      : "递归实现已提交"}
               </strong>
-              <span>
-                {implementation.plan.files.length} 个文件 · {implementation.plan.commands.length} 条命令
-              </span>
+              <span>{implementationBatch.tasks.length} 个层级任务</span>
             </div>
-            <Typography.Paragraph>{implementation.summary}</Typography.Paragraph>
-            <Input.TextArea
-              rows={3}
-              value={implementationInstruction}
-              disabled={implementationSubmitted}
-              onChange={(event) => setImplementationInstruction(event.target.value)}
-              placeholder={
-                implementationSubmitted
-                  ? "实现任务已提交执行队列，可在底部队列面板调整优先级或重试。"
-                  : "输入修改意见后点击“修改实现”重新生成计划"
-              }
-            />
+            <Typography.Paragraph>
+              {implementationBatch.impact_analysis.summary || "递归实现当前设计子树"}
+            </Typography.Paragraph>
             <Space wrap>
               <Button size="small" onClick={() => setImplementationModalOpen(true)}>
-                查看计划
+                查看任务树
               </Button>
-              {!implementationSubmitted && (
-                <>
-                  <Button
-                    size="small"
-                    loading={implementationMutation.isPending}
-                    onClick={() => implementationMutation.mutate(implementationInstruction)}
-                  >
-                    修改实现
-                  </Button>
-                  <Button
-                    size="small"
-                    type="primary"
-                    loading={approveImplementation.isPending}
-                    onClick={() => approveImplementation.mutate()}
-                  >
-                    确认实现
-                  </Button>
-                </>
+              {batchDraft && (
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={approveImplementationBatch.isPending}
+                  onClick={() => approveImplementationBatch.mutate()}
+                >
+                  确认整批实现
+                </Button>
               )}
             </Space>
           </div>
@@ -674,7 +812,12 @@ export function InspectorPanel({
           block
           icon={<CheckOutlined />}
           loading={approveMutation.isPending}
-          disabled={scope.status === "approved" || scope.status === "implemented"}
+          disabled={
+            analysisLocked ||
+            scope.status === "implementing" ||
+            scope.status === "approved" ||
+            scope.status === "implemented"
+          }
           onClick={() =>
             modal.confirm({
               title: "确认当前设计？",
@@ -692,15 +835,23 @@ export function InspectorPanel({
           block
           type="primary"
           icon={<CodeOutlined />}
-          loading={implementationMutation.isPending}
-          disabled={!hasProvider || scope.status !== "approved" || implementationSubmitted}
-          onClick={() => implementationMutation.mutate("")}
+          loading={implementationBatchMutation.isPending}
+          disabled={
+            analysisLocked ||
+            !hasProvider ||
+            !["approved", "implemented"].includes(scope.status) ||
+            scope.status === "implementing" ||
+            batchSubmitted
+          }
+          onClick={() => generateImplementation()}
         >
-          {implementationSubmitted
-            ? "已提交实现队列"
-            : implementationMutation.isPending
-              ? "正在生成实现计划"
-              : "预览组件实现"}
+          {batchSubmitted
+            ? "递归实现已提交"
+            : implementationBatchMutation.isPending
+              ? "正在生成递归实现计划"
+              : effectiveImplementationStatus === "changes_pending"
+                ? "预览增量递归实现"
+                : "预览递归实现"}
         </Button>
       </div>
 
@@ -752,58 +903,93 @@ export function InspectorPanel({
         onCancel={() => setImplementationModalOpen(false)}
         footer={[
           <Button key="discard" onClick={() => setImplementationModalOpen(false)}>
-            {implementationSubmitted ? "关闭" : "暂存实现"}
+            {batchDraft ? "暂存实现" : "关闭"}
           </Button>,
-          ...(!implementationSubmitted
+          ...(implementationBatch && batchDraft
             ? [
                 <Button
-                  key="modify"
-                  loading={implementationMutation.isPending}
-                  disabled={!implementation}
-                  onClick={() => implementationMutation.mutate(implementationInstruction)}
-                >
-                  修改实现
-                </Button>,
-                <Button
-                  key="approve"
+                  key="approve-batch"
                   type="primary"
-                  loading={approveImplementation.isPending}
-                  disabled={!implementation}
-                  onClick={() => approveImplementation.mutate()}
+                  loading={approveImplementationBatch.isPending}
+                  onClick={() => approveImplementationBatch.mutate()}
                 >
-                  确认实现
+                  确认整批实现
                 </Button>,
               ]
             : []),
         ]}
         width={700}
       >
-        {implementation && (
+        {implementationBatch ? (
           <div className="implementation-preview">
-            <Alert type="warning" showIcon message="批准后将写入目标项目，并在验证通过后提交 Git。" />
-            <Typography.Paragraph>{implementation.summary}</Typography.Paragraph>
-            <strong>修改意见</strong>
+            <Alert
+              type="warning"
+              showIcon
+              message="批准后将按子层到父层执行；独立分支可继续，受失败子级影响的父级会等待。"
+            />
+            <Typography.Paragraph>
+              {implementationBatch.impact_analysis.summary}
+            </Typography.Paragraph>
+            <strong>批次修改意见</strong>
             <Input.TextArea
               rows={3}
               value={implementationInstruction}
-              disabled={implementationSubmitted}
+              disabled={batchSubmitted}
               onChange={(event) => setImplementationInstruction(event.target.value)}
-              placeholder={
-                implementationSubmitted
-                  ? "实现任务已提交执行队列。"
-                  : "例如：不要使用 Jest，改成 Vitest；或增加依赖安装前置步骤"
-              }
+              placeholder="输入针对某个层级计划的修改意见，再点击该任务的重新生成"
             />
-            <strong>文件变更</strong>
-            {implementation.plan.files.map((file) => (
-              <div className="file-change" key={file.path}>
-                <Tag>{localizeFileAction(file.action)}</Tag>{file.path}
-              </div>
-            ))}
-            <strong>验证命令</strong>
-            <pre>{implementation.plan.commands.join("\n") || "无"}</pre>
+            <List
+              dataSource={implementationBatch.tasks}
+              renderItem={(task) => {
+                const taskScope = implementationBatch.design_snapshot.scopes?.find(
+                  (item) => item.scope_id === task.run.scope_id,
+                );
+                const reason = implementationBatch.impact_analysis.affected?.find(
+                  (item) => item.scope_id === task.run.scope_id,
+                )?.reason;
+                const dependencies = implementationBatch.dependencies.filter(
+                  (item) => item.implementation_id === task.run.id,
+                ).length;
+                return (
+                  <List.Item
+                    actions={
+                      batchDraft
+                        ? [
+                            <Button
+                              key="regenerate"
+                              size="small"
+                              loading={
+                                regenerateBatchScope.isPending &&
+                                regenerateBatchScope.variables === task.run.scope_id
+                              }
+                              onClick={() =>
+                                regenerateBatchScope.mutate(task.run.scope_id)
+                              }
+                            >
+                              重新生成
+                            </Button>,
+                          ]
+                        : undefined
+                    }
+                  >
+                    <List.Item.Meta
+                      title={
+                        <Tooltip title={task.run.plan.summary}>
+                          <span>{`${taskScope?.name || task.run.summary} · ${
+                            task.run.plan_type === "incremental" ? "增量" : "完整"
+                          }计划`}</span>
+                        </Tooltip>
+                      }
+                      description={`${reason || task.run.summary}；${
+                        task.run.plan.files.length
+                      } 个文件，${task.run.plan.commands.length} 条命令，依赖 ${dependencies} 个子任务`}
+                    />
+                  </List.Item>
+                );
+              }}
+            />
           </div>
-        )}
+        ) : null}
       </Modal>
     </aside>
   );
