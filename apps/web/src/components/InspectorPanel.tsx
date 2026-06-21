@@ -12,6 +12,7 @@ import {
   Alert,
   App,
   Button,
+  Collapse,
   Descriptions,
   Divider,
   Input,
@@ -32,7 +33,6 @@ import {
   architectureLayerLabels,
   architectureRoleLabels,
   designStatusLabels,
-  localizeRevisionReason,
 } from "../localization";
 import { recordOperation } from "../operationLog";
 import { useWorkspaceStore } from "../store";
@@ -127,9 +127,9 @@ export function InspectorPanel({
     enabled: Boolean(project),
   });
   const revisionsQuery = useQuery({
-    queryKey: ["revisions", scope?.id],
-    queryFn: () => api.revisions(scope!.id),
-    enabled: Boolean(scope && historyOpen),
+    queryKey: ["changeSets", project?.id],
+    queryFn: () => api.changeSets(project!.id),
+    enabled: Boolean(project && historyOpen),
   });
   const implementationBatchQuery = useQuery({
     queryKey: ["implementationBatch", scope?.id],
@@ -138,6 +138,14 @@ export function InspectorPanel({
     refetchInterval: 5_000,
   });
   const implementationBatch = implementationBatchQuery.data ?? undefined;
+  const planRevisionsQuery = useQuery({
+    queryKey: ["changeSetPlanRevisions", project?.current_change_set_id],
+    queryFn: () =>
+      api.changeSetPlanRevisions(project!.current_change_set_id!),
+    enabled: Boolean(
+      project?.current_change_set_id && implementationModalOpen,
+    ),
+  });
   const graphQuery = useQuery({
     queryKey: ["graph", scope?.id],
     queryFn: () => api.graph(scope!.id),
@@ -271,18 +279,24 @@ export function InspectorPanel({
     },
   });
   const applyPreviewMutation = useMutation({
-    mutationFn: () =>
-      api.saveGraph(scope!.id, {
+    mutationFn: async () => {
+      const changeSet = await api.previewChangeSet(project!.id, {
+        scope_id: scope!.id,
         nodes: preview!.nodes,
         edges: preview!.edges,
-        reason: `AI 重设计：${instruction}`,
-      }),
+        instruction,
+        source: "natural_language",
+      });
+      return api.applyChangeSet(changeSet.id);
+    },
     onSuccess: () => {
       setPreview(undefined);
       setInstruction("");
       void queryClient.invalidateQueries({ queryKey: ["graph", scope?.id] });
       void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
-      message.success("重设计已应用，受影响的子设计已标记过期");
+      void queryClient.invalidateQueries({ queryKey: ["changeSets", project?.id] });
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      message.success("重设计变更集已应用，受影响的子设计已标记过期");
       recordOperation({
         projectId: project?.id,
         message: "自然语言重设计已应用",
@@ -356,6 +370,20 @@ export function InspectorPanel({
     },
     onError: (error) => message.error(error.message),
   });
+  const checkoutPlanRevision = useMutation({
+    mutationFn: api.checkoutChangeSetPlan,
+    onSuccess: (batch) => {
+      queryClient.setQueryData(
+        ["implementationBatch", batch.root_scope_id],
+        batch,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: ["changeSetPlanRevisions", project?.current_change_set_id],
+      });
+      message.success("实现计划已切换；从该版本重新生成会形成新分支");
+    },
+    onError: (error) => message.error(error.message),
+  });
   const generateImplementation = (requestedInstruction = "") => {
     if (!scope) return;
     implementationBatchMutation.mutate({
@@ -364,14 +392,15 @@ export function InspectorPanel({
     });
   };
   const restoreMutation = useMutation({
-    mutationFn: (revisionId: string) =>
-      api.restoreRevision(scope!.id, revisionId),
+    mutationFn: (changeSetId: string) =>
+      api.checkoutChangeSet(project!.id, changeSetId),
     onSuccess: () => {
       setHistoryOpen(false);
       void queryClient.invalidateQueries({ queryKey: ["graph", scope?.id] });
       void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
-      void queryClient.invalidateQueries({ queryKey: ["revisions", scope?.id] });
-      message.success("历史版本已恢复为新的待确认版本");
+      void queryClient.invalidateQueries({ queryKey: ["changeSets", project?.id] });
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      message.success("已切换到所选项目版本；从这里继续修改会自动创建分支");
       recordOperation({
         projectId: project?.id,
         message: "已恢复设计历史版本",
@@ -856,7 +885,7 @@ export function InspectorPanel({
       </div>
 
       <Modal
-        title="设计版本历史"
+        title="项目版本树"
         open={historyOpen}
         footer={null}
         onCancel={() => setHistoryOpen(false)}
@@ -874,8 +903,8 @@ export function InspectorPanel({
                   loading={restoreMutation.isPending}
                   onClick={() =>
                     modal.confirm({
-                      title: `恢复版本 v${revision.revision}？`,
-                      content: "当前设计会先保存，再以所选快照创建一个新的待确认版本。",
+                      title: `切换到“${revision.summary}”？`,
+                      content: "项目设计树将切换到该快照；从历史版本继续修改会形成新分支。",
                       onOk: () => restoreMutation.mutateAsync(revision.id),
                     })
                   }
@@ -885,10 +914,14 @@ export function InspectorPanel({
               ]}
             >
               <List.Item.Meta
-                title={`v${revision.revision} · ${localizeRevisionReason(
-                  revision.reason,
-                )}`}
-                description={`${revision.snapshot.nodes.length} 个节点 · ${new Date(
+                title={`${revision.summary} · ${
+                  project.current_change_set_id === revision.id
+                    ? "当前版本"
+                    : revision.status === "applied"
+                      ? "历史分支"
+                      : "草稿"
+                }`}
+                description={`${revision.source} · ${revision.parent_id ? `父版本 ${revision.parent_id.slice(0, 8)}` : "根版本"} · ${revision.impact_analysis.affected?.length ?? 0} 个受影响层级 · ${new Date(
                   revision.created_at,
                 ).toLocaleString()}`}
               />
@@ -927,6 +960,47 @@ export function InspectorPanel({
               showIcon
               message="批准后将按子层到父层执行；独立分支可继续，受失败子级影响的父级会等待。"
             />
+            {(planRevisionsQuery.data?.length ?? 0) > 0 && (
+              <Collapse
+                size="small"
+                items={[
+                  {
+                    key: "plan-history",
+                    label: `计划版本 ${planRevisionsQuery.data?.length ?? 0}`,
+                    children: (
+                      <List
+                        size="small"
+                        dataSource={planRevisionsQuery.data}
+                        renderItem={(revision) => (
+                          <List.Item
+                            actions={[
+                              <Button
+                                key="checkout"
+                                size="small"
+                                disabled={
+                                  implementationBatch.status !== "draft"
+                                }
+                                loading={checkoutPlanRevision.isPending}
+                                onClick={() =>
+                                  checkoutPlanRevision.mutate(revision.id)
+                                }
+                              >
+                                切换
+                              </Button>,
+                            ]}
+                          >
+                            <List.Item.Meta
+                              title={`计划 v${revision.revision}`}
+                              description={`${revision.parent_id ? `父版本 ${revision.parent_id.slice(0, 8)}` : "根计划"} · ${revision.instruction || "初始生成"}`}
+                            />
+                          </List.Item>
+                        )}
+                      />
+                    ),
+                  },
+                ]}
+              />
+            )}
             <Typography.Paragraph>
               {implementationBatch.impact_analysis.summary}
             </Typography.Paragraph>

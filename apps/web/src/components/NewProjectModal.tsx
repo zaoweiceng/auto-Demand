@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Alert, App, Checkbox, Form, Input, Modal, Radio } from "antd";
+import { MinusCircleOutlined, PlusOutlined } from "@ant-design/icons";
+import { Alert, App, Button, Checkbox, Collapse, Form, Input, Modal, Radio, Select, Space } from "antd";
 import { useEffect } from "react";
 
 import { api } from "../api";
@@ -13,6 +14,17 @@ interface Values {
   path?: string;
   kind: "new" | "existing";
   share_repository_context?: boolean;
+  capabilities?: Array<{
+    category: "external_api" | "external_grpc" | "external_graphql" | "external_message_queue" | "external_database" | "external_sdk";
+    name: string;
+    summary?: string;
+    instructions: {
+      location: string;
+      call_instructions: string;
+      authentication?: string;
+      credential_ref?: string;
+    };
+  }>;
 }
 
 interface Props {
@@ -104,6 +116,137 @@ export function NewProjectModal({ open, defaultRoot, onClose }: Props) {
         <Form.Item name="description" label="项目介绍">
           <Input.TextArea rows={4} placeholder="补充用户、业务背景、约束等信息" />
         </Form.Item>
+        {kind === "new" && (
+          <Form.List name="capabilities">
+            {(fields, { add, remove }) => (
+              <>
+                <Space className="form-list-heading">
+                  <strong>外部 API / 接口（可选）</strong>
+                  <Button
+                    size="small"
+                    icon={<PlusOutlined />}
+                    onClick={() =>
+                      add({
+                        category: "external_api",
+                        instructions: {},
+                      })
+                    }
+                  >
+                    添加
+                  </Button>
+                </Space>
+                {fields.map((field) => (
+                  <div className="nested-form-card" key={field.key}>
+                    <Space align="start" wrap>
+                      <Form.Item
+                        {...field}
+                        name={[field.name, "category"]}
+                        label="类型"
+                        rules={[{ required: true }]}
+                      >
+                        <Select
+                          style={{ width: 180 }}
+                          options={[
+                            { value: "external_api", label: "外部 API" },
+                            { value: "external_grpc", label: "外部 gRPC" },
+                            { value: "external_graphql", label: "GraphQL" },
+                            { value: "external_message_queue", label: "消息队列" },
+                            { value: "external_database", label: "数据库" },
+                            { value: "external_sdk", label: "SDK" },
+                          ]}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        {...field}
+                        name={[field.name, "name"]}
+                        label="名称"
+                        rules={[{ required: true, message: "请输入能力名称" }]}
+                      >
+                        <Input placeholder="例如：订单查询 API" />
+                      </Form.Item>
+                      <Button
+                        type="text"
+                        danger
+                        icon={<MinusCircleOutlined />}
+                        onClick={() => remove(field.name)}
+                      />
+                    </Space>
+                    <Form.Item
+                      {...field}
+                      name={[field.name, "summary"]}
+                      label="用途"
+                    >
+                      <Input placeholder="该能力解决什么问题" />
+                    </Form.Item>
+                    <Form.Item
+                      {...field}
+                      name={[field.name, "instructions", "location"]}
+                      label="入口地址 / 连接引用"
+                      rules={[{ required: true, message: "请填写调用入口" }]}
+                    >
+                      <Input placeholder="https://api.example.com/v1 或 DATABASE_URL" />
+                    </Form.Item>
+                    <Form.Item
+                      {...field}
+                      name={[field.name, "instructions", "call_instructions"]}
+                      label="调用方式"
+                      rules={[{ required: true, message: "请填写调用方式" }]}
+                    >
+                      <Input.TextArea rows={2} placeholder="方法、参数、消息或初始化步骤" />
+                    </Form.Item>
+                    <Space wrap>
+                      <Form.Item
+                        {...field}
+                        name={[field.name, "instructions", "authentication"]}
+                        label="认证方式"
+                      >
+                        <Input placeholder="OAuth2 / IAM / 无认证" />
+                      </Form.Item>
+                      <Form.Item
+                        {...field}
+                        name={[field.name, "instructions", "credential_ref"]}
+                        label="凭据引用"
+                      >
+                        <Input placeholder="环境变量名，不填写真实密钥" />
+                      </Form.Item>
+                    </Space>
+                    <Collapse
+                      ghost
+                      items={[
+                        {
+                          key: "advanced",
+                          label: "类别专属契约",
+                          children: (
+                            <>
+                              <Form.Item {...field} name={[field.name, "instructions", "extras", "grpc_service"]} label="gRPC 服务名">
+                                <Input />
+                              </Form.Item>
+                              <Form.Item {...field} name={[field.name, "instructions", "extras", "grpc_method"]} label="gRPC 方法名">
+                                <Input />
+                              </Form.Item>
+                              <Form.Item {...field} name={[field.name, "instructions", "extras", "proto_contract"]} label="Proto 契约">
+                                <Input.TextArea rows={2} />
+                              </Form.Item>
+                              <Form.Item {...field} name={[field.name, "instructions", "extras", "graphql_operation"]} label="GraphQL 操作文档">
+                                <Input.TextArea rows={2} />
+                              </Form.Item>
+                              <Form.Item {...field} name={[field.name, "instructions", "extras", "destination"]} label="Topic / Queue / Subject">
+                                <Input />
+                              </Form.Item>
+                              <Form.Item {...field} name={[field.name, "instructions", "extras", "package_name"]} label="SDK 包名">
+                                <Input />
+                              </Form.Item>
+                            </>
+                          ),
+                        },
+                      ]}
+                    />
+                  </div>
+                ))}
+              </>
+            )}
+          </Form.List>
+        )}
         <Form.Item
           name="path"
           label={kind === "existing" ? "已有项目绝对路径" : "项目目录（可选）"}

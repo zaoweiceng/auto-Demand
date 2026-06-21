@@ -87,10 +87,7 @@ async def execute_expansion(run_id: str) -> None:
                                 "scope_id": parent.id,
                                 "node_key": node.node_key,
                                 "label": node.label,
-                                "error": (
-                                    f"超过最大递归深度 {run.max_depth}，"
-                                    "请提高深度后重试"
-                                ),
+                                "error": (f"超过最大递归深度 {run.max_depth}，请提高深度后重试"),
                             }
                         )
                         continue
@@ -161,11 +158,7 @@ async def execute_expansion(run_id: str) -> None:
             }
             db.commit()
             await publish(run, job)
-            if (
-                not failures
-                and root.parent_scope_id is None
-                and project.kind == "new"
-            ):
+            if not failures and root.parent_scope_id is None and project.kind == "new":
                 initialization = create_initialization(db, project, root)
                 launch_initialization(initialization.id)
         except Exception as exc:

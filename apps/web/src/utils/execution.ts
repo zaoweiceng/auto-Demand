@@ -3,6 +3,10 @@ import type {
   ImplementationTask,
 } from "../types";
 
+export function isActiveExecutionStatus(status: string): boolean {
+  return !["completed", "cancelled"].includes(status);
+}
+
 export type VisibleImplementationStage = Exclude<ImplementationStage, "failed">;
 
 export function implementationTaskTitle(
@@ -29,6 +33,7 @@ const implementationActivityLabels: Record<ImplementationStage, string> = {
   writing: "写入",
   validating: "验证",
   repairing: "自动修复",
+  solution_planning: "生成修复计划",
   waiting_solution: "等待修复方案",
   waiting_approval: "等待命令审批",
   waiting_project_action: "等待升级任务",
@@ -44,7 +49,7 @@ export function implementationCurrentActivity(
   const title = implementationTaskTitle(task, 24);
   const repair =
     task.run.stage === "repairing"
-      ? ` ${task.run.repair_attempts + 1}/${task.run.max_repairs}`
+      ? ` · 已完成 ${task.run.repair_attempts} 次有效修复`
       : "";
   return `${stage}${repair}：${title}`;
 }
@@ -82,6 +87,7 @@ export function selectCurrentImplementationTask(
 ): ImplementationTask | undefined {
   return (
     tasks.find((task) => task.run.status === "running") ??
+    tasks.find((task) => task.run.stage === "solution_planning") ??
     tasks.find((task) => task.run.stage === "waiting_solution") ??
     tasks.find((task) => task.run.stage === "waiting_approval") ??
     tasks.find((task) => task.run.stage === "waiting_project_action") ??
@@ -114,11 +120,15 @@ export function visibleImplementationStages(
     (task.run.repair_attempts > 0 ||
       task.run.cumulative_repairs.length > 0 ||
       task.run.stage === "repairing" ||
+      task.run.stage === "solution_planning" ||
       task.run.stage === "waiting_solution" ||
       task.run.stage === "waiting_approval" ||
       (task.run.stage === "failed" && (task.job?.progress ?? 0) >= 70))
   ) {
     stages.push("repairing");
+  }
+  if (task?.run.stage === "solution_planning") {
+    stages.push("solution_planning");
   }
   if (
     task &&

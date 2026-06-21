@@ -7,7 +7,8 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Project, ProjectContractRevision
+from app.models import Project, ProjectContractRevision, SharedCapability
+from app.services.repository_analysis import ANALYZABLE_SUFFIXES, parse_file
 from app.services.workspace import IGNORED_NAMES, run_git
 
 MANIFEST_NAMES = {
@@ -116,9 +117,7 @@ def manifest_identity(path: Path, content: str) -> dict[str, Any]:
         match = re.search(r'(?m)^name\s*=\s*["\']([^"\']+)', content)
         identity["package"] = match.group(1) if match else ""
     elif path.name == "Cargo.toml":
-        match = re.search(
-            r'(?ms)^\[package\].*?^name\s*=\s*["\']([^"\']+)', content
-        )
+        match = re.search(r'(?ms)^\[package\].*?^name\s*=\s*["\']([^"\']+)', content)
         identity["package"] = match.group(1) if match else ""
         identity["workspace"] = "[workspace]" in content
     elif path.name == "pubspec.yaml":
@@ -139,9 +138,7 @@ def manifest_identity(path: Path, content: str) -> dict[str, Any]:
         match = re.search(r"\bname\s*:\s*\"([^\"]+)\"", content)
         identity["package"] = match.group(1) if match else ""
     elif path.suffix in {".csproj", ".fsproj"}:
-        match = re.search(
-            r"<(?:AssemblyName|RootNamespace)>([^<]+)</", content
-        )
+        match = re.search(r"<(?:AssemblyName|RootNamespace)>([^<]+)</", content)
         identity["package"] = match.group(1) if match else path.stem
     elif path.name == "pom.xml":
         groups = re.findall(r"<(?:groupId|artifactId)>([^<]+)</", content)
@@ -168,6 +165,7 @@ def build_contract_snapshot(root: Path) -> dict[str, Any]:
     protected_paths: list[str] = []
     placeholders: list[str] = []
     source_roots: set[str] = set()
+    public_symbols: list[dict[str, Any]] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.is_symlink():
             continue
@@ -177,15 +175,23 @@ def build_contract_snapshot(root: Path) -> dict[str, Any]:
         relative_text = relative.as_posix()
         if is_contract_path(relative):
             protected_paths.append(relative_text)
-        if len(relative.parts) > 1 and path.suffix.lower() in {
-            ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java",
-            ".kt", ".dart", ".rb", ".php", ".cs", ".swift", ".ex", ".exs",
-        }:
+        if len(relative.parts) > 1 and path.suffix.lower() in ANALYZABLE_SUFFIXES:
             source_roots.add(relative.parts[0])
-        if (
-            path.name in MANIFEST_NAMES
-            or path.suffix in {".csproj", ".fsproj", ".gemspec"}
-        ):
+        if path.suffix.lower() in ANALYZABLE_SUFFIXES:
+            fact = parse_file(root, relative_text)
+            if fact:
+                public_symbols.extend(
+                    {
+                        "name": symbol.name,
+                        "kind": symbol.kind,
+                        "path": relative_text,
+                        "line_start": symbol.line_start,
+                        "line_end": symbol.line_end,
+                    }
+                    for symbol in fact.symbols
+                    if symbol.exported or symbol.kind in {"interface", "type"}
+                )
+        if path.name in MANIFEST_NAMES or path.suffix in {".csproj", ".fsproj", ".gemspec"}:
             content = text(path)
             identity = manifest_identity(relative, content)
             identity["fingerprint"] = hashlib.sha256(content.encode()).hexdigest()
@@ -198,6 +204,7 @@ def build_contract_snapshot(root: Path) -> dict[str, Any]:
         "protected_paths": sorted(set(protected_paths)),
         "source_roots": sorted(source_roots),
         "placeholder_files": sorted(placeholders),
+        "public_symbols": public_symbols[:2000],
     }
     serialized = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
     snapshot["fingerprint"] = hashlib.sha256(serialized.encode()).hexdigest()
@@ -212,6 +219,25 @@ def ensure_project_contract(
 ) -> ProjectContractRevision:
     repository = (root or Path(project.path)).resolve()
     snapshot = build_contract_snapshot(repository)
+    capabilities = list(
+        db.scalars(select(SharedCapability).where(SharedCapability.project_id == project.id)).all()
+    )
+    snapshot["capabilities"] = [
+        {
+            "stable_key": item.stable_key,
+            "name": item.name,
+            "category": item.category,
+            "provider": item.provider,
+            "status": item.status,
+            "instructions": item.instructions,
+        }
+        for item in capabilities
+    ]
+    snapshot["capability_fingerprint"] = hashlib.sha256(
+        json.dumps(snapshot["capabilities"], ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()
+    serialized = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
+    snapshot["fingerprint"] = hashlib.sha256(serialized.encode()).hexdigest()
     latest = db.scalar(
         select(ProjectContractRevision)
         .where(ProjectContractRevision.project_id == project.id)
@@ -243,26 +269,19 @@ def validate_contract_snapshot(root: Path, snapshot: dict[str, Any]) -> list[str
     current = build_contract_snapshot(root)
     problems: list[str] = []
     if current["placeholder_files"]:
-        problems.append(
-            "依赖或模块清单仍包含占位标识："
-            + "、".join(current["placeholder_files"])
-        )
+        problems.append("依赖或模块清单仍包含占位标识：" + "、".join(current["placeholder_files"]))
     identities: dict[str, set[str]] = {}
     for manifest in current["manifests"]:
-        package = str(
-            manifest.get("module")
-            or manifest.get("package")
-            or ""
-        ).strip()
+        package = str(manifest.get("module") or manifest.get("package") or "").strip()
         if package:
             identities.setdefault(manifest["name"], set()).add(package)
     for manifest_name, values in identities.items():
         if len(values) > 1 and manifest_name not in {
-            "package.json", "Cargo.toml", "pyproject.toml"
+            "package.json",
+            "Cargo.toml",
+            "pyproject.toml",
         }:
-            problems.append(
-                f"{manifest_name} 存在互相冲突的模块标识：{'、'.join(sorted(values))}"
-            )
+            problems.append(f"{manifest_name} 存在互相冲突的模块标识：{'、'.join(sorted(values))}")
     return problems
 
 
@@ -287,9 +306,7 @@ def validate_local_references(root: Path) -> list[str]:
                             f"{source.relative_to(root)} 引用不存在的本地 Go 包：{imported}"
                         )
                 elif PLACEHOLDER_PATTERN.search(imported):
-                    problems.append(
-                        f"{source.relative_to(root)} 使用占位 Go import：{imported}"
-                    )
+                    problems.append(f"{source.relative_to(root)} 使用占位 Go import：{imported}")
     relative_import = re.compile(
         r"""(?x)
         (?:from\s+|import\s+|require\()\s*["'](\.{1,2}/[^"']+)["']
@@ -310,20 +327,14 @@ def validate_local_references(root: Path) -> list[str]:
                     *(base / f"index{extension}" for extension in (".ts", ".tsx", ".js", ".jsx")),
                 ]
                 if not any(candidate.exists() for candidate in candidates):
-                    problems.append(
-                        f"{source.relative_to(root)} 引用不存在的本地模块：{imported}"
-                    )
+                    problems.append(f"{source.relative_to(root)} 引用不存在的本地模块：{imported}")
     for project_file in [*root.rglob("*.csproj"), *root.rglob("*.fsproj")]:
         if any(part in IGNORED_NAMES for part in project_file.parts):
             continue
-        for reference in re.findall(
-            r'<ProjectReference\s+Include="([^"]+)"', text(project_file)
-        ):
+        for reference in re.findall(r'<ProjectReference\s+Include="([^"]+)"', text(project_file)):
             target = (project_file.parent / reference).resolve()
             if not target.exists():
-                problems.append(
-                    f"{project_file.relative_to(root)} 引用不存在的项目：{reference}"
-                )
+                problems.append(f"{project_file.relative_to(root)} 引用不存在的项目：{reference}")
     return list(dict.fromkeys(problems))
 
 
@@ -333,11 +344,7 @@ def project_validation_commands(root: Path) -> list[str]:
         if any(part in IGNORED_NAMES or part == ".git" for part in go_mod.parts):
             continue
         relative = go_mod.parent.relative_to(root).as_posix()
-        commands.append(
-            "go test ./..."
-            if relative == "."
-            else f"cd {relative} && go test ./..."
-        )
+        commands.append("go test ./..." if relative == "." else f"cd {relative} && go test ./...")
     for cargo in sorted(root.rglob("Cargo.toml")):
         if any(part in IGNORED_NAMES or part == ".git" for part in cargo.parts):
             continue
@@ -368,10 +375,7 @@ def project_validation_commands(root: Path) -> list[str]:
     for pyproject in sorted(root.rglob("pyproject.toml")):
         if any(part in IGNORED_NAMES or part == ".git" for part in pyproject.parts):
             continue
-        if not any(
-            (pyproject.parent / name).exists()
-            for name in ("tests", "test")
-        ):
+        if not any((pyproject.parent / name).exists() for name in ("tests", "test")):
             continue
         relative = pyproject.parent.relative_to(root).as_posix()
         command = "python -m pytest"

@@ -4,6 +4,21 @@ PRODUCT_DESIGNER = """你是一名资深产品与软件架构师，采用渐进�
 设计必须具体、内部一致、可实施，不增加无关功能。只设计当前要求的层级，
 更深层组件将在用户确认后按需展开。"""
 
+CAPABILITY_SELECTION_PROMPT = """请判断当前任务需要使用哪些项目共享能力。
+当前任务：{task}
+可用能力目录：{catalog}
+
+只返回确实需要使用的 stable_key；没有合适能力时返回空数组。
+不得虚构 stable_key，也不要选择状态不可用的能力。使用{language}。"""
+
+CAPABILITY_EXTRACTION_PROMPT = """请从项目描述中识别用户明确提供或明确依赖的外部 API、接口、
+gRPC、GraphQL、消息队列、数据库、缓存、对象存储、文件传输、外部函数或 SDK。
+项目：{project}
+
+只提取有文本证据的能力，不推测普通内部模块。instructions 尽可能填写 location、
+authentication、credential_ref、call_instructions、input_example、output_schema 和 extras。
+信息不足时保留空字段，候选会由用户审核。不得输出真实密钥。使用{language}。"""
+
 BRIEF_PROMPT = """请根据以下信息生成严谨的项目简报。
 项目名称：{name}
 项目目标：{goal}
@@ -29,6 +44,7 @@ purpose 简述选择原因。所有说明使用{language}。"""
 ARCHITECTURE_PROMPT = """请只设计该项目的顶层分层架构容器图：
 项目简报：{brief}
 实施计划：{plan}
+当前任务选中的共享能力：{shared}
 
 顶层结果必须像“系统分层结构图”，用于让开发人员判断架构分层、职责边界和模块划分是否合理；
 不要画请求链路、数据流、调用顺序、依赖箭头或底层交互。
@@ -108,11 +124,16 @@ Rust、Java/Kotlin、Dart/Flutter、Ruby、PHP、Swift 等使用各自真实清�
 必须严格遵守项目契约中的模块标识、workspace、源码根目录、共享目录、清单文件和验证规则。
 owned_paths 列出当前层级拥有并允许修改的目录或文件前缀；不得把整个项目根目录声明为所有权。
 provides 列出本任务新增或维护的公共类型、接口、Schema、服务或包；requires 列出所依赖的公共契约。
+capability_refs 只列出当前实现实际使用的共享能力 stable_key，不得填写名称或自行猜测调用方式。
 如果需要修改清单、锁文件、公共 model/type/interface、Proto、OpenAPI、GraphQL Schema、
 共享配置或 workspace 定义，必须把对应路径放入 contract_changes；普通私有实现不得顺手修改契约。
 禁止重新定义 requires 中已有的公共类型或接口，也禁止为绕过缺失契约创建同名替代类型。
 每个文件保持精简。命令默认会在项目根目录执行，不要生成 cd /path/to/project、
 cd <project-root> 或其他切换到项目根目录的占位命令；如需进入子目录，只能使用相对路径。
+commands 是按顺序执行的命令任务队列，每个元素只负责一个独立目的。
+多项检查、构建或测试必须拆成多个元素，禁止用 ||、分号、管道、重定向、export、
+命令替换或 Shell 成功/失败分支拼成长命令。仅进入项目内相对子目录时允许
+`cd relative/subdir && executable args`。
 命令只能是非交互式验证命令。禁止破坏性命令、提权、远程 shell
 和项目目录之外的写入。title、summary、测试说明和面向用户的描述使用{language}。"""
 
@@ -175,7 +196,8 @@ PROJECT_ACTION_PROMPT = """请为项目级维护任务生成可审查、可执�
 现有目标文档：{documents}
 许可证选择：{license_type}
 
-返回 title、summary、files、commands 和 impact_analysis。
+返回 title、summary、files、commands、impact_analysis、capability_changes、diagnosis
+和 repair_strategy。
 files 每项包含 path、action（create/update/delete）和 content；create/update 必须给完整内容，
 delete 的 content 为空字符串。只能使用项目内相对路径，禁止操作 .git、凭据、密钥、构建缓存
 和项目目录外路径。不要删除未明确属于当前任务的文件。
@@ -185,9 +207,18 @@ README 和项目文档任务采用整体重写：根据当前设计、代码和�
 doc/。项目文档至少覆盖 doc/README.md、architecture.md、design.md、implementation.md、
 api.md、development.md、testing.md、deployment.md。
 项目健康检查写入 doc/project-health.md。许可证任务未提供 license_type 时不得生成许可证。
-commands 仅包含必要的非交互验证命令，不要执行安装、远程 shell、提权或读取凭据。
+commands 是有序命令任务队列，仅包含必要的非交互验证命令。
+执行器会逐条校验、逐条审核和逐条执行；任一命令失败后停止后续命令。
+不要执行安装、远程 shell、提权或读取凭据。
+每个 commands 元素只能执行一个实际程序。禁止使用 ||、分号、管道、重定向、export、
+命令替换或成功/失败分支；多项检查必须拆成多个 commands 元素。
+只有需要进入项目内相对子目录时，才允许使用一次
+`cd relative/subdir && executable args`，除此之外禁止 &&。
 impact_analysis 包含 documentation_only 布尔值、summary，以及 affected 数组；
 affected 每项只能使用设计树中真实的 scope_id，并说明 reason。纯文档任务 affected 为空。
+capability_changes 默认为空。只有 contract_repair 才可声明共享能力 create、update 或 delete；
+每项必须包含理由、受影响消费者，update/delete 必须使用 stable_key 和修改前指纹。
+不得保存真实密码、Token 或 API Key，只能保存凭据引用。
 title 保持简短，所有说明和文档正文使用{language}。"""
 
 PROJECT_ACTION_REPAIR_PROMPT = """请修复项目级任务执行失败，并返回新的完整项目任务计划。
@@ -195,10 +226,62 @@ PROJECT_ACTION_REPAIR_PROMPT = """请修复项目级任务执行失败，并返�
 仓库摘要：{repository}
 失败信息：{failure}
 修复轮次：{repair_round}
+当前失败 worktree 的结构化证据：{evidence}
+本轮强制策略：{strategy}
+禁止重复的补丁指纹：{forbidden_fingerprints}
 
-保留原任务目标，只修改真正需要调整的文件与命令。不得读取凭据、使用 sudo、远程 shell、
-破坏性 Git 或项目目录外路径。commands 不要重复已知无效方案。返回格式与原计划完全一致，
+必须以提供的精确声明、源码片段、调用点、manifest 和契约证据为事实来源。
+重复定义时选择有真实消费者的规范定义；未定义符号先复用兼容类型、别名和导入；
+只有调用点完整确定结构时才可创建公共类型，并在 diagnosis.new_symbol_evidence 中列出。
+接口不匹配必须同时覆盖所有实现者和消费者，无法修改的消费者列入
+diagnosis.verified_unchanged_consumers 并解释。禁止生成空接口或猜测方法签名。
+若诊断为共享契约漂移，diagnosis.shared_contract_drift 必须为 true，才可声明
+capability_changes；否则必须为空。
+保留原任务目标，只修改真正需要调整的文件与命令。commands 是有序命令任务队列，
+执行器会逐条校验、审核和执行，失败即停止后续任务。不得读取凭据、使用 sudo、远程 shell、
+破坏性 Git 或项目目录外路径。不得返回与禁止指纹相同的补丁，不要重复已知无效策略。
+返回格式与原计划完全一致，并填写 diagnosis 和 repair_strategy。
+每个 commands 元素只能执行一个实际程序。多项检查必须拆成多个元素；禁止 ||、分号、管道、
+重定向、export、命令替换和成功/失败分支。仅允许为了进入项目内相对子目录使用一次
+`cd relative/subdir && executable args`，除此之外禁止 &&。
 所有说明使用{language}。"""
+
+PROJECT_ACTION_PLAN_CORRECTION_PROMPT = """刚生成的项目级或契约任务计划没有通过服务端安全校验。
+请修正计划并返回完整的 ProjectActionPlan，不要改变原任务目标。
+
+任务上下文：{task_context}
+未通过校验的计划：{plan}
+服务端校验错误：{validation_error}
+
+必须严格遵守：
+1. 每个 commands 元素只能执行一个实际程序。
+2. 禁止 ||、分号、管道、重定向、export、反引号、命令替换和成功/失败 Shell 分支。
+3. 多项 grep、test、构建或检查必须拆成多个 commands 元素，不要用 echo 汇总结果。
+4. 只有进入项目内相对子目录时允许一次
+   `cd relative/subdir && executable args`；除此之外禁止 &&。
+5. 保留合法文件操作、影响分析和原验收目标，只修正违反约束的内容。
+6. 不得使用 sudo、远程 shell、读取凭据、破坏性 Git 或项目目录外路径。
+
+所有说明使用{language}。"""
+
+PROJECT_ACTION_SOLUTION_OPTIONS_PROMPT = """项目级或契约任务连续自动修复后仍然失败。
+请结合当前计划、仓库和失败信息，为用户提供 2-4 个真正不同且可执行的后续方案。
+
+任务类型：{action_type}
+原任务要求：{instruction}
+当前计划：{plan}
+失败信息：{failure}
+仓库摘要：{repository}
+项目契约：{contract}
+
+每个方案返回 id、title、description、rationale、tradeoffs、action 和 instruction。
+action 统一使用 directed_repair；instruction 必须能够直接用于重新生成完整项目级计划，
+说明需要修改的范围、替代策略和验收标准。
+instruction 不得要求把多步操作拼成 Shell 表达式；多个检查或操作必须由最终计划拆成独立命令。
+方案应覆盖例如：修正代码/接口、调整依赖恢复策略、使用离线或已有环境、
+缩小验证范围但保留明确限制、替换实现路径等不同方向。
+不得建议读取凭据、使用 sudo、远程 shell、破坏性 Git 或项目目录外操作。
+所有内容使用{language}。"""
 
 IMPLEMENTATION_REPAIR_PROMPT = """请诊断并修复一次组件实现失败。
 项目：{project}
@@ -207,9 +290,13 @@ IMPLEMENTATION_REPAIR_PROMPT = """请诊断并修复一次组件实现失败。
 失败详情：{failure}
 既往修复记录：{history}
 用户拒绝执行的命令：{rejected_commands}
+当前失败 worktree 的结构化证据：{evidence}
+本轮强制策略：{strategy}
+禁止重复的补丁指纹：{forbidden_fingerprints}
 
 输出一个最小、可验证的修复计划：
 1. diagnosis 说明根因和修复策略。
+   evidence 必须列出采用的精确声明、调用点和消费者；strategy 返回本轮实际策略。
 2. files 仅包含确需新建或更新的文件，每项包含 path、action（create/update）和完整 content。
 3. commands 仅包含修复所必需的非交互式命令，每项说明 command、reason 和 impact。
 如果失败涉及 Go module/import：
@@ -223,6 +310,9 @@ Terraform、Docker 或其他工具尝试访问 GitHub/GitLab/Bitbucket、弹出�
 - 不得通过读取系统钥匙串、Git 凭据、SSH 私钥、访问令牌、切换为 git+ssh 或直接 clone
   来掩盖项目内部依赖引用错误。
 4. 优先通过项目内文件修改解决问题；不要重复原样执行已知失败的命令。
+   重复定义必须选择有真实消费者的规范定义；未定义符号先搜索并复用兼容类型。
+   只有调用点能够完整确定结构时才能新增公共类型，并在 evidence.new_symbol_evidence 中列出。
+   接口修复必须覆盖所有实现者和消费者，禁止生成空接口或猜测签名。
 5. 如果缺少工具或依赖，可以提出精确安装命令，但不得使用 sudo、远程 shell、读取凭据、
    关机、磁盘操作或项目目录之外的写入。
 6. 不要把原验证命令放入 commands；系统会在修复后重新执行完整验证。
@@ -289,7 +379,9 @@ IMPLEMENTATION_DIRECTED_REPAIR_PROMPT = """
 输出规则与普通修复计划相同：
 1. diagnosis 解释如何落实用户方案。
 2. files 仅包含必要文件，每项包含 path、action（create/update）和完整 content。
-3. commands 仅包含必要非交互命令，每项说明 command、reason、impact。
+3. commands 是有序任务队列，仅包含必要非交互命令，每项说明 command、reason、impact。
+   每项只执行一个实际程序；多项操作必须拆开，禁止 ||、分号、管道、重定向、export、
+   命令替换和 Shell 成功/失败分支。仅进入项目内相对子目录时允许一次 `cd ... && ...`。
 4. 不要重复完整验证命令，系统会自动重新验证。
 5. 禁止 sudo、远程 shell、读取凭据、关机、磁盘操作和项目目录外写入。
 所有说明使用{language}。"""

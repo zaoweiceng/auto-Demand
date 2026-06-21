@@ -5,13 +5,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db import SessionLocal
 from app.events import event_bus
 from app.locale import ui_language_name
 from app.models import (
+    ActionRequest,
+    DesignNode,
     DesignScope,
     DesignStatus,
     GitCheckpoint,
@@ -21,14 +23,21 @@ from app.models import (
     Project,
     ProjectActionCommandApproval,
     ProjectActionCommandRun,
+    ProjectActionRepairRound,
     ProjectActionRun,
 )
-from app.schemas import JobRead, ProjectActionPlan
+from app.schemas import ImplementationSolutionOptions, JobRead, ProjectActionPlan
+from app.services.capabilities import (
+    apply_capability_changes,
+    capability_snapshot,
+    reconcile_capabilities_from_repository,
+    select_capabilities,
+    validate_capability_changes,
+)
 from app.services.design import (
     active_provider,
     graph_snapshot,
     latest_technology,
-    shared_context,
 )
 from app.services.implementation import (
     assess_command_risks,
@@ -42,17 +51,29 @@ from app.services.llm import OpenAICompatibleClient
 from app.services.project_contracts import (
     build_contract_snapshot,
     ensure_project_contract,
+    project_validation_commands,
     validate_contract_snapshot,
     validate_local_references,
 )
 from app.services.prompts import (
     PRODUCT_DESIGNER,
+    PROJECT_ACTION_PLAN_CORRECTION_PROMPT,
     PROJECT_ACTION_PROMPT,
     PROJECT_ACTION_REPAIR_PROMPT,
+    PROJECT_ACTION_SOLUTION_OPTIONS_PROMPT,
+)
+from app.services.repository_diagnostics import (
+    build_repository_diagnostic_bundle,
+    failure_fingerprint,
+    parse_failure_diagnostics,
+    patch_fingerprint,
+    repair_progress,
+    validate_plan_against_evidence,
 )
 from app.services.workspace import (
     GitWorktreeTransaction,
     ensure_within,
+    run_git,
     scan_repository,
 )
 
@@ -73,6 +94,7 @@ ACTION_CATALOG = {
 }
 DOCUMENT_ACTIONS = {"readme", "documentation", "health_check"}
 running_project_actions: dict[str, asyncio.Task] = {}
+project_action_locks: dict[str, asyncio.Lock] = {}
 
 
 def project_snapshot(db: Session, project: Project) -> list[dict[str, Any]]:
@@ -119,13 +141,30 @@ def existing_documents(project: Project) -> dict[str, str]:
     result: dict[str, str] = {}
     for path in targets:
         if path.is_file():
-            result[path.relative_to(root).as_posix()] = path.read_text(
-                errors="replace"
-            )[:30_000]
+            result[path.relative_to(root).as_posix()] = path.read_text(errors="replace")[:30_000]
     return result
 
 
-def validate_project_action_plan(plan: ProjectActionPlan) -> None:
+def base_project_action_instruction(instruction: str) -> str:
+    value = instruction.strip()
+    for marker in (
+        "\n\n此前失败：",
+        "\n此前失败：",
+        "\n\n用户最新确认的修复方向：",
+    ):
+        value = value.partition(marker)[0].strip()
+    return value
+
+
+def validate_project_action_plan(
+    plan: ProjectActionPlan,
+    *,
+    db: Session | None = None,
+    project: Project | None = None,
+    action_type: str = "",
+    allow_contract_drift: bool = False,
+    evidence: dict[str, Any] | None = None,
+) -> None:
     seen: set[str] = set()
     for operation in plan.files:
         action = operation.get("action")
@@ -133,12 +172,7 @@ def validate_project_action_plan(plan: ProjectActionPlan) -> None:
         path = Path(raw_path)
         if action not in {"create", "update", "delete"}:
             raise ValueError("项目任务文件操作只允许 create、update 或 delete")
-        if (
-            not raw_path
-            or path.is_absolute()
-            or ".." in path.parts
-            or path.parts[0] == ".git"
-        ):
+        if not raw_path or path.is_absolute() or ".." in path.parts or path.parts[0] == ".git":
             raise ValueError(f"无效的项目任务文件路径：{raw_path}")
         if raw_path in seen:
             raise ValueError(f"项目任务包含重复文件：{raw_path}")
@@ -149,6 +183,74 @@ def validate_project_action_plan(plan: ProjectActionPlan) -> None:
         risk, reason = classify_command(command)
         if risk == "forbidden":
             raise ValueError(reason)
+    if db and project:
+        validate_capability_changes(
+            db,
+            project.id,
+            plan.capability_changes,
+            action_type=action_type,
+            allow_contract_drift=allow_contract_drift,
+        )
+    if evidence:
+        problems = validate_plan_against_evidence(plan.model_dump(), evidence)
+        if problems:
+            raise ValueError("\n".join(problems))
+
+
+def with_mandatory_validation(
+    plan: ProjectActionPlan,
+    root: Path,
+) -> ProjectActionPlan:
+    commands = list(dict.fromkeys([*plan.commands, *project_validation_commands(root)]))
+    return plan.model_copy(update={"commands": commands})
+
+
+def repair_strategy(bundle: dict[str, Any], repeated: bool) -> str:
+    kinds = [item.get("kind") for item in bundle.get("diagnostics", []) if item.get("kind")]
+    primary = kinds[0] if kinds else "compile_error"
+    strategies = {
+        "duplicate_definition": "select_canonical_definition",
+        "missing_symbol": "reuse_compatible_symbol_before_create",
+        "interface_mismatch": "derive_signature_from_contract_and_consumers",
+        "module_reference": "repair_from_manifest_and_source_layout",
+        "environment": "separate_environment_failure",
+        "compile_error": "trace_symbol_reference_closure",
+    }
+    strategy = strategies.get(primary, "trace_symbol_reference_closure")
+    return f"{strategy}_expanded" if repeated else strategy
+
+
+async def correct_project_action_plan(
+    client: OpenAICompatibleClient,
+    plan: ProjectActionPlan,
+    validation_error: ValueError,
+    task_context: str,
+    *,
+    db: Session | None = None,
+    project: Project | None = None,
+    action_type: str = "",
+    allow_contract_drift: bool = False,
+    evidence: dict[str, Any] | None = None,
+) -> ProjectActionPlan:
+    corrected = await client.complete_json(
+        system=PRODUCT_DESIGNER.format(language=ui_language_name()),
+        prompt=PROJECT_ACTION_PLAN_CORRECTION_PROMPT.format(
+            task_context=task_context,
+            plan=json.dumps(plan.model_dump(), ensure_ascii=False)[:60_000],
+            validation_error=str(validation_error),
+            language=ui_language_name(),
+        ),
+        schema=ProjectActionPlan,
+    )
+    validate_project_action_plan(
+        corrected,
+        db=db,
+        project=project,
+        action_type=action_type,
+        allow_contract_drift=allow_contract_drift,
+        evidence=evidence,
+    )
+    return corrected
 
 
 async def generate_project_action_plan(
@@ -162,13 +264,24 @@ async def generate_project_action_plan(
         raise ValueError("未知的项目功能类型")
     if action_type == "custom" and not instruction.strip():
         raise ValueError("自定义项目任务必须填写具体要求")
-    if (
-        action_type == "license_security"
-        and not license_type
-        and "许可证类型：" not in instruction
-    ):
+    if action_type == "license_security" and not license_type and "许可证类型：" not in instruction:
         raise ValueError("生成许可证前必须选择许可证类型")
-    plan = await OpenAICompatibleClient(active_provider(db)).complete_json(
+    client = OpenAICompatibleClient(active_provider(db))
+    task_instruction = instruction.strip() or ACTION_CATALOG[action_type][1]
+    capabilities = await select_capabilities(
+        db,
+        project.id,
+        json.dumps(
+            {
+                "operation": "project_action",
+                "action_type": action_type,
+                "instruction": task_instruction,
+            },
+            ensure_ascii=False,
+        ),
+        client=client,
+    )
+    plan = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
         prompt=PROJECT_ACTION_PROMPT.format(
             project=json.dumps(
@@ -182,16 +295,10 @@ async def generate_project_action_plan(
                 ensure_ascii=False,
             ),
             action_type=action_type,
-            instruction=instruction.strip() or ACTION_CATALOG[action_type][1],
-            design=json.dumps(project_snapshot(db, project), ensure_ascii=False)[
-                :60_000
-            ],
-            technology=json.dumps(
-                latest_technology(db, project.id), ensure_ascii=False
-            )[:20_000],
-            shared=json.dumps(
-                shared_context(db, project.id), ensure_ascii=False
-            )[:20_000],
+            instruction=task_instruction,
+            design=json.dumps(project_snapshot(db, project), ensure_ascii=False)[:60_000],
+            technology=json.dumps(latest_technology(db, project.id), ensure_ascii=False)[:20_000],
+            shared=json.dumps(capabilities, ensure_ascii=False)[:20_000],
             contract=json.dumps(
                 ensure_project_contract(db, project).snapshot,
                 ensure_ascii=False,
@@ -200,15 +307,36 @@ async def generate_project_action_plan(
                 scan_repository(Path(project.path), max_files=500),
                 ensure_ascii=False,
             )[:60_000],
-            documents=json.dumps(existing_documents(project), ensure_ascii=False)[
-                :60_000
-            ],
+            documents=json.dumps(existing_documents(project), ensure_ascii=False)[:60_000],
             license_type=license_type or "未选择",
             language=ui_language_name(),
         ),
         schema=ProjectActionPlan,
     )
-    validate_project_action_plan(plan)
+    try:
+        validate_project_action_plan(
+            plan,
+            db=db,
+            project=project,
+            action_type=action_type,
+        )
+    except ValueError as exc:
+        plan = await correct_project_action_plan(
+            client,
+            plan,
+            exc,
+            json.dumps(
+                {
+                    "action_type": action_type,
+                    "instruction": task_instruction,
+                    "project": project.name,
+                },
+                ensure_ascii=False,
+            ),
+            db=db,
+            project=project,
+            action_type=action_type,
+        )
     return plan
 
 
@@ -225,15 +353,18 @@ async def publish_project_action(job: Job, project_id: str) -> None:
     await event_bus.publish(
         {"type": "job.updated", "job": JobRead.model_validate(job).model_dump(mode="json")}
     )
-    await event_bus.publish(
-        {"type": "project-actions.updated", "project_id": project_id}
-    )
+    await event_bus.publish({"type": "project-actions.updated", "project_id": project_id})
 
 
 def upgraded_implementation_id(job: Job) -> str | None:
     result = job.result if isinstance(job.result, dict) else {}
     value = result.get("upgraded_from_implementation_id")
     return str(value) if value else None
+
+
+def is_upgraded_project_action(db: Session, run: ProjectActionRun) -> bool:
+    job = db.get(Job, run.job_id) if run.job_id else None
+    return bool(job and upgraded_implementation_id(job))
 
 
 def complete_upgraded_implementation(
@@ -262,17 +393,11 @@ def complete_upgraded_implementation(
         original_job.progress = 100
         original_job.error = None
         original_job.message = "升级后的项目任务已完成，原组件任务已满足"
-        result = (
-            original_job.result
-            if isinstance(original_job.result, dict)
-            else {}
-        )
+        result = original_job.result if isinstance(original_job.result, dict) else {}
         original_job.result = result | {
             "commit_sha": sha,
             "branch": branch,
-            "upgraded_project_action_id": project_job.result.get(
-                "project_action_id"
-            ),
+            "upgraded_project_action_id": project_job.result.get("project_action_id"),
         }
     db.add(
         GitCheckpoint(
@@ -316,16 +441,81 @@ def fail_upgraded_implementation(
 
 
 def earlier_implementation_is_active(db: Session, run: ProjectActionRun) -> bool:
+    statuses = (
+        [JobStatus.running]
+        if is_upgraded_project_action(db, run)
+        else [JobStatus.queued, JobStatus.running]
+    )
     return (
         db.scalar(
             select(ImplementationRun.id).where(
                 ImplementationRun.project_id == run.project_id,
                 ImplementationRun.created_at <= run.created_at,
-                ImplementationRun.status.in_([JobStatus.queued, JobStatus.running]),
+                ImplementationRun.status.in_(statuses),
             )
         )
         is not None
     )
+
+
+def resume_queued_project_actions() -> None:
+    with SessionLocal() as db:
+        recoverable = list(
+            db.scalars(
+                select(ProjectActionRun).where(
+                    ProjectActionRun.status == JobStatus.interrupted,
+                    ProjectActionRun.stage.in_(["waiting_solution", "failed"]),
+                )
+            ).all()
+        )
+        for run in recoverable:
+            state = dict(run.repair_state or {})
+            restart_failure = (run.last_failure or {}).get("exception_type") == "ApplicationRestart"
+            if state.get("blocker") and not (
+                restart_failure and state.get("blocker") == "internal_error"
+            ):
+                continue
+            prior_solutions = int(state.get("solution_count") or 0)
+            if not prior_solutions:
+                prior_solutions = (
+                    db.scalar(
+                        select(func.count(ActionRequest.id)).where(
+                            ActionRequest.action_type == "project_action_solution",
+                            ActionRequest.target_id == run.id,
+                            ActionRequest.status == "succeeded",
+                        )
+                    )
+                    or 0
+                )
+            if prior_solutions < 1 and not restart_failure:
+                continue
+            kinds = {item.get("kind") for item in parse_failure_diagnostics(run.last_failure or {})}
+            if "environment" in kinds:
+                continue
+            run.status = JobStatus.queued
+            run.stage = "queued"
+            run.solution_options = []
+            run.instruction = base_project_action_instruction(run.instruction)
+            run.source_fingerprint = "stale-recovery"
+            state.pop("blocker", None)
+            state.pop("internal_error", None)
+            run.repair_state = state
+            job = db.get(Job, run.job_id) if run.job_id else None
+            if job:
+                job.status = JobStatus.queued
+                job.error = None
+                job.message = "检测到可确定修复的源码错误，已恢复自动诊断"
+        db.commit()
+        run_ids = list(
+            db.scalars(
+                select(ProjectActionRun.id).where(
+                    ProjectActionRun.status == JobStatus.queued,
+                    ProjectActionRun.stage != "draft",
+                )
+            ).all()
+        )
+    for run_id in run_ids:
+        launch_project_action(run_id)
 
 
 def pending_approval(
@@ -346,26 +536,128 @@ async def repair_project_action_plan(
     run: ProjectActionRun,
     plan: ProjectActionPlan,
     failure: dict[str, Any],
+    worktree: Path,
+    evidence: dict[str, Any],
+    strategy: str,
+    forbidden_fingerprints: list[str],
 ) -> ProjectActionPlan:
-    repaired = await OpenAICompatibleClient(active_provider(db)).complete_json(
+    client = OpenAICompatibleClient(active_provider(db))
+    repaired = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
         prompt=PROJECT_ACTION_REPAIR_PROMPT.format(
             plan=json.dumps(plan.model_dump(), ensure_ascii=False)[:60_000],
-            repository=json.dumps(
-                scan_repository(Path(project.path), max_files=500),
-                ensure_ascii=False,
-            )[:60_000],
+            repository=json.dumps(scan_repository(worktree, max_files=500), ensure_ascii=False)[
+                :60_000
+            ],
             failure=json.dumps(failure, ensure_ascii=False)[:20_000],
             repair_round=run.repair_attempts + 1,
+            evidence=json.dumps(evidence, ensure_ascii=False)[:80_000],
+            strategy=strategy,
+            forbidden_fingerprints=json.dumps(forbidden_fingerprints),
             language=ui_language_name(),
         ),
         schema=ProjectActionPlan,
     )
-    validate_project_action_plan(repaired)
+    try:
+        validate_project_action_plan(
+            repaired,
+            db=db,
+            project=project,
+            action_type=run.action_type,
+            allow_contract_drift=is_upgraded_project_action(db, run)
+            or bool(repaired.diagnosis.get("shared_contract_drift")),
+            evidence=evidence,
+        )
+    except ValueError as exc:
+        repaired = await correct_project_action_plan(
+            client,
+            repaired,
+            exc,
+            json.dumps(
+                {
+                    "action_type": run.action_type,
+                    "instruction": run.instruction,
+                    "repair_round": run.repair_attempts + 1,
+                    "failure": failure,
+                },
+                ensure_ascii=False,
+            )[:25_000],
+            db=db,
+            project=project,
+            action_type=run.action_type,
+            allow_contract_drift=is_upgraded_project_action(db, run)
+            or bool(repaired.diagnosis.get("shared_contract_drift")),
+            evidence=evidence,
+        )
     return repaired
 
 
+async def generate_project_action_solution_options(
+    db: Session,
+    project: Project,
+    run: ProjectActionRun,
+    failure: dict[str, Any],
+) -> ImplementationSolutionOptions:
+    contract = ensure_project_contract(db, project)
+    return await OpenAICompatibleClient(active_provider(db)).complete_json(
+        system=PRODUCT_DESIGNER.format(language=ui_language_name()),
+        prompt=PROJECT_ACTION_SOLUTION_OPTIONS_PROMPT.format(
+            action_type=run.action_type,
+            instruction=run.instruction,
+            plan=json.dumps(run.plan, ensure_ascii=False)[:60_000],
+            failure=json.dumps(failure, ensure_ascii=False)[:25_000],
+            repository=json.dumps(
+                scan_repository(Path(project.path), max_files=700),
+                ensure_ascii=False,
+            )[:50_000],
+            contract=json.dumps(contract.snapshot, ensure_ascii=False)[:30_000],
+            language=ui_language_name(),
+        ),
+        schema=ImplementationSolutionOptions,
+    )
+
+
+def fallback_project_action_solution_options(
+    failure: dict[str, Any],
+) -> ImplementationSolutionOptions:
+    detail = str(failure.get("output") or failure.get("message") or "项目任务自动修复未能完成")
+    return ImplementationSolutionOptions(
+        summary="项目任务无法继续自动修复，请选择后续方案或输入自己的方案。",
+        options=[
+            {
+                "id": "repair_project_files",
+                "title": "重新诊断项目文件与接口",
+                "description": "基于当前 HEAD 重新扫描跨模块代码和契约，生成新的完整修复计划。",
+                "rationale": detail,
+                "tradeoffs": ["可能扩大文件修改范围"],
+                "action": "directed_repair",
+                "instruction": "重新扫描当前仓库，修复真实代码、接口和契约问题后执行完整验证。",
+            },
+            {
+                "id": "adapt_existing_environment",
+                "title": "适配当前已有环境",
+                "description": "不安装系统工具，调整依赖恢复和验证方式以使用现有环境。",
+                "rationale": detail,
+                "tradeoffs": ["部分联网验证可能改为本地可验证范围"],
+                "action": "directed_repair",
+                "instruction": "仅使用当前已安装工具和本地缓存，调整项目计划并清晰记录验证限制。",
+            },
+        ],
+    )
+
+
 async def execute_project_action(run_id: str) -> None:
+    with SessionLocal() as db:
+        run = db.get(ProjectActionRun, run_id)
+        if not run:
+            return
+        project_id = run.project_id
+    lock = project_action_locks.setdefault(project_id, asyncio.Lock())
+    async with lock:
+        await _execute_project_action_locked(run_id)
+
+
+async def _execute_project_action_locked(run_id: str) -> None:
     transaction: GitWorktreeTransaction | None = None
     with SessionLocal() as db:
         run = db.get(ProjectActionRun, run_id)
@@ -394,6 +686,22 @@ async def execute_project_action(run_id: str) -> None:
         await publish_project_action(job, project.id)
         try:
             plan = ProjectActionPlan.model_validate(run.plan)
+            current_fingerprint = source_fingerprint(project)
+            if run.source_fingerprint and run.source_fingerprint != current_fingerprint:
+                job.message = "仓库已变化，正在基于当前 HEAD 重新生成项目计划"
+                db.commit()
+                await publish_project_action(job, project.id)
+                plan = await generate_project_action_plan(
+                    db,
+                    project,
+                    run.action_type,
+                    base_project_action_instruction(run.instruction),
+                )
+                run.instruction = base_project_action_instruction(run.instruction)
+                run.plan = plan.model_dump()
+                run.source_fingerprint = current_fingerprint
+                run.impact_analysis = plan.impact_analysis
+                db.commit()
             excluded = set(run.excluded_files or [])
             while True:
                 transaction = GitWorktreeTransaction(
@@ -417,13 +725,30 @@ async def execute_project_action(run_id: str) -> None:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(str(operation.get("content") or ""))
                 failure: dict[str, Any] | None = None
+                execution_plan = with_mandatory_validation(plan, worktree)
+                try:
+                    validate_project_action_plan(
+                        execution_plan,
+                        db=db,
+                        project=project,
+                        action_type=run.action_type,
+                        allow_contract_drift=is_upgraded_project_action(db, run)
+                        or bool(execution_plan.diagnosis.get("shared_contract_drift")),
+                    )
+                except ValueError as exc:
+                    failure = {
+                        "exit_code": 126,
+                        "output": str(exc),
+                        "exception_type": "PlanEvidenceViolation",
+                        "message": "项目修复计划未通过证据与契约校验",
+                        "command_index": 0,
+                        "command_count": len(execution_plan.commands),
+                    }
                 contract_problems = [
-                    *validate_contract_snapshot(
-                        worktree, build_contract_snapshot(worktree)
-                    ),
+                    *validate_contract_snapshot(worktree, build_contract_snapshot(worktree)),
                     *validate_local_references(worktree),
                 ]
-                if contract_problems:
+                if contract_problems and not failure:
                     failure = {
                         "exit_code": 126,
                         "output": "\n".join(contract_problems),
@@ -435,22 +760,29 @@ async def execute_project_action(run_id: str) -> None:
                 job.message = "正在验证项目级变更"
                 db.commit()
                 await publish_project_action(job, project.id)
-                for command in plan.commands if not failure else []:
+                command_count = len(execution_plan.commands)
+                for command_index, command in enumerate(
+                    execution_plan.commands if not failure else [],
+                    start=1,
+                ):
+                    job.message = (
+                        f"正在执行项目命令 {command_index}/{command_count}：{command[:160]}"
+                    )
+                    db.commit()
+                    await publish_project_action(job, project.id)
                     risk, reason = classify_command(command)
                     if risk == "forbidden":
                         failure = {
                             "failed_command": command,
+                            "command_index": command_index,
+                            "command_count": command_count,
                             "exception_type": "ForbiddenCommand",
                             "message": reason,
                         }
                         break
                     if risk == "approval_required":
                         if run.auto_command_review:
-                            decision = (
-                                await assess_command_risks(
-                                    db, project, [command]
-                                )
-                            )[0]
+                            decision = (await assess_command_risks(db, project, [command]))[0]
                             if decision.risk == "safe":
                                 risk = "safe"
                         approval = pending_approval(db, run, command)
@@ -469,14 +801,8 @@ async def execute_project_action(run_id: str) -> None:
                             run.stage = "waiting_approval"
                             job.status = JobStatus.interrupted
                             job.message = "项目任务等待高风险命令审批"
-                            previous_result = (
-                                job.result
-                                if isinstance(job.result, dict)
-                                else {}
-                            )
-                            job.result = previous_result | {
-                                "project_action_id": run.id
-                            }
+                            previous_result = job.result if isinstance(job.result, dict) else {}
+                            job.result = previous_result | {"project_action_id": run.id}
                             db.commit()
                             await publish_project_action(job, project.id)
                             transaction.cleanup()
@@ -492,44 +818,289 @@ async def execute_project_action(run_id: str) -> None:
                     )
                     approval = pending_approval(db, run, command)
                     if approval and approval.status == "approved":
-                        approval.status = (
-                            "executed" if result.get("exit_code") == 0 else "failed"
-                        )
+                        approval.status = "executed" if result.get("exit_code") == 0 else "failed"
                         approval.executed_at = datetime.now(UTC)
                         approval.exit_code = result.get("exit_code")
                         approval.execution_output = str(result.get("output") or "")
                     if result.get("exit_code") != 0:
-                        failure = result | {"failed_command": command}
+                        failure = result | {
+                            "failed_command": command,
+                            "command_index": command_index,
+                            "command_count": command_count,
+                        }
                         break
                 if not failure:
+                    latest_round = db.scalar(
+                        select(ProjectActionRepairRound)
+                        .where(ProjectActionRepairRound.project_action_id == run.id)
+                        .order_by(ProjectActionRepairRound.round_number.desc())
+                    )
+                    if latest_round and latest_round.status == "generated":
+                        latest_round.progress = True
+                        latest_round.status = "validated"
+                        latest_round.validation_result = {
+                            "success": True,
+                            "commands": execution_plan.commands,
+                        }
                     break
-                transaction.cleanup()
-                transaction = None
                 run.last_failure = failure
-                if run.repair_attempts >= run.max_repairs:
-                    raise RuntimeError(str(failure.get("message") or failure))
-                repaired = await repair_project_action_plan(
-                    db, project, run, plan, failure
+                signature = failure_fingerprint(failure)
+                previous_rounds = list(
+                    db.scalars(
+                        select(ProjectActionRepairRound)
+                        .where(ProjectActionRepairRound.project_action_id == run.id)
+                        .order_by(ProjectActionRepairRound.round_number)
+                    ).all()
                 )
+                previous = previous_rounds[-1] if previous_rounds else None
+                repeated = bool(previous and previous.failure_signature == signature)
+                progress_result = (
+                    repair_progress(previous.evidence, failure)
+                    if previous and previous.status == "generated"
+                    else None
+                )
+                if previous and previous.status == "generated":
+                    previous.progress = bool(progress_result and progress_result["progressed"])
+                    previous.status = "failed"
+                    previous.validation_result = {
+                        "success": False,
+                        "failure": failure,
+                        "failure_signature": signature,
+                        "changed": not repeated,
+                        "progress": progress_result,
+                    }
+                if not run.repair_started_at:
+                    run.repair_started_at = datetime.now(UTC)
+                repair_started_at = run.repair_started_at
+                if repair_started_at.tzinfo is None:
+                    repair_started_at = repair_started_at.replace(tzinfo=UTC)
+                elapsed = datetime.now(UTC) - repair_started_at
+                expansion_level = min(
+                    2,
+                    sum(1 for item in previous_rounds if item.failure_signature == signature),
+                )
+                evidence = build_repository_diagnostic_bundle(
+                    db,
+                    project.id,
+                    worktree,
+                    failure,
+                    expansion_level=expansion_level,
+                )
+                evidence["command_index"] = int(failure.get("command_index") or 0)
+                strategy = repair_strategy(evidence, repeated)
+                previous_state = dict(run.repair_state or {})
+                no_progress_count = int(previous_state.get("no_progress_count") or 0)
+                if progress_result:
+                    no_progress_count = (
+                        0 if progress_result["progressed"] else no_progress_count + 1
+                    )
+                run.repair_state = {
+                    "effective_repairs": run.repair_attempts,
+                    "last_failure_signature": signature,
+                    "diagnostic_kind": (evidence.get("diagnostics", [{}])[0].get("kind")),
+                    "related_symbols": evidence.get("target_symbols", []),
+                    "evidence_files": [item.get("path") for item in evidence.get("files", [])[:20]],
+                    "strategy": strategy,
+                    "progress": (progress_result["progressed"] if progress_result else None),
+                    "progress_reason": (progress_result["reason"] if progress_result else ""),
+                    "no_progress_count": no_progress_count,
+                    "solution_count": int(previous_state.get("solution_count") or 0),
+                    "generation_failures": int(previous_state.get("generation_failures") or 0),
+                    "expansion_level": expansion_level,
+                    "elapsed_seconds": int(elapsed.total_seconds()),
+                }
+                kinds = {item.get("kind") for item in evidence.get("diagnostics", [])}
+                budget_exhausted = no_progress_count >= run.max_repairs
+                requires_user = "environment" in kinds or budget_exhausted
+                if requires_user:
+                    state = dict(run.repair_state or {})
+                    state["blocker"] = (
+                        "environment" if "environment" in kinds else "no_progress_budget"
+                    )
+                    run.repair_state = state
+                    try:
+                        solutions = await generate_project_action_solution_options(
+                            db, project, run, failure
+                        )
+                    except Exception:
+                        solutions = fallback_project_action_solution_options(failure)
+                    run.solution_options = solutions.model_dump()["options"]
+                    run.selected_solution = None
+                    run.status = JobStatus.interrupted
+                    run.stage = "waiting_solution"
+                    job.status = JobStatus.interrupted
+                    job.progress = 70
+                    job.error = None
+                    job.message = "项目任务需要选择后续修复方案"
+                    previous_result = job.result if isinstance(job.result, dict) else {}
+                    job.result = previous_result | {
+                        "project_action_id": run.id,
+                        "preflight": "project_action_solution_required",
+                        "solution_summary": solutions.summary,
+                    }
+                    db.commit()
+                    await publish_project_action(job, project.id)
+                    transaction.cleanup()
+                    return
+                forbidden = [
+                    item.patch_fingerprint for item in previous_rounds if item.patch_fingerprint
+                ]
+                repaired: ProjectActionPlan | None = None
+                repair_error: Exception | None = None
+                for _ in range(3):
+                    try:
+                        candidate = await repair_project_action_plan(
+                            db,
+                            project,
+                            run,
+                            plan,
+                            failure,
+                            worktree,
+                            evidence,
+                            strategy,
+                            forbidden,
+                        )
+                        candidate_fingerprint = patch_fingerprint(candidate.model_dump())
+                        if candidate_fingerprint in forbidden:
+                            forbidden.append(candidate_fingerprint)
+                            raise ValueError("模型返回了已失败的重复补丁")
+                        repaired = candidate
+                        break
+                    except Exception as exc:
+                        repair_error = exc
+                if not repaired:
+                    state = dict(run.repair_state or {})
+                    generation_failures = int(state.get("generation_failures") or 0) + 1
+                    state["generation_failures"] = generation_failures
+                    state["last_generation_error"] = str(repair_error)
+                    state["expansion_level"] = min(2, int(state.get("expansion_level") or 0) + 1)
+                    run.repair_state = state
+                    db.commit()
+                    transaction.cleanup()
+                    transaction = None
+                    if generation_failures < run.max_repairs:
+                        job.message = "修复计划未通过证据校验，正在扩大源码范围重新诊断"
+                        await publish_project_action(job, project.id)
+                        continue
+                    try:
+                        solutions = await generate_project_action_solution_options(
+                            db, project, run, failure
+                        )
+                    except Exception:
+                        solutions = fallback_project_action_solution_options(failure)
+                    run.solution_options = solutions.model_dump()["options"]
+                    state = dict(run.repair_state or {})
+                    state["blocker"] = "evidence_conflict"
+                    run.repair_state = state
+                    run.status = JobStatus.interrupted
+                    run.stage = "waiting_solution"
+                    job.status = JobStatus.interrupted
+                    job.message = "多次无法生成有证据的不同补丁，需要用户确认冲突"
+                    db.commit()
+                    await publish_project_action(job, project.id)
+                    return
+                candidate_fingerprint = patch_fingerprint(repaired.model_dump())
                 run.repair_attempts += 1
                 run.plan = repaired.model_dump()
+                state = dict(run.repair_state or {})
+                state["generation_failures"] = 0
+                state.pop("blocker", None)
+                run.repair_state = state
+                db.add(
+                    ProjectActionRepairRound(
+                        project_action_id=run.id,
+                        round_number=run.repair_attempts,
+                        diagnosis=repaired.diagnosis,
+                        strategy=repaired.repair_strategy or strategy,
+                        evidence=evidence,
+                        failure_signature=signature,
+                        patch_fingerprint=candidate_fingerprint,
+                        plan=repaired.model_dump(),
+                        progress=False,
+                        status="generated",
+                    )
+                )
                 plan = repaired
-                job.message = f"正在执行项目任务自动修复 {run.repair_attempts}/{run.max_repairs}"
+                job.message = (
+                    f"已完成 {run.repair_attempts} 次有效修复；"
+                    f"当前策略：{repaired.repair_strategy or strategy}"
+                )
                 db.commit()
                 await publish_project_action(job, project.id)
+                transaction.cleanup()
+                transaction = None
             run.stage = "integration"
             job.progress = 85
             job.message = "正在集成项目级变更"
             db.commit()
-            sha, branch = transaction.commit_and_integrate(
-                f"chore: {plan.title[:60]}"
-            )
+            previous_sha = run_git(Path(project.path), "rev-parse", "HEAD").stdout.strip()
+            sha, branch = transaction.commit_and_integrate(f"chore: {plan.title[:60]}")
+            try:
+                revisions = apply_capability_changes(
+                    db,
+                    run,
+                    plan.capability_changes,
+                    sha,
+                )
+                changed_keys = {
+                    str(snapshot.get("stable_key"))
+                    for revision in revisions
+                    for snapshot in (revision.after, revision.before)
+                    if snapshot and snapshot.get("stable_key")
+                }
+                reconciled = reconcile_capabilities_from_repository(
+                    db,
+                    project.id,
+                    Path(project.path),
+                    changed_keys,
+                )
+                reconciled_by_id = {item.id: item for item in reconciled}
+                for revision in revisions:
+                    capability = reconciled_by_id.get(revision.capability_id)
+                    if capability:
+                        revision.after = capability_snapshot(capability)
+                if changed_keys:
+                    referenced_nodes = list(
+                        db.scalars(
+                            select(DesignNode)
+                            .join(
+                                DesignScope,
+                                DesignNode.scope_id == DesignScope.id,
+                            )
+                            .where(DesignScope.project_id == project.id)
+                        ).all()
+                    )
+                    for node in referenced_nodes:
+                        refs = set((node.details or {}).get("capability_refs", []))
+                        if not refs.intersection(changed_keys):
+                            continue
+                        scope = db.get(DesignScope, node.scope_id)
+                        if scope:
+                            scope.implementation_status = "changes_pending"
+                            if scope.status == DesignStatus.implemented:
+                                scope.status = DesignStatus.awaiting_approval
+                db.flush()
+            except Exception as exc:
+                db.rollback()
+                if sha != previous_sha:
+                    run_git(
+                        Path(project.path),
+                        "revert",
+                        "--no-edit",
+                        sha,
+                        check=False,
+                    )
+                raise RuntimeError(
+                    f"共享能力更新失败，已回滚代码提交 {sha}；原 HEAD {previous_sha}"
+                ) from exc
             run.status = JobStatus.completed
             run.stage = "completed"
             run.commit_sha = sha
             run.branch = branch
             run.impact_analysis = plan.impact_analysis
             run.last_failure = None
+            run.solution_options = []
+            run.selected_solution = None
             ensure_project_contract(db, project)
             job.status = JobStatus.completed
             job.progress = 100
@@ -538,12 +1109,9 @@ async def execute_project_action(run_id: str) -> None:
                 "project_action_id": run.id,
                 "commit_sha": sha,
                 "branch": branch,
+                "capability_changes": [item.model_dump() for item in plan.capability_changes],
                 **(
-                    {
-                        "upgraded_from_implementation_id": upgraded_implementation_id(
-                            job
-                        )
-                    }
+                    {"upgraded_from_implementation_id": upgraded_implementation_id(job)}
                     if upgraded_implementation_id(job)
                     else {}
                 ),
@@ -552,9 +1120,7 @@ async def execute_project_action(run_id: str) -> None:
             if not bool(plan.impact_analysis.get("documentation_only")):
                 allowed_ids = set(
                     db.scalars(
-                        select(DesignScope.id).where(
-                            DesignScope.project_id == project.id
-                        )
+                        select(DesignScope.id).where(DesignScope.project_id == project.id)
                     ).all()
                 )
                 for item in plan.impact_analysis.get("affected", []):
@@ -566,8 +1132,24 @@ async def execute_project_action(run_id: str) -> None:
                         scope.implementation_status = "changes_pending"
                         if scope.status == DesignStatus.implemented:
                             scope.status = DesignStatus.awaiting_approval
-            db.commit()
+            try:
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                if sha != previous_sha:
+                    run_git(
+                        Path(project.path),
+                        "revert",
+                        "--no-edit",
+                        sha,
+                        check=False,
+                    )
+                raise RuntimeError("数据库提交失败，已回滚代码与共享能力变更") from exc
             await publish_project_action(job, project.id)
+            if upgraded_implementation_id(job):
+                from app.routers.implementations import launch
+
+                launch()
         except asyncio.CancelledError:
             run.status = JobStatus.cancelled
             run.stage = "failed"
@@ -577,20 +1159,28 @@ async def execute_project_action(run_id: str) -> None:
             await publish_project_action(job, project.id)
             raise
         except Exception as exc:
-            run.status = JobStatus.failed
-            run.stage = "failed"
-            run.last_failure = run.last_failure or {
+            failure = run.last_failure or {
                 "exception_type": type(exc).__name__,
                 "message": str(exc),
             }
-            job.status = JobStatus.failed
+            run.last_failure = failure
+            state = dict(run.repair_state or {})
+            state["blocker"] = "internal_error"
+            state["internal_error"] = str(exc)
+            run.repair_state = state
+            run.solution_options = []
+            run.selected_solution = None
+            run.status = JobStatus.interrupted
+            run.stage = "failed"
+            job.status = JobStatus.interrupted
             job.error = str(exc)
-            job.message = "项目功能任务失败"
-            previous_result = (
-                job.result if isinstance(job.result, dict) else {}
-            )
-            job.result = previous_result | {"project_action_id": run.id}
-            fail_upgraded_implementation(db, job, str(exc))
+            job.message = "项目任务执行器发生内部错误，可直接重试"
+            previous_result = job.result if isinstance(job.result, dict) else {}
+            job.result = previous_result | {
+                "project_action_id": run.id,
+                "preflight": "project_action_internal_error",
+                "internal_error": str(exc),
+            }
             db.commit()
             await publish_project_action(job, project.id)
         finally:

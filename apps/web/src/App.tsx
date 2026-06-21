@@ -112,6 +112,12 @@ export default function App() {
     enabled: Boolean(selectedProjectId),
     refetchInterval: 5_000,
   });
+  const actionRequestsQuery = useQuery({
+    queryKey: ["actionRequests", selectedProjectId],
+    queryFn: () => api.actionRequests(selectedProjectId!),
+    enabled: Boolean(selectedProjectId),
+    refetchInterval: 2_000,
+  });
 
   useEffect(() => {
     if (!selectedProjectId && projectsQuery.data?.length) {
@@ -144,6 +150,16 @@ export default function App() {
     }
   }, [jobs]);
 
+  useEffect(() => {
+    if (
+      actionRequestsQuery.data?.some((action) =>
+        ["queued", "running"].includes(action.status),
+      )
+    ) {
+      setActiveBottomTab("execution");
+    }
+  }, [actionRequestsQuery.data]);
+
   const projects = projectsQuery.data ?? [];
   const scopes = scopesQuery.data ?? [];
   const project = projects.find((item) => item.id === selectedProjectId);
@@ -152,9 +168,19 @@ export default function App() {
   const implementationTasks = workbenchQuery.data ?? [];
   const expansionTasks = expansionsQuery.data ?? [];
   const projectActionTasks = projectActionsQuery.data ?? [];
+  const actionRequests = useMemo(
+    () => actionRequestsQuery.data ?? [],
+    [actionRequestsQuery.data],
+  );
   const runningCount = useMemo(
-    () => jobs.filter((job) => job.status === "running" || job.status === "queued").length,
-    [jobs],
+    () =>
+      jobs.filter(
+        (job) => job.status === "running" || job.status === "queued",
+      ).length +
+      actionRequests.filter((action) =>
+        ["queued", "running"].includes(action.status),
+      ).length,
+    [actionRequests, jobs],
   );
   const queueCount =
     implementationTasks.length + expansionTasks.length + projectActionTasks.length;
@@ -169,6 +195,9 @@ export default function App() {
     });
     void queryClient.invalidateQueries({
       queryKey: ["projectActions", selectedProjectId],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["actionRequests", selectedProjectId],
     });
     void queryClient.invalidateQueries({ queryKey: ["scopes", selectedProjectId] });
   };
@@ -205,6 +234,10 @@ export default function App() {
         result: { run_id: task.run.id, approval: "rejected" },
       });
     },
+    onError: (error) => {
+      invalidateExecutionState();
+      message.error(`拒绝命令失败：${error.message}`);
+    },
   });
   const reviseCommandMutation = useMutation({
     mutationFn: ({
@@ -236,16 +269,19 @@ export default function App() {
       runId: string;
       payload: { option_id?: string; custom_solution?: string };
     }) => api.selectImplementationRepairSolution(runId, payload),
-    onSuccess: (task) => {
+    onSuccess: (action) => {
       setActiveBottomTab("execution");
       invalidateExecutionState();
+      message.success("修复方案已受理，正在后台生成计划");
       recordOperation({
         projectId: selectedProjectId,
-        message: "用户修复方案已生成并继续执行",
-        result: { run_id: task.run.id, selected_solution: true },
+        message: "用户修复方案已受理",
+        result: { action_request_id: action.id, target_id: action.target_id },
       });
     },
     onError: (error) => {
+      invalidateExecutionState();
+      message.error(`提交修复方案失败：${error.message}`);
       recordOperation({
         projectId: selectedProjectId,
         status: "failed",
@@ -264,6 +300,7 @@ export default function App() {
     }) => api.updateImplementationQueueItem(runId, patch),
     onSuccess: () => {
       invalidateExecutionState();
+      message.success("队列设置已保存");
     },
     onError: (error) => {
       recordOperation({
@@ -297,20 +334,81 @@ export default function App() {
   });
   const retryProjectActionMutation = useMutation({
     mutationFn: api.retryProjectAction,
-    onSuccess: invalidateExecutionState,
-    onError: (error) => message.error(error.message),
+    onSuccess: () => {
+      invalidateExecutionState();
+      message.success("项目任务已重新排队");
+    },
+    onError: (error) => message.error(`项目任务重试失败：${error.message}`),
   });
   const approveProjectCommandMutation = useMutation({
     mutationFn: (approvalId: string) =>
       api.approveProjectActionCommand(approvalId),
-    onSuccess: invalidateExecutionState,
-    onError: (error) => message.error(error.message),
+    onSuccess: () => {
+      invalidateExecutionState();
+      message.success("已批准项目命令执行一次");
+    },
+    onError: (error) => message.error(`批准项目命令失败：${error.message}`),
   });
   const rejectProjectCommandMutation = useMutation({
     mutationFn: (approvalId: string) =>
       api.rejectProjectActionCommand(approvalId),
-    onSuccess: invalidateExecutionState,
-    onError: (error) => message.error(error.message),
+    onSuccess: () => {
+      invalidateExecutionState();
+      message.success("已拒绝项目命令");
+    },
+    onError: (error) => message.error(`拒绝项目命令失败：${error.message}`),
+  });
+  const updateProjectAutoReviewMutation = useMutation({
+    mutationFn: ({
+      runId,
+      enabled,
+    }: {
+      runId: string;
+      enabled: boolean;
+    }) => api.updateProjectActionAutoReview(runId, enabled),
+    onSuccess: (run) => {
+      invalidateExecutionState();
+      message.success(
+        run.auto_command_review
+          ? "已开启项目命令自动审核"
+          : "已关闭项目命令自动审核",
+      );
+    },
+    onError: (error) =>
+      message.error(`更新项目自动审核失败：${error.message}`),
+  });
+  const selectProjectSolutionMutation = useMutation({
+    mutationFn: ({
+      runId,
+      payload,
+    }: {
+      runId: string;
+      payload: { option_id?: string; custom_solution?: string };
+    }) => api.selectProjectActionSolution(runId, payload),
+    onSuccess: () => {
+      invalidateExecutionState();
+      message.success("项目修复方案已受理，正在后台生成计划");
+    },
+    onError: (error) => {
+      invalidateExecutionState();
+      message.error(`提交项目修复方案失败：${error.message}`);
+    },
+  });
+  const retryActionRequestMutation = useMutation({
+    mutationFn: api.retryActionRequest,
+    onSuccess: () => {
+      invalidateExecutionState();
+      message.success("后台操作已重新排队");
+    },
+    onError: (error) => message.error(`重试后台操作失败：${error.message}`),
+  });
+  const cancelActionRequestMutation = useMutation({
+    mutationFn: api.cancelActionRequest,
+    onSuccess: () => {
+      invalidateExecutionState();
+      message.success("后台操作已取消");
+    },
+    onError: (error) => message.error(`取消后台操作失败：${error.message}`),
   });
   const retryQueueMutation = useMutation({
     mutationFn: (runId: string) => api.retryImplementation(runId),
@@ -369,22 +467,32 @@ export default function App() {
     mutationFn: (runId: string) => api.completeImplementation(runId),
     onSuccess: (run) => {
       invalidateExecutionState();
+      message.success("实现任务已标记完成");
       recordOperation({
         projectId: selectedProjectId,
         message: "实现队列任务已手动完成",
         result: { run_id: run.id, scope_id: run.scope_id },
       });
     },
+    onError: (error) => {
+      invalidateExecutionState();
+      message.error(`标记完成失败：${error.message}`);
+    },
   });
   const cancelQueueMutation = useMutation({
     mutationFn: (jobId: string) => api.cancelJob(jobId),
     onSuccess: (job) => {
       invalidateExecutionState();
+      message.success("任务已取消");
       recordOperation({
         projectId: selectedProjectId,
         message: "实现队列任务已取消",
         result: { job_id: job.id },
       });
+    },
+    onError: (error) => {
+      invalidateExecutionState();
+      message.error(`取消任务失败：${error.message}`);
     },
   });
   const resizePanel = (
@@ -675,6 +783,7 @@ export default function App() {
               <ExecutionPanel
                 tasks={implementationTasks}
                 projectActions={projectActionTasks}
+                actionRequests={actionRequests}
                 open
                 decidingApprovalId={
                   approveCommandMutation.isPending
@@ -691,6 +800,12 @@ export default function App() {
                 selectingSolutionRunId={
                   selectSolutionMutation.isPending
                     ? selectSolutionMutation.variables?.runId
+                    : undefined
+                }
+                selectingSolutionOptionId={
+                  selectSolutionMutation.isPending
+                    ? selectSolutionMutation.variables?.payload.option_id ??
+                      "__custom__"
                     : undefined
                 }
                 retryingRunId={
@@ -736,6 +851,50 @@ export default function App() {
                 }
                 onRejectProjectCommand={(approval) =>
                   rejectProjectCommandMutation.mutate(approval.id)
+                }
+                updatingProjectAutoReviewId={
+                  updateProjectAutoReviewMutation.isPending
+                    ? updateProjectAutoReviewMutation.variables?.runId
+                    : undefined
+                }
+                selectingProjectSolutionId={
+                  selectProjectSolutionMutation.isPending
+                    ? selectProjectSolutionMutation.variables?.runId
+                    : undefined
+                }
+                selectingProjectSolutionOptionId={
+                  selectProjectSolutionMutation.isPending
+                    ? selectProjectSolutionMutation.variables?.payload
+                        .option_id ?? "__custom__"
+                    : undefined
+                }
+                onToggleProjectAutoReview={(run, enabled) =>
+                  updateProjectAutoReviewMutation.mutate({
+                    runId: run.id,
+                    enabled,
+                  })
+                }
+                onSelectProjectSolution={(run, payload) =>
+                  selectProjectSolutionMutation.mutate({
+                    runId: run.id,
+                    payload,
+                  })
+                }
+                onRetryActionRequest={(action) =>
+                  retryActionRequestMutation.mutate(action.id)
+                }
+                onCancelActionRequest={(action) =>
+                  cancelActionRequestMutation.mutate(action.id)
+                }
+                retryingActionRequestId={
+                  retryActionRequestMutation.isPending
+                    ? retryActionRequestMutation.variables
+                    : undefined
+                }
+                cancellingActionRequestId={
+                  cancelActionRequestMutation.isPending
+                    ? cancelActionRequestMutation.variables
+                    : undefined
                 }
               />
             )}

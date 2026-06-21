@@ -48,16 +48,27 @@ export function RuntimePanel({ projectId }: Props) {
     void queryClient.invalidateQueries({ queryKey: ["runtimeSessions", projectId] });
   const startMutation = useMutation({
     mutationFn: api.startRuntime,
-    onSuccess: invalidate,
-    onError: (error) => message.error(error.message),
+    onSuccess: () => {
+      invalidate();
+      message.success("启动命令已提交");
+    },
+    onError: (error) => message.error(`启动失败：${error.message}`),
   });
   const stopMutation = useMutation({
     mutationFn: api.stopRuntime,
-    onSuccess: invalidate,
+    onSuccess: () => {
+      invalidate();
+      message.success("运行任务已停止");
+    },
+    onError: (error) => message.error(`停止失败：${error.message}`),
   });
   const restartMutation = useMutation({
     mutationFn: api.restartRuntime,
-    onSuccess: invalidate,
+    onSuccess: () => {
+      invalidate();
+      message.success("运行任务已重新启动");
+    },
+    onError: (error) => message.error(`重启失败：${error.message}`),
   });
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -67,16 +78,22 @@ export function RuntimePanel({ projectId }: Props) {
         : api.createStartupConfig(projectId!, values);
     },
     onSuccess: () => {
+      const wasEditing = Boolean(editing);
       setEditorOpen(false);
       setEditing(undefined);
       form.resetFields();
       void queryClient.invalidateQueries({ queryKey: ["startupConfigs", projectId] });
+      message.success(wasEditing ? "启动配置已更新" : "启动配置已创建");
     },
+    onError: (error) => message.error(`保存启动配置失败：${error.message}`),
   });
   const deleteMutation = useMutation({
     mutationFn: api.deleteStartupConfig,
-    onSuccess: () =>
-      void queryClient.invalidateQueries({ queryKey: ["startupConfigs", projectId] }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["startupConfigs", projectId] });
+      message.success("启动配置已删除");
+    },
+    onError: (error) => message.error(`删除启动配置失败：${error.message}`),
   });
   const configById = useMemo(
     () => new Map((configsQuery.data ?? []).map((config) => [config.id, config])),

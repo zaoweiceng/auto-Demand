@@ -31,7 +31,7 @@ import { api } from "../api";
 import type {
   ProjectActionCatalogItem,
   ProjectActionRun,
-  SharedResource,
+  SharedCapability,
   TechnologyItem,
 } from "../types";
 
@@ -44,9 +44,10 @@ const emptyShared = {
   category: "other" as const,
   name: "",
   signature: "",
-  description: "",
+  summary: "",
   provider: "",
   source: "manual",
+  status: "ready" as const,
   implementation_status: "planned" as const,
   details: {
     protocol: "",
@@ -115,8 +116,13 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     queryFn: () => api.technology(projectId),
   });
   const sharedQuery = useQuery({
-    queryKey: ["shared", projectId],
-    queryFn: () => api.sharedResources(projectId),
+    queryKey: ["capabilities", projectId],
+    queryFn: () => api.capabilities(projectId),
+  });
+  const candidatesQuery = useQuery({
+    queryKey: ["capabilityCandidates", projectId],
+    queryFn: () => api.capabilityCandidates(projectId),
+    refetchInterval: 5_000,
   });
   const actionCatalogQuery = useQuery({
     queryKey: ["projectActionCatalog", projectId],
@@ -131,12 +137,15 @@ export function ProjectOverviewTabs({ projectId }: Props) {
   const [summary, setSummary] = useState("");
   const [items, setItems] = useState<TechnologyItem[]>([]);
   const [sharedOpen, setSharedOpen] = useState(false);
-  const [editingShared, setEditingShared] = useState<SharedResource>();
+  const [editingShared, setEditingShared] = useState<SharedCapability>();
+  const [acceptingCandidateId, setAcceptingCandidateId] = useState<string>();
   const [selectedAction, setSelectedAction] =
     useState<ProjectActionCatalogItem>();
   const [actionInstruction, setActionInstruction] = useState("");
   const [licenseType, setLicenseType] = useState<string>();
   const [actionDraft, setActionDraft] = useState<ProjectActionRun>();
+  const [dismissedActionDraftId, setDismissedActionDraftId] =
+    useState<string>();
   const [excludedFiles, setExcludedFiles] = useState<string[]>([]);
   const [autoCommandReview, setAutoCommandReview] = useState(false);
   const [form] = Form.useForm();
@@ -149,6 +158,30 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     setItems(technologyQuery.data.content.items);
   }, [technologyQuery.data]);
 
+  useEffect(() => {
+    if (actionDraft || !projectActionsQuery.data || !actionCatalogQuery.data) {
+      return;
+    }
+    const latestDraft = projectActionsQuery.data.find(
+      (run) => run.stage === "draft",
+    );
+    if (!latestDraft || latestDraft.id === dismissedActionDraftId) return;
+    setActionDraft(latestDraft);
+    setSelectedAction(
+      actionCatalogQuery.data.find(
+        (item) => item.action_type === latestDraft.action_type,
+      ),
+    );
+    setActionInstruction(latestDraft.instruction ?? "");
+    setExcludedFiles(latestDraft.excluded_files ?? []);
+    setAutoCommandReview(latestDraft.auto_command_review);
+  }, [
+    actionCatalogQuery.data,
+    actionDraft,
+    dismissedActionDraftId,
+    projectActionsQuery.data,
+  ]);
+
   const saveTechnology = useMutation({
     mutationFn: () => api.saveTechnology(projectId, { summary, items }),
     onSuccess: () => {
@@ -156,6 +189,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
       void queryClient.invalidateQueries({ queryKey: ["technology", projectId] });
       void queryClient.invalidateQueries({ queryKey: ["scopes", projectId] });
     },
+    onError: (error) => message.error(`保存技术路线失败：${error.message}`),
   });
   const approveTechnology = useMutation({
     mutationFn: () => api.approveTechnology(projectId),
@@ -163,30 +197,71 @@ export function ProjectOverviewTabs({ projectId }: Props) {
       message.success("技术路线已确认");
       void queryClient.invalidateQueries({ queryKey: ["technology", projectId] });
     },
+    onError: (error) => message.error(`确认技术路线失败：${error.message}`),
   });
   const saveShared = useMutation({
     mutationFn: async () => {
       const value = await form.validateFields();
+      const details = value.details ?? {};
       const payload = {
-        ...emptyShared,
-        ...value,
         stable_key: value.stable_key || undefined,
+        category: value.category,
+        name: value.name,
+        summary: value.summary ?? "",
+        provider: value.provider ?? "",
+        source: value.source ?? "manual",
+        status: value.status ?? "ready",
+        implementation_status: value.implementation_status ?? "planned",
+        instructions: {
+          signature: value.signature ?? "",
+          location: details.location ?? "",
+          authentication: details.authentication ?? "",
+          credential_ref: details.credential_ref ?? "",
+          call_instructions: details.call_instructions ?? "",
+          input_example: details.input_example || undefined,
+          output_schema: details.output_schema || undefined,
+          extras: Object.fromEntries(
+            Object.entries(details).filter(
+              ([key]) =>
+                ![
+                  "location",
+                  "authentication",
+                  "credential_ref",
+                  "call_instructions",
+                  "input_example",
+                  "output_schema",
+                ].includes(key),
+            ),
+          ),
+        },
       };
-      return editingShared
-        ? api.updateSharedResource(editingShared.id, payload)
-        : api.createSharedResource(projectId, payload);
+      return acceptingCandidateId
+        ? api.acceptCapabilityCandidate(acceptingCandidateId, payload)
+        : editingShared
+        ? api.updateCapability(editingShared.id, payload)
+        : api.createCapability(projectId, payload);
     },
     onSuccess: () => {
+      const wasEditing = Boolean(editingShared);
       setSharedOpen(false);
       setEditingShared(undefined);
+      setAcceptingCandidateId(undefined);
       form.resetFields();
-      void queryClient.invalidateQueries({ queryKey: ["shared", projectId] });
+      void queryClient.invalidateQueries({ queryKey: ["capabilities", projectId] });
+      void queryClient.invalidateQueries({
+        queryKey: ["capabilityCandidates", projectId],
+      });
+      message.success(wasEditing ? "共享能力已更新" : "共享能力已新增");
     },
+    onError: (error) => message.error(`保存共享能力失败：${error.message}`),
   });
   const deleteShared = useMutation({
-    mutationFn: api.deleteSharedResource,
-    onSuccess: () =>
-      void queryClient.invalidateQueries({ queryKey: ["shared", projectId] }),
+    mutationFn: api.deleteCapability,
+    onSuccess: () => {
+      message.success("共享能力已删除");
+      void queryClient.invalidateQueries({ queryKey: ["capabilities", projectId] });
+    },
+    onError: (error) => message.error(`删除共享能力失败：${error.message}`),
   });
   const refreshProjectActions = () => {
     void queryClient.invalidateQueries({
@@ -205,6 +280,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
         license_type: licenseType,
       }),
     onSuccess: (run) => {
+      setDismissedActionDraftId(undefined);
       setActionDraft(run);
       setExcludedFiles([]);
       message.success("项目功能计划已生成，请检查后确认");
@@ -233,6 +309,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
       }),
     onSuccess: () => {
       setActionDraft(undefined);
+      setDismissedActionDraftId(undefined);
       setSelectedAction(undefined);
       setActionInstruction("");
       setLicenseType(undefined);
@@ -260,7 +337,14 @@ export function ProjectOverviewTabs({ projectId }: Props) {
       decision === "approve"
         ? api.approveProjectActionCommand(approvalId)
         : api.rejectProjectActionCommand(approvalId),
-    onSuccess: refreshProjectActions,
+    onSuccess: (_run, variables) => {
+      message.success(
+        variables.decision === "approve"
+          ? "已批准项目命令执行一次"
+          : "已拒绝项目命令",
+      );
+      refreshProjectActions();
+    },
     onError: (error) => message.error(error.message),
   });
   const reviseProjectActionCommand = useMutation({
@@ -278,16 +362,53 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     onError: (error) => message.error(error.message),
   });
 
-  const openShared = (item?: SharedResource) => {
-    setEditingShared(item);
+  const openShared = async (item?: SharedCapability) => {
+    setAcceptingCandidateId(undefined);
+    const detail = item ? await api.capabilityInstructions(item.id) : undefined;
+    setEditingShared(detail);
+    const instructions = detail?.instructions;
     form.setFieldsValue(
-      item
+      detail
         ? {
-            ...item,
-            details: { ...emptyShared.details, ...item.details },
+            ...detail,
+            signature: instructions?.signature ?? "",
+            details: {
+              ...emptyShared.details,
+              ...(instructions?.extras ?? {}),
+              location: instructions?.location ?? "",
+              authentication: instructions?.authentication ?? "",
+              credential_ref: instructions?.credential_ref ?? "",
+              call_instructions: instructions?.call_instructions ?? "",
+              input_example: instructions?.input_example ?? "",
+              output_schema: instructions?.output_schema ?? "",
+            },
           }
         : emptyShared,
     );
+    setSharedOpen(true);
+  };
+  const reviewCandidate = (candidate: NonNullable<typeof candidatesQuery.data>[number]) => {
+    setEditingShared(undefined);
+    setAcceptingCandidateId(candidate.id);
+    form.setFieldsValue({
+      ...emptyShared,
+      category: candidate.category,
+      name: candidate.name,
+      summary: candidate.summary,
+      provider: candidate.provider,
+      source: "extracted",
+      signature: candidate.instructions.signature ?? "",
+      details: {
+        ...emptyShared.details,
+        ...(candidate.instructions.extras ?? {}),
+        location: candidate.instructions.location ?? "",
+        authentication: candidate.instructions.authentication ?? "",
+        credential_ref: candidate.instructions.credential_ref ?? "",
+        call_instructions: candidate.instructions.call_instructions ?? "",
+        input_example: candidate.instructions.input_example ?? "",
+        output_schema: candidate.instructions.output_schema ?? "",
+      },
+    });
     setSharedOpen(true);
   };
 
@@ -398,7 +519,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
             label: `共享信息 ${sharedQuery.data?.length ?? 0}`,
             children: (
               <div className="overview-editor">
-                <Button icon={<PlusOutlined />} onClick={() => openShared()}>
+                <Button icon={<PlusOutlined />} onClick={() => void openShared()}>
                   添加共享能力
                 </Button>
                 <List
@@ -412,7 +533,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                           key="edit"
                           type="text"
                           icon={<EditOutlined />}
-                          onClick={() => openShared(item)}
+                          onClick={() => void openShared(item)}
                         />,
                         <Button
                           key="delete"
@@ -436,15 +557,10 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                         description={
                           <div className="shared-resource-description">
                             <span>
-                              {item.signature || item.description || item.provider}
+                              {item.summary || item.provider}
                             </span>
-                            {item.category.startsWith("external_") && (
-                              <small>
-                                调用入口：{String(item.details.location ?? "未填写")}
-                                <br />
-                                调用方式：
-                                {String(item.details.call_instructions ?? "未填写")}
-                              </small>
+                            {item.status === "needs_review" && (
+                              <small>使用说明不完整，审核完成前不会提供给模型。</small>
                             )}
                           </div>
                         }
@@ -452,6 +568,52 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                     </List.Item>
                   )}
                 />
+                {(candidatesQuery.data ?? []).some(
+                  (item) => item.status === "pending",
+                ) && (
+                  <>
+                    <Divider />
+                    <strong>待审核候选</strong>
+                    <List
+                      size="small"
+                      dataSource={(candidatesQuery.data ?? []).filter(
+                        (item) => item.status === "pending",
+                      )}
+                      renderItem={(candidate) => (
+                        <List.Item
+                          actions={[
+                            <Button
+                              key="accept"
+                              size="small"
+                              type="primary"
+                              onClick={() => reviewCandidate(candidate)}
+                            >
+                              审核并接受
+                            </Button>,
+                            <Button
+                              key="reject"
+                              size="small"
+                              onClick={() =>
+                                api.rejectCapabilityCandidate(candidate.id).then(() =>
+                                  queryClient.invalidateQueries({
+                                    queryKey: ["capabilityCandidates", projectId],
+                                  }),
+                                )
+                              }
+                            >
+                              拒绝
+                            </Button>,
+                          ]}
+                        >
+                          <List.Item.Meta
+                            title={candidate.name}
+                            description={candidate.summary || candidate.rationale}
+                          />
+                        </List.Item>
+                      )}
+                    />
+                  </>
+                )}
               </div>
             ),
           },
@@ -668,7 +830,10 @@ export function ProjectOverviewTabs({ projectId }: Props) {
         okText="确认并提交执行"
         confirmLoading={approveProjectAction.isPending}
         onOk={() => approveProjectAction.mutate()}
-        onCancel={() => setActionDraft(undefined)}
+        onCancel={() => {
+          setDismissedActionDraftId(actionDraft?.id);
+          setActionDraft(undefined);
+        }}
         footer={(_, { OkBtn, CancelBtn }) => (
           <Space wrap>
             <CancelBtn />
@@ -731,15 +896,41 @@ export function ProjectOverviewTabs({ projectId }: Props) {
             <pre>{actionDraft?.plan.commands.join("\n")}</pre>
           </>
         )}
+        {(actionDraft?.plan.capability_changes?.length ?? 0) > 0 && (
+          <>
+            <Divider />
+            <strong>共享能力变更</strong>
+            {(actionDraft?.plan.capability_changes ?? []).map(
+              (change, index) => (
+                <Typography.Paragraph
+                  key={`${change.action}-${change.stable_key ?? index}`}
+                >
+                  <Tag>{change.action}</Tag>
+                  {change.stable_key || change.capability?.name}：{change.reason}
+                  {change.affected_consumers.length > 0
+                    ? `（消费者：${change.affected_consumers.join("、")}）`
+                    : ""}
+                </Typography.Paragraph>
+              ),
+            )}
+          </>
+        )}
       </Modal>
       <Modal
-        title={editingShared ? "编辑共享能力" : "添加共享能力"}
+        title={
+          acceptingCandidateId
+            ? "审核能力候选"
+            : editingShared
+              ? "编辑共享能力"
+              : "添加共享能力"
+        }
         open={sharedOpen}
         confirmLoading={saveShared.isPending}
         onOk={() => saveShared.mutate()}
         onCancel={() => {
           setSharedOpen(false);
           setEditingShared(undefined);
+          setAcceptingCandidateId(undefined);
         }}
       >
         <Form form={form} layout="vertical" initialValues={emptyShared}>
@@ -755,7 +946,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
           <Form.Item name="provider" label="提供方">
             <Input />
           </Form.Item>
-          <Form.Item name="description" label="说明">
+          <Form.Item name="summary" label="说明">
             <Input.TextArea rows={3} />
           </Form.Item>
           {isExternal && (

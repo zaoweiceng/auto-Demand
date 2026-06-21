@@ -26,11 +26,16 @@ from app.models import (
     Project,
     ProviderConfig,
     RepositoryAnalysisRun,
-    SharedResource,
+    SharedCapability,
     TechnologyRoute,
 )
 from app.schemas import ArchitecturePayload, JobRead, RepositoryAnalysisRead
 from app.secrets import get_api_key
+from app.services.capabilities import (
+    capability_stable_key,
+    consolidate_project_capabilities,
+    find_capability,
+)
 from app.services.design import (
     active_provider,
     create_intake,
@@ -41,7 +46,6 @@ from app.services.design import (
 )
 from app.services.llm import OpenAICompatibleClient
 from app.services.prompts import PRODUCT_DESIGNER
-from app.services.shared_catalog import shared_stable_key
 from app.services.workspace import scan_repository
 
 try:
@@ -58,12 +62,25 @@ ANALYZABLE_SUFFIXES = {
     ".jsx": "javascript",
     ".rs": "rust",
     ".go": "go",
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".hh": "cpp",
+    ".hpp": "cpp",
     ".java": "java",
     ".kt": "kotlin",
+    ".kts": "kotlin",
     ".rb": "ruby",
     ".php": "php",
     ".cs": "c_sharp",
     ".swift": "swift",
+    ".m": "objective_c",
+    ".mm": "objective_c",
+    ".dart": "dart",
+    ".scala": "scala",
+    ".lua": "lua",
 }
 GENERATED_PATTERNS = (
     re.compile(r"(^|/)(vendor|generated|migrations|fixtures|snapshots?)(/|$)", re.I),
@@ -76,11 +93,15 @@ SYMBOL_NODE_TYPES = {
     "function_declaration": "function",
     "method_definition": "function",
     "method_declaration": "function",
+    "function_declarator": "function",
     "interface_declaration": "interface",
     "type_alias_declaration": "type",
     "struct_item": "type",
     "enum_item": "type",
     "trait_item": "interface",
+    "class_specifier": "component",
+    "struct_specifier": "type",
+    "enum_specifier": "type",
 }
 running_analyses: dict[str, asyncio.Task] = {}
 
@@ -229,6 +250,12 @@ def import_targets(text: str, suffix: str) -> list[str]:
             re.compile(r"^\s*from\s+([.\w]+)\s+import\s+", re.MULTILINE),
             re.compile(r"^\s*import\s+([.\w]+)", re.MULTILINE),
         )
+    elif suffix in {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp"}:
+        patterns = (re.compile(r'^\s*#include\s*[<"]([^>"]+)[>"]', re.MULTILINE),)
+    elif suffix in {".java", ".kt", ".kts", ".scala"}:
+        patterns = (re.compile(r"^\s*import\s+([\w.*]+)", re.MULTILINE),)
+    elif suffix in {".cs"}:
+        patterns = (re.compile(r"^\s*using\s+([\w.]+)", re.MULTILINE),)
     else:
         patterns = (
             re.compile(r"(?:from\s+|require\()[\"']([^\"']+)[\"']"),
@@ -247,16 +274,60 @@ def fallback_symbols(text: str, suffix: str, path: str) -> list[SymbolFact]:
         ),
         (
             "function",
-            re.compile(
-                r"\b(?:export\s+)?(?:async\s+)?(?:function|def|func|fn)\s+([A-Za-z_]\w*)"
-            ),
+            re.compile(r"\b(?:export\s+)?(?:async\s+)?(?:function|def|func|fn)\s+([A-Za-z_]\w*)"),
         ),
     ]
+    if suffix == ".go":
+        patterns.append(
+            (
+                "function",
+                re.compile(r"(?m)^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\("),
+            )
+        )
+    if suffix in {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp"}:
+        patterns.append(
+            (
+                "function",
+                re.compile(
+                    r"(?m)^\s*(?:(?:static|inline|extern|virtual|constexpr|"
+                    r"friend|explicit)\s+)*(?:[A-Za-z_]\w*(?:::\w+)?"
+                    r"[\s*&:<>,\[\]]+)+([A-Za-z_]\w*)\s*\([^;{}]*\)"
+                    r"\s*(?:const\s*)?(?:noexcept\s*)?(?:\{|;)"
+                ),
+            )
+        )
+    if suffix in {".java", ".kt", ".kts", ".cs", ".scala", ".swift"}:
+        patterns.append(
+            (
+                "function",
+                re.compile(
+                    r"(?m)^\s*(?:(?:public|protected|private|internal|static|"
+                    r"final|open|override|async|synchronized|abstract|virtual)"
+                    r"\s+)*(?:fun\s+|func\s+|(?:[\w<>,.?\[\]]+\s+)+)"
+                    r"([A-Za-z_]\w*)\s*\("
+                ),
+            )
+        )
+    if suffix in {".rb", ".php", ".lua"}:
+        patterns.append(
+            (
+                "function",
+                re.compile(r"(?m)^\s*(?:def|function)\s+([A-Za-z_]\w*)"),
+            )
+        )
     result: list[SymbolFact] = []
     for kind, pattern in patterns:
         for match in pattern.finditer(text):
             name = match.group(1)
-            if name.startswith("_"):
+            if name.startswith("_") or name in {
+                "if",
+                "for",
+                "while",
+                "switch",
+                "catch",
+                "return",
+                "sizeof",
+            }:
                 continue
             line = text.count("\n", 0, match.start()) + 1
             result.append(
@@ -266,8 +337,7 @@ def fallback_symbols(text: str, suffix: str, path: str) -> list[SymbolFact]:
                     line_start=line,
                     line_end=line,
                     exported=(
-                        "export" in match.group(0)
-                        or suffix not in {".ts", ".tsx", ".js", ".jsx"}
+                        "export" in match.group(0) or suffix not in {".ts", ".tsx", ".js", ".jsx"}
                     ),
                     evidence_id=evidence_id("symbol", path, line, name),
                 )
@@ -346,9 +416,7 @@ def resolve_import(import_name: str, source: FileFact, files: list[FileFact]) ->
 
 
 def clear_existing_design(db: Session, project_id: str) -> None:
-    scopes = list(
-        db.scalars(select(DesignScope).where(DesignScope.project_id == project_id)).all()
-    )
+    scopes = list(db.scalars(select(DesignScope).where(DesignScope.project_id == project_id)).all())
     for scope in scopes:
         db.delete(scope)
     db.flush()
@@ -571,11 +639,7 @@ def create_static_scopes(
                 **source_module.details,
                 "dependencies": dependencies,
                 "relation_evidence_refs": sorted(
-                    {
-                        item["evidence_ref"]
-                        for item in dependencies
-                        if item.get("evidence_ref")
-                    }
+                    {item["evidence_ref"] for item in dependencies if item.get("evidence_ref")}
                 ),
             }
     db.flush()
@@ -649,13 +713,9 @@ def validate_architecture_evidence(
     if received_keys != expected_keys:
         missing = sorted(expected_keys - received_keys)
         unknown = sorted(received_keys - expected_keys)
-        raise ValueError(
-            f"模型修改了仓库节点集合；缺失={missing[:5]}，未知={unknown[:5]}"
-        )
+        raise ValueError(f"模型修改了仓库节点集合；缺失={missing[:5]}，未知={unknown[:5]}")
     layer_keys = {
-        node.key
-        for node in architecture.nodes
-        if node.details.get("architecture_role") == "layer"
+        node.key for node in architecture.nodes if node.details.get("architecture_role") == "layer"
     }
     for node in architecture.nodes:
         refs = node.details.get("evidence_refs", [])
@@ -663,9 +723,7 @@ def validate_architecture_evidence(
             raise ValueError(f"模型返回的节点 {node.key} 缺少源码证据")
         unknown_refs = sorted(set(map(str, refs)) - known_evidence)
         if unknown_refs:
-            raise ValueError(
-                f"模型返回的节点 {node.key} 引用了未知证据：{unknown_refs[:5]}"
-            )
+            raise ValueError(f"模型返回的节点 {node.key} 引用了未知证据：{unknown_refs[:5]}")
         if (
             node.details.get("architecture_role") == "module"
             and node.parent_node_id not in layer_keys
@@ -772,6 +830,9 @@ def infer_project_metadata(project: Project) -> None:
 
 
 def approve_imported_design(db: Session, project: Project) -> None:
+    capabilities = list(
+        db.scalars(select(SharedCapability).where(SharedCapability.project_id == project.id)).all()
+    )
     scopes = list(
         db.scalars(
             select(DesignScope)
@@ -798,28 +859,37 @@ def approve_imported_design(db: Session, project: Project) -> None:
             if not category:
                 continue
             signature = str((node.details or {}).get("signature") or "")
-            key = shared_stable_key(category, node.label, signature, node.details)
-            existing = db.scalar(
-                select(SharedResource).where(
-                    SharedResource.project_id == project.id,
-                    SharedResource.stable_key == key,
-                )
+            instructions = {"signature": signature, "extras": node.details}
+            key = capability_stable_key(category, node.label, instructions)
+            existing = find_capability(
+                capabilities,
+                category,
+                node.label,
+                instructions,
+                provider=scope.name,
+                summary=node.description,
             )
             if not existing:
-                db.add(
-                    SharedResource(
-                        project_id=project.id,
-                        stable_key=key,
-                        category=category,
-                        name=node.label,
-                        signature=signature,
-                        description=node.description,
-                        provider=scope.name,
-                        source="repository",
-                        implementation_status="implemented",
-                        details=node.details,
-                    )
+                existing = SharedCapability(
+                    project_id=project.id,
+                    stable_key=key,
+                    category=category,
+                    name=node.label,
+                    summary=node.description,
+                    provider=scope.name,
+                    source="repository",
+                    status="ready",
+                    implementation_status="implemented",
+                    instructions=instructions,
                 )
+                db.add(existing)
+                capabilities.append(existing)
+            else:
+                existing.source = "repository"
+                existing.implementation_status = "implemented"
+                if signature:
+                    existing.instructions = instructions
+    consolidate_project_capabilities(db, project.id)
 
 
 async def publish(run: RepositoryAnalysisRun, job: Job | None) -> None:
@@ -912,9 +982,7 @@ async def execute_repository_analysis(run_id: str) -> None:
                 facts = facts_from_snapshot(run.evidence_snapshot)
                 fact_by_path = {fact.path: fact for fact in facts}
                 selected = [
-                    branch
-                    for branch in run.failed_branches
-                    if branch.get("branch_id") in retry_ids
+                    branch for branch in run.failed_branches if branch.get("branch_id") in retry_ids
                 ]
                 remaining = [
                     branch
@@ -961,10 +1029,7 @@ async def execute_repository_analysis(run_id: str) -> None:
                 await publish(run, job)
                 branch_retry_completed = True
 
-            if (
-                run.status in {"queued", "interrupted", "failed"}
-                and not branch_retry_completed
-            ):
+            if run.status in {"queued", "interrupted", "failed"} and not branch_retry_completed:
                 run.status = "scanning"
                 run.progress = 2
                 run.message = "正在扫描仓库并提取源码证据"
@@ -1085,9 +1150,7 @@ async def execute_repository_analysis(run_id: str) -> None:
                 job.progress = 100
                 job.message = run.message
                 job.error = (
-                    str(run.failed_branches[0].get("error"))
-                    if run.failed_branches
-                    else None
+                    str(run.failed_branches[0].get("error")) if run.failed_branches else None
                 )
                 job.result = {
                     "analysis_id": run.id,

@@ -1,4 +1,5 @@
 import type {
+  ActionRequest,
   AppSettings,
   ArchitecturePreview,
   DesignRevision,
@@ -16,7 +17,10 @@ import type {
   RepositoryAnalysis,
   ScopeGraph,
   RuntimeSession,
-  SharedResource,
+  CapabilityCandidate,
+  ChangeSetPlanRevision,
+  ProjectChangeSet,
+  SharedCapability,
   StartupConfig,
   TechnologyRoute,
   TechnologyItem,
@@ -24,6 +28,10 @@ import type {
 import i18n from "./i18n";
 
 const API = "/api/v1";
+
+function idempotencyKey(prefix: string): string {
+  return `${prefix}:${crypto.randomUUID()}`;
+}
 
 export class ApiError extends Error {
   constructor(
@@ -107,6 +115,16 @@ export const api = {
     path?: string;
     kind: "new" | "existing";
     share_repository_context?: boolean;
+    capabilities?: Array<{
+      category: SharedCapability["category"];
+      name: string;
+      summary?: string;
+      provider?: string;
+      source?: string;
+      status?: SharedCapability["status"];
+      implementation_status?: SharedCapability["implementation_status"];
+      instructions: Partial<NonNullable<SharedCapability["instructions"]>>;
+    }>;
   }) =>
     request<Project>("/projects", {
       method: "POST",
@@ -129,6 +147,16 @@ export const api = {
     ),
   projectActions: (projectId: string) =>
     request<ProjectActionRun[]>(`/projects/${projectId}/project-actions`),
+  actionRequests: (projectId: string) =>
+    request<ActionRequest[]>(`/projects/${projectId}/action-requests`),
+  retryActionRequest: (actionId: string) =>
+    request<ActionRequest>(`/action-requests/${actionId}/retry`, {
+      method: "POST",
+    }),
+  cancelActionRequest: (actionId: string) =>
+    request<ActionRequest>(`/action-requests/${actionId}/cancel`, {
+      method: "POST",
+    }),
   previewProjectAction: (
     projectId: string,
     payload: {
@@ -160,6 +188,25 @@ export const api = {
   retryProjectAction: (runId: string) =>
     request<ProjectActionRun>(`/project-actions/${runId}/retry`, {
       method: "POST",
+    }),
+  updateProjectActionAutoReview: (runId: string, enabled: boolean) =>
+    request<ProjectActionRun>(
+      `/project-actions/${runId}/auto-command-review`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      },
+    ),
+  selectProjectActionSolution: (
+    runId: string,
+    payload: { option_id?: string; custom_solution?: string },
+  ) =>
+    request<ActionRequest>(`/project-actions/${runId}/select-solution`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+      headers: {
+        "Idempotency-Key": idempotencyKey(`project-solution:${runId}`),
+      },
     }),
   approveProjectActionCommand: (approvalId: string) =>
     request<ProjectActionRun>(
@@ -324,11 +371,14 @@ export const api = {
     runId: string,
     payload: { option_id?: string; custom_solution?: string },
   ) =>
-    request<ImplementationTask>(
+    request<ActionRequest>(
       `/implementations/${runId}/select-repair-solution`,
       {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: {
+          "Idempotency-Key": idempotencyKey(`implementation-solution:${runId}`),
+        },
       },
     ),
   jobs: (projectId?: string) =>
@@ -347,26 +397,77 @@ export const api = {
     request<TechnologyRoute>(`/projects/${projectId}/technology/approve`, {
       method: "POST",
     }),
-  sharedResources: (projectId: string) =>
-    request<SharedResource[]>(`/projects/${projectId}/shared`),
-  createSharedResource: (
+  capabilities: (projectId: string) =>
+    request<SharedCapability[]>(`/projects/${projectId}/capabilities`),
+  capabilityInstructions: (capabilityId: string) =>
+    request<SharedCapability>(`/capabilities/${capabilityId}/instructions`),
+  createCapability: (
     projectId: string,
-    payload: Omit<SharedResource, "id" | "project_id" | "created_at" | "updated_at">,
+    payload: Omit<SharedCapability, "id" | "project_id" | "created_at" | "updated_at">,
   ) =>
-    request<SharedResource>(`/projects/${projectId}/shared`, {
+    request<SharedCapability>(`/projects/${projectId}/capabilities`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  updateSharedResource: (
-    resourceId: string,
-    payload: Omit<SharedResource, "id" | "project_id" | "created_at" | "updated_at">,
+  updateCapability: (
+    capabilityId: string,
+    payload: Omit<SharedCapability, "id" | "project_id" | "created_at" | "updated_at">,
   ) =>
-    request<SharedResource>(`/shared/${resourceId}`, {
+    request<SharedCapability>(`/capabilities/${capabilityId}`, {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  deleteSharedResource: (resourceId: string) =>
-    request<void>(`/shared/${resourceId}`, { method: "DELETE" }),
+  deleteCapability: (capabilityId: string) =>
+    request<void>(`/capabilities/${capabilityId}`, { method: "DELETE" }),
+  capabilityCandidates: (projectId: string) =>
+    request<CapabilityCandidate[]>(`/projects/${projectId}/capability-candidates`),
+  acceptCapabilityCandidate: (
+    candidateId: string,
+    payload?: Omit<SharedCapability, "id" | "project_id" | "created_at" | "updated_at">,
+  ) =>
+    request<SharedCapability>(`/capability-candidates/${candidateId}/accept`, {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+    }),
+  rejectCapabilityCandidate: (candidateId: string) =>
+    request<CapabilityCandidate>(`/capability-candidates/${candidateId}/reject`, {
+      method: "POST",
+    }),
+  changeSets: (projectId: string) =>
+    request<ProjectChangeSet[]>(`/projects/${projectId}/change-sets`),
+  previewChangeSet: (
+    projectId: string,
+    payload: {
+      scope_id: string;
+      nodes?: unknown[];
+      edges?: unknown[];
+      viewport?: Record<string, unknown>;
+      instruction?: string;
+      source: "canvas" | "natural_language" | "restore";
+    },
+  ) =>
+    request<ProjectChangeSet>(`/projects/${projectId}/change-sets/preview`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  applyChangeSet: (changeSetId: string) =>
+    request<ProjectChangeSet>(`/change-sets/${changeSetId}/apply`, {
+      method: "POST",
+    }),
+  checkoutChangeSet: (projectId: string, changeSetId: string) =>
+    request<ProjectChangeSet>(
+      `/projects/${projectId}/change-sets/${changeSetId}/checkout`,
+      { method: "POST" },
+    ),
+  changeSetPlanRevisions: (changeSetId: string) =>
+    request<ChangeSetPlanRevision[]>(
+      `/change-sets/${changeSetId}/implementation-plans`,
+    ),
+  checkoutChangeSetPlan: (revisionId: string) =>
+    request<ImplementationBatch>(
+      `/change-set-plan-revisions/${revisionId}/checkout`,
+      { method: "POST" },
+    ),
   expansions: (projectId: string) =>
     request<DesignExpansion[]>(`/projects/${projectId}/expansions`),
   retryExpansion: (

@@ -18,6 +18,7 @@ from app.models import (
     ProjectBriefRevision,
     ProjectInitializationRun,
     ProjectPlanRevision,
+    SharedCapability,
 )
 from app.schemas import (
     DirectoryEntry,
@@ -28,6 +29,8 @@ from app.schemas import (
     ProjectUpdate,
     ScopeRead,
 )
+from app.services.action_requests import create_action_request, launch_action_request
+from app.services.capabilities import capability_stable_key, find_capability
 from app.services.design import create_intake
 from app.services.initialization import (
     create_initialization,
@@ -98,8 +101,46 @@ async def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) 
         scan_summary=scan_repository(path),
     )
     db.add(project)
+    db.flush()
+    capabilities: list[SharedCapability] = []
+    for payload_item in payload.capabilities:
+        instructions = payload_item.instructions.model_dump()
+        if find_capability(
+            capabilities,
+            payload_item.category,
+            payload_item.name,
+            instructions,
+            provider=payload_item.provider,
+            summary=payload_item.summary,
+        ):
+            raise HTTPException(409, f"重复的共享能力：{payload_item.name}")
+        values = payload_item.model_dump(exclude={"stable_key"})
+        values["instructions"] = instructions
+        capability = SharedCapability(
+            project_id=project.id,
+            stable_key=capability_stable_key(
+                payload_item.category,
+                payload_item.name,
+                instructions,
+            ),
+            **values,
+        )
+        db.add(capability)
+        capabilities.append(capability)
+    extraction, created = create_action_request(
+        db,
+        project_id=project.id,
+        action_type="capability_extraction",
+        target_type="project",
+        target_id=project.id,
+        idempotency_key=f"project-create:{project.id}",
+        payload={},
+        message="正在从项目描述中提取外部能力候选",
+    )
     db.commit()
     db.refresh(project)
+    if created:
+        launch_action_request(extraction.id)
     if project.kind == "existing":
         run = create_repository_analysis(db, project)
         launch_repository_analysis(run.id)
@@ -249,14 +290,10 @@ def scope_display_metadata(
 ) -> tuple[dict[str, str | None], dict[str, int], list[DesignScope]]:
     node_by_id = {node.id: node for scope in scopes for node in scope.nodes}
     node_by_scope_key = {
-        (node.scope_id, node.node_key): node
-        for scope in scopes
-        for node in scope.nodes
+        (node.scope_id, node.node_key): node for scope in scopes for node in scope.nodes
     }
     scope_by_source_node_id = {
-        scope.source_node_id: scope
-        for scope in scopes
-        if scope.source_node_id
+        scope.source_node_id: scope for scope in scopes if scope.source_node_id
     }
     scopes_by_id = {scope.id: scope for scope in scopes}
     display_parents: dict[str, str | None] = {}
@@ -268,9 +305,7 @@ def scope_display_metadata(
                 (source_node.scope_id, source_node.parent_node_id)
             )
             container_scope = (
-                scope_by_source_node_id.get(container_node.id)
-                if container_node
-                else None
+                scope_by_source_node_id.get(container_node.id) if container_node else None
             )
             if container_scope:
                 display_parent_id = container_scope.id

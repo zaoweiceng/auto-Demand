@@ -23,6 +23,8 @@ from app.models import (
     ProjectInitializationRun,
 )
 from app.routers import (
+    action_requests,
+    change_sets,
     designs,
     implementations,
     project_actions,
@@ -32,6 +34,8 @@ from app.routers import (
     settings,
     workspace_features,
 )
+from app.services.action_requests import recover_action_requests
+from app.services.project_actions import resume_queued_project_actions
 from app.services.workspace import cleanup_managed_worktrees
 
 
@@ -39,9 +43,7 @@ def recover_interrupted_implementations(db) -> None:
     runs = list(
         db.scalars(
             select(ImplementationRun).where(
-                ImplementationRun.status.in_(
-                    [JobStatus.running, JobStatus.interrupted]
-                )
+                ImplementationRun.status.in_([JobStatus.running, JobStatus.interrupted])
             )
         )
     )
@@ -130,11 +132,7 @@ async def lifespan(_: FastAPI):
         )
         db.execute(
             update(models.RepositoryAnalysisRun)
-            .where(
-                models.RepositoryAnalysisRun.status.in_(
-                    ["scanning", "enriching", "finalizing"]
-                )
-            )
+            .where(models.RepositoryAnalysisRun.status.in_(["scanning", "enriching", "finalizing"]))
             .values(
                 status="interrupted",
                 message="应用重启导致仓库解析中断",
@@ -144,6 +142,8 @@ async def lifespan(_: FastAPI):
         for project in db.query(Project).all():
             cleanup_managed_worktrees(Path(project.path))
     implementations.ensure_queue_worker()
+    resume_queued_project_actions()
+    recover_action_requests()
     yield
 
 
@@ -171,8 +171,11 @@ async def capture_ui_language(request: Request, call_next):
     finally:
         current_locale.reset(token)
 
+
 for router in (
     settings.router,
+    action_requests.router,
+    change_sets.router,
     projects.router,
     repository_analyses.router,
     designs.router,

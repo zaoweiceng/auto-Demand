@@ -75,13 +75,28 @@ export function useEventStream() {
           queryKey: ["jobs", event.project_id],
         });
       }
+      if (event.type === "action-request.updated") {
+        void queryClient.invalidateQueries({
+          queryKey: ["actionRequests", event.project_id],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["implementationWorkbench", event.project_id],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["projectActions", event.project_id],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["jobs", event.project_id],
+        });
+      }
       if (event.type === "repository.analysis.updated") {
         void queryClient.invalidateQueries({ queryKey: ["repositoryAnalysis"] });
         void queryClient.invalidateQueries({ queryKey: ["projects"] });
         void queryClient.invalidateQueries({ queryKey: ["scopes"] });
         void queryClient.invalidateQueries({ queryKey: ["graph"] });
         void queryClient.invalidateQueries({ queryKey: ["technology"] });
-        void queryClient.invalidateQueries({ queryKey: ["shared"] });
+        void queryClient.invalidateQueries({ queryKey: ["capabilities"] });
+        void queryClient.invalidateQueries({ queryKey: ["capabilityCandidates"] });
       }
     };
     return () => socket.close();

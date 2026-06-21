@@ -86,9 +86,7 @@ def validate_initialization_plan(plan: ProjectInitializationPlan) -> list[str]:
         if not isinstance(operation.get("content"), str):
             raise ValueError(f"初始化文件必须包含完整内容：{raw_path}")
         if contains_placeholder_identity(operation["content"]):
-            raise ValueError(
-                f"初始化文件包含占位模块、包名或仓库标识：{raw_path}"
-            )
+            raise ValueError(f"初始化文件包含占位模块、包名或仓库标识：{raw_path}")
         paths.append(path.as_posix())
     if "README.md" not in paths:
         raise ValueError("项目初始化计划必须创建 README.md")
@@ -230,16 +228,11 @@ async def execute_initialization(run_id: str) -> None:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(operation["content"])
                 contract_problems = [
-                    *validate_contract_snapshot(
-                        worktree, build_contract_snapshot(worktree)
-                    ),
+                    *validate_contract_snapshot(worktree, build_contract_snapshot(worktree)),
                     *validate_local_references(worktree),
                 ]
                 if contract_problems:
-                    raise ValueError(
-                        "项目初始化契约校验失败：\n"
-                        + "\n".join(contract_problems)
-                    )
+                    raise ValueError("项目初始化契约校验失败：\n" + "\n".join(contract_problems))
                 sha, branch = transaction.commit_and_integrate(
                     "chore: initialize project structure"
                 )

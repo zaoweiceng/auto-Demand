@@ -37,6 +37,83 @@ class ProviderRead(ORMModel):
     last_error: str | None = None
 
 
+class CapabilityInstructions(BaseModel):
+    signature: str = ""
+    location: str = ""
+    authentication: str = ""
+    credential_ref: str = ""
+    call_instructions: str = ""
+    input_example: Any | None = None
+    output_schema: Any | None = None
+    extras: dict[str, Any] = Field(default_factory=dict)
+
+
+class SharedCapabilityWrite(BaseModel):
+    stable_key: str | None = None
+    category: Literal[
+        "function",
+        "interface",
+        "api",
+        "type",
+        "variable",
+        "external_api",
+        "external_grpc",
+        "external_graphql",
+        "external_websocket",
+        "external_webhook",
+        "external_message_queue",
+        "external_database",
+        "external_cache",
+        "external_object_storage",
+        "external_file_transfer",
+        "external_function",
+        "external_sdk",
+        "other",
+    ]
+    name: str = Field(min_length=1, max_length=250)
+    summary: str = ""
+    provider: str = ""
+    source: str = "manual"
+    status: Literal["ready", "needs_review"] = "ready"
+    implementation_status: Literal["planned", "implemented"] = "planned"
+    instructions: CapabilityInstructions = Field(default_factory=CapabilityInstructions)
+
+    @model_validator(mode="after")
+    def validate_capability(self) -> "SharedCapabilityWrite":
+        if self.category.startswith("external_"):
+            if not self.instructions.location.strip():
+                raise ValueError("外部能力必须提供入口地址、连接引用或模块位置")
+            if not self.instructions.call_instructions.strip():
+                raise ValueError("外部能力必须提供明确的调用方式")
+        required_extras = {
+            "external_grpc": {
+                "grpc_service": "服务名",
+                "grpc_method": "方法名",
+                "proto_contract": "Proto 契约",
+            },
+            "external_graphql": {"graphql_operation": "GraphQL 操作或文档"},
+            "external_message_queue": {"destination": "Topic、Queue 或 Subject"},
+            "external_object_storage": {"container": "Bucket 或 Container"},
+            "external_sdk": {"package_name": "SDK 包名"},
+        }
+        missing = [
+            label
+            for key, label in required_extras.get(self.category, {}).items()
+            if not str(self.instructions.extras.get(key, "")).strip()
+        ]
+        if missing:
+            raise ValueError(f"该外部能力还需要提供：{'、'.join(missing)}")
+        forbidden = {"password", "api_key", "access_token", "secret", "credential"}
+        exposed = [
+            key
+            for key, value in self.instructions.extras.items()
+            if key.lower() in forbidden and str(value).strip()
+        ]
+        if exposed:
+            raise ValueError("请使用凭据引用字段，不要保存密码、Token 或 API Key 明文")
+        return self
+
+
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     goal: str = ""
@@ -44,6 +121,7 @@ class ProjectCreate(BaseModel):
     path: str | None = None
     kind: Literal["new", "existing"] = "new"
     share_repository_context: bool = False
+    capabilities: list[SharedCapabilityWrite] = Field(default_factory=list)
 
 
 class ProjectUpdate(BaseModel):
@@ -63,6 +141,7 @@ class ProjectRead(ORMModel):
     share_repository_context: bool
     git_branch: str | None
     scan_summary: Any | None
+    current_change_set_id: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -233,6 +312,28 @@ class JobRead(ORMModel):
     updated_at: datetime
 
 
+class ActionRequestRead(ORMModel):
+    id: str
+    project_id: str
+    action_type: str
+    target_type: str
+    target_id: str
+    idempotency_key: str
+    payload: dict[str, Any]
+    status: str
+    stage: str
+    progress: int
+    message: str
+    result: Any | None
+    error: dict[str, Any] | None
+    job_id: str | None
+    retryable: bool
+    recovery_policy: str
+    completed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
 class OperationLogWrite(BaseModel):
     project_id: str | None = None
     kind: str = "operation"
@@ -252,6 +353,7 @@ class ImplementationPlan(BaseModel):
     contract_changes: list[str] = Field(default_factory=list)
     provides: list[str] = Field(default_factory=list)
     requires: list[str] = Field(default_factory=list)
+    capability_refs: list[str] = Field(default_factory=list)
 
 
 class RepairCommand(BaseModel):
@@ -275,6 +377,8 @@ class ImplementationRepairPlan(BaseModel):
     diagnosis: str
     files: list[dict[str, Any]]
     commands: list[RepairCommand] = Field(default_factory=list)
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    strategy: str = ""
 
 
 class ImplementationSolutionOption(BaseModel):
@@ -348,12 +452,34 @@ class ProjectActionApproveRequest(BaseModel):
     auto_command_review: bool = False
 
 
+class CapabilityChange(BaseModel):
+    action: Literal["create", "update", "delete"]
+    stable_key: str | None = None
+    capability: SharedCapabilityWrite | None = None
+    reason: str
+    affected_consumers: list[str] = Field(default_factory=list)
+    before_fingerprint: str | None = None
+
+    @model_validator(mode="after")
+    def validate_change(self) -> "CapabilityChange":
+        if self.action == "create" and not self.capability:
+            raise ValueError("新增共享能力必须提供完整定义")
+        if self.action in {"update", "delete"} and not self.stable_key:
+            raise ValueError("更新或删除共享能力必须提供 stable_key")
+        if self.action == "update" and not self.capability:
+            raise ValueError("更新共享能力必须提供完整定义")
+        return self
+
+
 class ProjectActionPlan(BaseModel):
     title: str = Field(max_length=200)
     summary: str
     files: list[dict[str, Any]]
     commands: list[str] = Field(default_factory=list)
     impact_analysis: dict[str, Any] = Field(default_factory=dict)
+    capability_changes: list[CapabilityChange] = Field(default_factory=list)
+    diagnosis: dict[str, Any] = Field(default_factory=dict)
+    repair_strategy: str = ""
 
 
 class ProjectActionCommandApprovalRead(ORMModel):
@@ -368,6 +494,23 @@ class ProjectActionCommandApprovalRead(ORMModel):
     execution_output: str
     exit_code: int | None
     executed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectActionRepairRoundRead(ORMModel):
+    id: str
+    project_action_id: str
+    round_number: int
+    diagnosis: dict[str, Any]
+    strategy: str
+    evidence: dict[str, Any]
+    failure_signature: str
+    patch_fingerprint: str
+    plan: dict[str, Any]
+    validation_result: Any | None
+    progress: bool
+    status: str
     created_at: datetime
     updated_at: datetime
 
@@ -389,10 +532,15 @@ class ProjectActionRead(ORMModel):
     attempts: int
     max_attempts: int
     repair_attempts: int
-    max_repairs: int
+    max_repairs: int = 8
     last_failure: dict[str, Any] | None
+    repair_state: dict[str, Any] = Field(default_factory=dict)
+    repair_started_at: datetime | None = None
     auto_command_review: bool
+    solution_options: list[dict[str, Any]] = Field(default_factory=list)
+    selected_solution: dict[str, Any] | None = None
     approvals: list[ProjectActionCommandApprovalRead] = Field(default_factory=list)
+    repair_rounds: list[ProjectActionRepairRoundRead] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -406,6 +554,21 @@ class ProjectActionCatalogItem(BaseModel):
     requires_license: bool = False
     targets_exist: bool = False
     latest_run: ProjectActionRead | None = None
+
+
+class ProjectActionAutoReviewUpdate(BaseModel):
+    enabled: bool
+
+
+class ProjectActionSolutionSelection(BaseModel):
+    option_id: str | None = None
+    custom_solution: str | None = Field(default=None, min_length=3, max_length=5000)
+
+    @model_validator(mode="after")
+    def exactly_one_solution(self) -> "ProjectActionSolutionSelection":
+        if bool(self.option_id) == bool(self.custom_solution):
+            raise ValueError("必须选择一个候选方案或填写自定义方案")
+        return self
 
 
 class ImplementationBatchPreviewRequest(BaseModel):
@@ -439,7 +602,7 @@ class ImplementationRunRead(ORMModel):
     summary: str
     stage: str = "queued"
     repair_attempts: int = 0
-    max_repairs: int = 3
+    max_repairs: int = 8
     cumulative_repairs: list[dict[str, Any]] = Field(default_factory=list)
     last_failure: dict[str, Any] | None = None
     solution_options: list[dict[str, Any]] = Field(default_factory=list)
@@ -518,6 +681,7 @@ class ImplementationBatchRead(ORMModel):
     design_snapshot: dict[str, Any]
     impact_analysis: dict[str, Any]
     contract_fingerprint: str = ""
+    change_set_id: str | None = None
     tasks: list[ImplementationTaskRead] = Field(default_factory=list)
     dependencies: list[dict[str, str]] = Field(default_factory=list)
     created_at: datetime
@@ -529,122 +693,95 @@ class ImplementationQueueUpdate(BaseModel):
     max_attempts: int | None = Field(default=None, ge=1, le=5)
 
 
-class SharedResourceWrite(BaseModel):
-    stable_key: str | None = None
-    category: Literal[
-        "function",
-        "interface",
-        "api",
-        "type",
-        "variable",
-        "external_api",
-        "external_grpc",
-        "external_graphql",
-        "external_websocket",
-        "external_webhook",
-        "external_message_queue",
-        "external_database",
-        "external_cache",
-        "external_object_storage",
-        "external_file_transfer",
-        "external_function",
-        "external_sdk",
-        "other",
-    ]
-    name: str = Field(min_length=1, max_length=250)
-    signature: str = ""
-    description: str = ""
-    provider: str = ""
-    source: str = "manual"
-    implementation_status: Literal["planned", "implemented"] = "planned"
-    details: dict[str, Any] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def validate_external_invocation(self) -> "SharedResourceWrite":
-        if not self.category.startswith("external_"):
-            return self
-        location = str(self.details.get("location", "")).strip()
-        call_instructions = str(self.details.get("call_instructions", "")).strip()
-        if not location:
-            raise ValueError("外部能力必须提供入口地址、连接引用或模块位置")
-        if not call_instructions:
-            raise ValueError("外部能力必须提供明确的调用方式")
-        if self.category == "external_grpc":
-            grpc_service = str(self.details.get("grpc_service", "")).strip()
-            grpc_method = str(self.details.get("grpc_method", "")).strip()
-            proto_contract = str(self.details.get("proto_contract", "")).strip()
-            if not grpc_service or not grpc_method:
-                raise ValueError("外部 gRPC 必须提供服务名和方法名")
-            if not proto_contract:
-                raise ValueError("外部 gRPC 必须提供 Proto 契约或其明确引用")
-        required_fields = {
-            "external_graphql": {
-                "graphql_operation": "GraphQL 操作或文档",
-            },
-            "external_websocket": {
-                "message_contract": "消息结构",
-            },
-            "external_webhook": {
-                "event_direction": "事件方向",
-                "message_contract": "事件负载结构",
-            },
-            "external_message_queue": {
-                "destination": "Topic、Queue 或 Subject",
-                "message_contract": "消息结构",
-            },
-            "external_database": {
-                "structure": "数据库、表或字段结构",
-            },
-            "external_cache": {
-                "key_pattern": "Key 命名规则",
-                "data_contract": "缓存数据结构",
-            },
-            "external_object_storage": {
-                "container": "Bucket 或 Container",
-                "key_pattern": "对象键规则",
-            },
-            "external_file_transfer": {
-                "path_pattern": "远端路径或文件命名规则",
-                "file_contract": "文件格式与结构",
-            },
-            "external_function": {
-                "function_runtime": "函数运行环境",
-            },
-            "external_sdk": {
-                "package_name": "SDK 包名",
-                "initialization": "初始化方式",
-            },
-        }
-        missing = [
-            label
-            for field, label in required_fields.get(self.category, {}).items()
-            if not str(self.details.get(field, "")).strip()
-        ]
-        if missing:
-            raise ValueError(f"该外部能力还需要提供：{'、'.join(missing)}")
-        forbidden = {"password", "api_key", "access_token", "secret", "credential"}
-        exposed = [
-            key
-            for key, value in self.details.items()
-            if key.lower() in forbidden and str(value).strip()
-        ]
-        if exposed:
-            raise ValueError("请使用凭据引用字段，不要保存密码、Token 或 API Key 明文")
-        return self
-
-
-class SharedResourceRead(ORMModel):
+class SharedCapabilityRead(ORMModel):
     id: str
     project_id: str
     stable_key: str
     category: str
     name: str
-    signature: str
-    description: str
+    summary: str
     provider: str
     source: str
+    status: str
     implementation_status: str
-    details: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+
+
+class SharedCapabilityDetail(SharedCapabilityRead):
+    instructions: dict[str, Any]
+
+
+class CapabilityCandidateRead(ORMModel):
+    id: str
+    project_id: str
+    action_request_id: str | None
+    category: str
+    name: str
+    summary: str
+    provider: str
+    instructions: dict[str, Any]
+    rationale: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class CapabilitySelection(BaseModel):
+    stable_keys: list[str] = Field(default_factory=list, max_length=20)
+    reason: str = ""
+
+
+class ExtractedCapability(BaseModel):
+    category: str
+    name: str
+    summary: str = ""
+    provider: str = ""
+    instructions: dict[str, Any] = Field(default_factory=dict)
+    rationale: str = ""
+
+
+class CapabilityExtraction(BaseModel):
+    candidates: list[ExtractedCapability] = Field(default_factory=list, max_length=20)
+
+
+class ProjectChangeSetPreview(BaseModel):
+    scope_id: str
+    nodes: list[NodePayload] | None = None
+    edges: list[EdgePayload] | None = None
+    viewport: dict[str, Any] | None = None
+    instruction: str = ""
+    source: Literal["canvas", "natural_language", "restore"] = "canvas"
+
+
+class ProjectChangeSetRead(ORMModel):
+    id: str
+    project_id: str
+    parent_id: str | None
+    source: str
+    instruction: str
+    summary: str
+    status: str
+    impact_analysis: dict[str, Any]
+    design_snapshot: dict[str, Any]
+    implementation_plan: Any | None
+    implementation_plan_revision: int
+    current_plan_revision_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ChangeSetPlanRevision(BaseModel):
+    instruction: str = ""
+
+
+class ChangeSetPlanRevisionRead(ORMModel):
+    id: str
+    change_set_id: str
+    parent_id: str | None
+    revision: int
+    instruction: str
+    plan: dict[str, Any]
     created_at: datetime
     updated_at: datetime
 

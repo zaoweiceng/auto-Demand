@@ -110,7 +110,7 @@ interface Props {
 }
 
 export function DesignCanvas({ scopeId, scopes, readOnly = false }: Props) {
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const queryClient = useQueryClient();
   const setScope = useWorkspaceStore((state) => state.setScope);
   const selectedNode = useWorkspaceStore((state) => state.selectedNode);
@@ -319,11 +319,23 @@ export function DesignCanvas({ scopeId, scopes, readOnly = false }: Props) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [readOnly, remember, scopeId, selectedNode, setNode, setNodes]);
 
+  const applyChangeSetMutation = useMutation({
+    mutationFn: (changeSetId: string) => api.applyChangeSet(changeSetId),
+    onSuccess: () => {
+      message.success("设计变更集已应用，待重新确认");
+      void queryClient.invalidateQueries({ queryKey: ["graph", scopeId] });
+      void queryClient.invalidateQueries({ queryKey: ["scopes"] });
+      void queryClient.invalidateQueries({ queryKey: ["changeSets"] });
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+    },
+    onError: (error) => message.error(error.message),
+  });
   const saveMutation = useMutation({
     mutationFn: () => {
       const baseNodes = nodes.filter((node) => !node.id.includes("::"));
       const baseIds = new Set(baseNodes.map((node) => node.id));
-      return api.saveGraph(scopeId!, {
+      return api.previewChangeSet(graphQuery.data!.scope.project_id, {
+        scope_id: scopeId!,
         nodes: baseNodes.map((node) => ({
           key: node.id,
           kind: node.data.designNode.kind,
@@ -347,17 +359,21 @@ export function DesignCanvas({ scopeId, scopes, readOnly = false }: Props) {
                 kind: "dependency",
               })),
         viewport,
-        reason: "画布编辑",
+        instruction: "画布编辑",
+        source: "canvas",
       });
     },
-    onSuccess: () => {
-      message.success("设计已保存，待重新确认");
+    onSuccess: (changeSet) => {
       recordOperation({
-        message: "画布设计已保存",
-        result: { scope_id: scopeId },
+        message: "画布变更预览已生成",
+        result: { scope_id: scopeId, change_set_id: changeSet.id },
       });
-      void queryClient.invalidateQueries({ queryKey: ["graph", scopeId] });
-      void queryClient.invalidateQueries({ queryKey: ["scopes"] });
+      modal.confirm({
+        title: "应用设计变更集？",
+        content: `将检查 ${changeSet.impact_analysis.affected?.length ?? 1} 个设计层级。确认后系统会从父到子执行必要的最小递归调整，原版本可从版本树恢复。`,
+        okText: "应用变更",
+        onOk: () => applyChangeSetMutation.mutateAsync(changeSet.id),
+      });
     },
     onError: (error) => {
       message.error(error.message);

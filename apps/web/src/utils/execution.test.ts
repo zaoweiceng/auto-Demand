@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ImplementationTask, JobStatus } from "../types";
 import {
+  isActiveExecutionStatus,
   implementationStageIndex,
   implementationActivityDetail,
   implementationCurrentActivity,
@@ -12,6 +13,15 @@ import {
   selectImplementationTask,
   visibleImplementationStages,
 } from "./execution";
+
+it("excludes completed and cancelled tasks from execution", () => {
+  expect(isActiveExecutionStatus("queued")).toBe(true);
+  expect(isActiveExecutionStatus("running")).toBe(true);
+  expect(isActiveExecutionStatus("interrupted")).toBe(true);
+  expect(isActiveExecutionStatus("failed")).toBe(true);
+  expect(isActiveExecutionStatus("completed")).toBe(false);
+  expect(isActiveExecutionStatus("cancelled")).toBe(false);
+});
 
 function task(
   id: string,
@@ -156,5 +166,9 @@ describe("execution helpers", () => {
       },
     ];
     expect(visibleImplementationStages(solution)).toContain("waiting_solution");
+
+    const planning = task("planning", "interrupted", "solution_planning");
+    expect(visibleImplementationStages(planning)).toContain("solution_planning");
+    expect(implementationCurrentActivity(planning)).toContain("生成修复计划");
   });
 });

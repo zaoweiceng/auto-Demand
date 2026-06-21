@@ -39,25 +39,17 @@ def initialize_repository(root: Path) -> None:
 def test_contract_snapshot_extracts_multiple_language_identities(tmp_path: Path):
     (tmp_path / "go.mod").write_text("module example.local/service\n\ngo 1.22\n")
     (tmp_path / "package.json").write_text(
-        '{"name":"@acme/web","workspaces":["packages/*"],'
-        '"scripts":{"test":"vitest run"}}'
+        '{"name":"@acme/web","workspaces":["packages/*"],"scripts":{"test":"vitest run"}}'
     )
-    (tmp_path / "pyproject.toml").write_text(
-        '[project]\nname = "acme_api"\n'
-    )
-    (tmp_path / "Cargo.toml").write_text(
-        '[package]\nname = "acme-worker"\nversion = "0.1.0"\n'
-    )
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "acme_api"\n')
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "acme-worker"\nversion = "0.1.0"\n')
     (tmp_path / "pubspec.yaml").write_text("name: acme_mobile\n")
     (tmp_path / "shared" / "types").mkdir(parents=True)
-    (tmp_path / "shared" / "types" / "user.ts").write_text(
-        "export interface User { id: string }\n"
-    )
+    (tmp_path / "shared" / "types" / "user.ts").write_text("export interface User { id: string }\n")
 
     snapshot = build_contract_snapshot(tmp_path)
     identities = {
-        item["name"]: item.get("module") or item.get("package")
-        for item in snapshot["manifests"]
+        item["name"]: item.get("module") or item.get("package") for item in snapshot["manifests"]
     }
 
     assert identities["go.mod"] == "example.local/service"
@@ -72,16 +64,11 @@ def test_local_reference_validation_covers_go_typescript_and_dotnet(
     tmp_path: Path,
 ):
     (tmp_path / "go.mod").write_text("module acme/service\n")
-    (tmp_path / "main.go").write_text(
-        'package main\nimport "acme/service/internal/missing"\n'
-    )
+    (tmp_path / "main.go").write_text('package main\nimport "acme/service/internal/missing"\n')
     (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.ts").write_text(
-        'import { value } from "./missing";\n'
-    )
+    (tmp_path / "src" / "app.ts").write_text('import { value } from "./missing";\n')
     (tmp_path / "app.csproj").write_text(
-        '<Project><ItemGroup><ProjectReference Include="missing.csproj" />'
-        "</ItemGroup></Project>"
+        '<Project><ItemGroup><ProjectReference Include="missing.csproj" /></ItemGroup></Project>'
     )
 
     problems = validate_local_references(tmp_path)
@@ -190,9 +177,7 @@ def test_stale_plan_is_regenerated_against_current_contract(
         fake_generate,
     )
 
-    refreshed = asyncio.run(
-        refresh_stale_implementation_plan(db, project, scope, run)
-    )
+    refreshed = asyncio.run(refresh_stale_implementation_plan(db, project, scope, run))
 
     assert refreshed is True
     assert run.plan["summary"] == "new"
@@ -252,9 +237,7 @@ def test_stale_command_approval_is_not_auto_executed(db, tmp_path: Path):
 def test_project_validation_commands_cover_common_stacks(tmp_path: Path):
     (tmp_path / "go.mod").write_text("module acme/service\n")
     (tmp_path / "Cargo.toml").write_text("[workspace]\nmembers=[]\n")
-    (tmp_path / "package.json").write_text(
-        '{"scripts":{"test":"vitest run"}}'
-    )
+    (tmp_path / "package.json").write_text('{"scripts":{"test":"vitest run"}}')
     (tmp_path / "package-lock.json").write_text("{}")
     (tmp_path / "pyproject.toml").write_text("[project]\nname='api'\n")
     (tmp_path / "tests").mkdir()

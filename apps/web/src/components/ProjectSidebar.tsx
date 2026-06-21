@@ -8,7 +8,7 @@ import {
   SettingOutlined,
 } from "@ant-design/icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Badge, Button, Empty, Popconfirm, Tooltip } from "antd";
+import { App as AntApp, Badge, Button, Empty, Popconfirm, Tooltip } from "antd";
 import { useEffect, useMemo, useState } from "react";
 
 import { api } from "../api";
@@ -40,6 +40,7 @@ export function ProjectSidebar({
   onNewProject,
   onSettings,
 }: Props) {
+  const { message } = AntApp.useApp();
   const selectedProjectId = useWorkspaceStore((state) => state.selectedProjectId);
   const selectedScopeId = useWorkspaceStore((state) => state.selectedScopeId);
   const setProject = useWorkspaceStore((state) => state.setProject);
@@ -89,7 +90,9 @@ export function ProjectSidebar({
         message: `已移除项目：${removed?.name ?? projectId}`,
         result: { project_id: projectId },
       });
+      message.success("项目已移除");
     },
+    onError: (error) => message.error(`移除项目失败：${error.message}`),
   });
 
   return (

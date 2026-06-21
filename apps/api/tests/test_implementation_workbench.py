@@ -32,6 +32,7 @@ from app.schemas import (
     ProjectActionPlan,
     RepairCommand,
 )
+from app.services.action_requests import execute_action_request
 from app.services.implementation import (
     ApprovalRequired,
     CommandExecutionError,
@@ -99,16 +100,19 @@ def implementation_fixture(db, tmp_path: Path, *, max_repairs: int = 3):
 def test_implementation_title_is_short_and_has_scope_fallback(db, tmp_path: Path):
     _, scope, _, _ = implementation_fixture(db, tmp_path)
 
-    assert concise_implementation_title(
-        scope,
-        ImplementationPlan(
-            title="查询服务",
-            summary="完整实现查询服务",
-            files=[],
-            commands=[],
-            tests=[],
-        ),
-    ) == "查询服务"
+    assert (
+        concise_implementation_title(
+            scope,
+            ImplementationPlan(
+                title="查询服务",
+                summary="完整实现查询服务",
+                files=[],
+                commands=[],
+                tests=[],
+            ),
+        )
+        == "查询服务"
+    )
     assert concise_implementation_title(
         scope,
         ImplementationPlan(
@@ -156,10 +160,7 @@ def test_recursive_batch_creates_leaf_first_dependencies(
     async def fake_impact(db, project, scopes):
         return ImplementationImpactAnalysis(
             summary="Both scopes require implementation",
-            affected=[
-                {"scope_id": item.id, "reason": "not implemented"}
-                for item in scopes
-            ],
+            affected=[{"scope_id": item.id, "reason": "not implemented"} for item in scopes],
         )
 
     async def fake_preview(
@@ -212,15 +213,11 @@ def test_recursive_batch_creates_leaf_first_dependencies(
         assert len(batch["tasks"]) == 2
         assert len(batch["dependencies"]) == 1
 
-        approved = client.post(
-            f"/api/v1/implementation-batches/{batch['id']}/approve"
-        )
+        approved = client.post(f"/api/v1/implementation-batches/{batch['id']}/approve")
         assert approved.status_code == 200, approved.text
 
     dependency = db.scalar(
-        select(ImplementationDependency).where(
-            ImplementationDependency.batch_id == batch["id"]
-        )
+        select(ImplementationDependency).where(ImplementationDependency.batch_id == batch["id"])
     )
     assert dependency is not None
     assert next_queued_run_id() == dependency.depends_on_id
@@ -240,9 +237,7 @@ def test_workbench_uses_only_linked_implementation_job(db, tmp_path: Path):
     db.commit()
 
     with TestClient(app) as client:
-        response = client.get(
-            f"/api/v1/projects/{project.id}/implementation-workbench"
-        )
+        response = client.get(f"/api/v1/projects/{project.id}/implementation-workbench")
 
     assert response.status_code == 200
     payload = response.json()[0]
@@ -263,6 +258,10 @@ def test_retry_clears_previous_batch_error(monkeypatch, db, tmp_path: Path):
     }
     db.commit()
     monkeypatch.setattr("app.routers.implementations.launch", lambda run_id: None)
+    monkeypatch.setattr(
+        "app.routers.implementations.launch_action_request",
+        lambda action_id: None,
+    )
 
     with TestClient(app) as client:
         response = client.post(f"/api/v1/implementations/{run.id}/retry")
@@ -335,9 +334,7 @@ def test_command_environment_disables_git_credential_prompts(tmp_path: Path):
 
 
 def test_go_placeholder_module_fails_before_remote_resolution(tmp_path: Path):
-    (tmp_path / "go.mod").write_text(
-        "module github.com/your-org/log-server\n\ngo 1.22\n"
-    )
+    (tmp_path / "go.mod").write_text("module github.com/your-org/log-server\n\ngo 1.22\n")
     source = tmp_path / "internal" / "repository"
     source.mkdir(parents=True)
     (source / "storage.go").write_text(
@@ -358,8 +355,7 @@ def test_go_placeholder_module_fails_before_remote_resolution(tmp_path: Path):
     [
         (
             "package.json",
-            '{"dependencies":{"@your-org/shared":'
-            '"git+https://github.com/your-org/shared.git"}}',
+            '{"dependencies":{"@your-org/shared":"git+https://github.com/your-org/shared.git"}}',
             "npm install",
         ),
         (
@@ -382,8 +378,7 @@ def test_go_placeholder_module_fails_before_remote_resolution(tmp_path: Path):
         ),
         (
             "Package.swift",
-            'dependencies: [.package(url: "https://github.com/your-org/shared",'
-            ' from: "1.0.0")]',
+            'dependencies: [.package(url: "https://github.com/your-org/shared", from: "1.0.0")]',
             "swift build",
         ),
         (
@@ -415,8 +410,7 @@ def test_go_placeholder_module_fails_before_remote_resolution(tmp_path: Path):
         ),
         (
             "main.tf",
-            'module "shared" { source = '
-            '"git::https://github.com/your-org/shared.git" }\n',
+            'module "shared" { source = "git::https://github.com/your-org/shared.git" }\n',
             "terraform init",
         ),
         (
@@ -447,8 +441,7 @@ def test_placeholder_dependencies_fail_before_tool_execution(
 
 def test_embedded_dependency_credentials_are_rejected(tmp_path: Path):
     (tmp_path / "composer.json").write_text(
-        '{"repositories":[{"type":"vcs",'
-        '"url":"https://user:secret@github.com/acme/private.git"}]}'
+        '{"repositories":[{"type":"vcs","url":"https://user:secret@github.com/acme/private.git"}]}'
     )
 
     with pytest.raises(CommandExecutionError) as captured:
@@ -462,9 +455,7 @@ def test_embedded_dependency_credentials_are_rejected(tmp_path: Path):
 def test_dotnet_and_composer_credentials_are_noninteractive(tmp_path: Path):
     result = asyncio.run(run_command(tmp_path, "env"))
 
-    assert "NUGET_CREDENTIALPROVIDER_SESSIONTOKENCACHE_ENABLED=false" in result[
-        "output"
-    ]
+    assert "NUGET_CREDENTIALPROVIDER_SESSIONTOKENCACHE_ENABLED=false" in result["output"]
     assert "COMPOSER_NO_INTERACTION=1" in result["output"]
     assert "COMPOSER_AUTH={}" in result["output"]
 
@@ -557,11 +548,7 @@ def test_successful_repair_resets_rounds_before_next_failure(
 
     async def staged_repair(db, project, run, failure):
         seen_attempts.append(run.repair_attempts)
-        filename = (
-            "first.txt"
-            if failure["failed_command"] == "test -f first.txt"
-            else "second.txt"
-        )
+        filename = "first.txt" if failure["failed_command"] == "test -f first.txt" else "second.txt"
         return ImplementationRepairPlan(
             diagnosis=f"创建 {filename}",
             files=[
@@ -604,7 +591,7 @@ def test_invalid_compound_repair_falls_back_to_solution_choice(
     compound_command = (
         "mkdir -p .tools && curl -fsSL https://example.com/flutter.tar.xz "
         "-o .tools/flutter.tar.xz && tar xf .tools/flutter.tar.xz -C .tools "
-        "&& export PATH=\"$PWD/.tools/flutter/bin:$PATH\" && flutter test"
+        '&& export PATH="$PWD/.tools/flutter/bin:$PATH" && flutter test'
     )
 
     async def invalid_repair(db, project, run, failure):
@@ -646,7 +633,7 @@ def test_invalid_compound_repair_falls_back_to_solution_choice(
     assert "无法安全继续" in job.message
 
 
-def test_auto_repair_stops_after_three_rounds(monkeypatch, db, tmp_path: Path):
+def test_repeated_patch_is_rejected_without_three_execution_rounds(monkeypatch, db, tmp_path: Path):
     project, scope, run, job = implementation_fixture(db, tmp_path)
     calls = 0
 
@@ -663,6 +650,7 @@ def test_auto_repair_stops_after_three_rounds(monkeypatch, db, tmp_path: Path):
         "app.services.implementation.generate_repair_plan",
         ineffective_repair,
     )
+
     async def solution_options(db, project, run, failure, repository_root):
         return ImplementationSolutionOptions(
             summary="请选择后续方向",
@@ -693,8 +681,8 @@ def test_auto_repair_stops_after_three_rounds(monkeypatch, db, tmp_path: Path):
         asyncio.run(_execute(db, project, scope, run, job))
     db.refresh(run)
 
-    assert calls == 3
-    assert run.repair_attempts == 3
+    assert calls == 4
+    assert run.repair_attempts == 1
     assert run.stage == "waiting_solution"
     assert len(run.solution_options) == 2
 
@@ -746,7 +734,8 @@ def test_user_can_select_model_or_custom_repair_solution(
             json={"option_id": "rewrite"},
         )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
+    asyncio.run(execute_action_request(response.json()["id"]))
     db.refresh(run)
     assert run.status == JobStatus.queued
     assert run.selected_solution["id"] == "rewrite"
@@ -791,12 +780,8 @@ def test_high_risk_repair_waits_for_single_use_approval(
 
     monkeypatch.setattr("app.routers.implementations.launch", lambda run_id: None)
     with TestClient(app) as client:
-        response = client.post(
-            f"/api/v1/implementation-command-approvals/{approval.id}/approve"
-        )
-        duplicate = client.post(
-            f"/api/v1/implementation-command-approvals/{approval.id}/approve"
-        )
+        response = client.post(f"/api/v1/implementation-command-approvals/{approval.id}/approve")
+        duplicate = client.post(f"/api/v1/implementation-command-approvals/{approval.id}/approve")
 
     assert response.status_code == 200
     assert duplicate.status_code == 409
@@ -816,9 +801,7 @@ def test_user_suggestion_rewrites_pending_command(
     approval = ImplementationCommandApproval(
         implementation_id=run.id,
         command="npm install package",
-        command_hash=__import__("hashlib").sha256(
-            b"npm install package"
-        ).hexdigest(),
+        command_hash=__import__("hashlib").sha256(b"npm install package").hexdigest(),
         reason="安装依赖",
         impact="修改锁文件",
         risk="approval_required",
@@ -865,9 +848,7 @@ def test_user_suggestion_rewrites_pending_command(
     db.refresh(approval)
     assert approval.status == "superseded"
     assert run.status == JobStatus.queued
-    assert run.cumulative_repairs[-1]["commands"][0]["command"] == (
-        "project-linter --check"
-    )
+    assert run.cumulative_repairs[-1]["commands"][0]["command"] == ("project-linter --check")
 
 
 def test_command_risk_policy_keeps_permanent_dangers_forbidden():
@@ -913,9 +894,7 @@ def test_unknown_command_risk_is_decided_by_model(monkeypatch, db, tmp_path: Pat
         FakeClient,
     )
 
-    decisions = asyncio.run(
-        assess_command_risks(db, project, ["project-linter --check"])
-    )
+    decisions = asyncio.run(assess_command_risks(db, project, ["project-linter --check"]))
     asyncio.run(prepare_plan_command_approvals(db, project, run))
 
     assert decisions[0].risk == "safe"
@@ -1150,6 +1129,10 @@ def test_boundary_solution_can_upgrade_to_project_task(
         "app.routers.implementations.launch_project_action",
         lambda run_id: None,
     )
+    monkeypatch.setattr(
+        "app.routers.implementations.launch_action_request",
+        lambda action_id: None,
+    )
 
     with TestClient(app) as client:
         response = client.post(
@@ -1157,7 +1140,8 @@ def test_boundary_solution_can_upgrade_to_project_task(
             json={"option_id": "project"},
         )
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == 202, response.text
+    asyncio.run(execute_action_request(response.json()["id"]))
     db.refresh(run)
     db.refresh(job)
     project_action = db.scalar(
@@ -1214,6 +1198,10 @@ def test_boundary_solution_can_upgrade_to_contract_task(
         "app.routers.implementations.launch_project_action",
         lambda run_id: None,
     )
+    monkeypatch.setattr(
+        "app.routers.implementations.launch_action_request",
+        lambda action_id: None,
+    )
 
     with TestClient(app) as client:
         response = client.post(
@@ -1221,9 +1209,44 @@ def test_boundary_solution_can_upgrade_to_contract_task(
             json={"option_id": "contract"},
         )
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == 202, response.text
+    asyncio.run(execute_action_request(response.json()["id"]))
     project_action = db.scalar(
         select(ProjectActionRun).where(ProjectActionRun.project_id == run.project_id)
     )
     assert project_action is not None
     assert project_action.action_type == "contract_repair"
+
+
+def test_upgraded_project_action_blocks_all_queued_implementations(
+    db,
+    tmp_path: Path,
+):
+    project, scope, run, job = implementation_fixture(db, tmp_path)
+    run.status = JobStatus.queued
+    run.stage = "queued"
+    job.status = JobStatus.queued
+    project_job = Job(
+        project_id=project.id,
+        kind="project_action",
+        status=JobStatus.queued,
+        result={
+            "project_action_id": "contract-action",
+            "upgraded_from_implementation_id": run.id,
+        },
+    )
+    db.add(project_job)
+    db.flush()
+    db.add(
+        ProjectActionRun(
+            project_id=project.id,
+            job_id=project_job.id,
+            action_type="contract_repair",
+            status=JobStatus.queued,
+            stage="queued",
+            plan={},
+        )
+    )
+    db.commit()
+
+    assert next_queued_run_id() is None

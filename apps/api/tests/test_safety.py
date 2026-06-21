@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from app.schemas import ImplementationPlan, SharedResourceWrite
+from app.schemas import CapabilityInstructions, ImplementationPlan, SharedCapabilityWrite
 from app.services.implementation import validate_command, validate_plan
 from app.services.llm import ModelResponseError, extract_json
 from app.services.workspace import ensure_within
@@ -45,9 +45,12 @@ def test_safe_validation_commands_are_allowed():
     assert [step.argv for step in validate_command("ls -la index.html style.css app.js")] == [
         ["ls", "-la", "index.html", "style.css", "app.js"]
     ]
-    assert [step.argv for step in validate_command(
-        "test -f index.html && test -f style.css && test -f app.js && echo '所有文件已创建'"
-    )] == [
+    assert [
+        step.argv
+        for step in validate_command(
+            "test -f index.html && test -f style.css && test -f app.js && echo '所有文件已创建'"
+        )
+    ] == [
         ["test", "-f", "index.html"],
         ["test", "-f", "style.css"],
         ["test", "-f", "app.js"],
@@ -58,9 +61,7 @@ def test_safe_validation_commands_are_allowed():
         ["cd", "accounting_assistant"],
         ["flutter", "pub", "get"],
     ]
-    assert [step.argv for step in validate_command("dart pub get")] == [
-        ["dart", "pub", "get"]
-    ]
+    assert [step.argv for step in validate_command("dart pub get")] == [["dart", "pub", "get"]]
     with pytest.raises(ValueError, match="依赖"):
         validate_command("cd /path/to/project && npm install")
 
@@ -73,9 +74,7 @@ def test_cd_cannot_leave_project():
 def test_plan_allows_large_file_changes():
     plan = ImplementationPlan(
         summary="large change",
-        files=[
-            {"path": "big.py", "action": "create", "content": "\n".join(["x"] * 301)}
-        ],
+        files=[{"path": "big.py", "action": "create", "content": "\n".join(["x"] * 301)}],
         commands=[],
         tests=[],
     )
@@ -99,28 +98,30 @@ def test_plan_rejects_flat_root_source_structure():
 
 
 def test_external_grpc_requires_complete_invocation_contract():
-    resource = SharedResourceWrite(
+    resource = SharedCapabilityWrite(
         category="external_grpc",
         name="计费服务",
-        details={
-            "location": "dns:///billing.example.com:443",
-            "grpc_service": "billing.v1.BillingService",
-            "grpc_method": "CalculateTotal",
-            "proto_contract": "rpc CalculateTotal(Request) returns (Response);",
-            "call_instructions": "创建 TLS Channel，设置 deadline，调用方法并处理状态码。",
-        },
+        instructions=CapabilityInstructions(
+            location="dns:///billing.example.com:443",
+            call_instructions="创建 TLS Channel，设置 deadline，调用方法并处理状态码。",
+            extras={
+                "grpc_service": "billing.v1.BillingService",
+                "grpc_method": "CalculateTotal",
+                "proto_contract": "rpc CalculateTotal(Request) returns (Response);",
+            },
+        ),
     )
-    assert resource.details["grpc_method"] == "CalculateTotal"
+    assert resource.instructions.extras["grpc_method"] == "CalculateTotal"
 
-    with pytest.raises(ValidationError, match="服务名和方法名"):
-        SharedResourceWrite(
+    with pytest.raises(ValidationError, match="服务名"):
+        SharedCapabilityWrite(
             category="external_grpc",
             name="不完整服务",
-            details={
-                "location": "dns:///billing.example.com:443",
-                "proto_contract": "service BillingService {}",
-                "call_instructions": "调用服务。",
-            },
+            instructions=CapabilityInstructions(
+                location="dns:///billing.example.com:443",
+                call_instructions="调用服务。",
+                extras={"proto_contract": "service BillingService {}"},
+            ),
         )
 
 
@@ -159,17 +160,24 @@ def test_external_integrations_require_protocol_specific_contracts(
     message: str,
 ):
     with pytest.raises(ValidationError, match=message):
-        SharedResourceWrite(category=category, name="外部能力", details=details)
+        SharedCapabilityWrite(
+            category=category,
+            name="外部能力",
+            instructions=CapabilityInstructions(
+                location=details["location"],
+                call_instructions=details["call_instructions"],
+            ),
+        )
 
 
 def test_external_integration_rejects_plaintext_secret():
     with pytest.raises(ValidationError, match="不要保存密码"):
-        SharedResourceWrite(
+        SharedCapabilityWrite(
             category="external_api",
             name="订单接口",
-            details={
-                "location": "https://api.example.com/orders",
-                "call_instructions": "发送 POST 请求。",
-                "api_key": "plain-secret",
-            },
+            instructions=CapabilityInstructions(
+                location="https://api.example.com/orders",
+                call_instructions="发送 POST 请求。",
+                extras={"api_key": "plain-secret"},
+            ),
         )

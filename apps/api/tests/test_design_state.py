@@ -1,4 +1,4 @@
-from app.models import DesignNode, DesignScope, DesignStatus, Project, SharedResource
+from app.models import DesignNode, DesignScope, DesignStatus, Project, SharedCapability
 from app.routers.projects import scope_display_metadata, unique_display_scopes
 from app.schemas import ArchitecturePayload, EdgePayload, NodePayload, ScopeGraphUpdate
 from app.services.design import (
@@ -176,10 +176,10 @@ def test_shared_catalog_merges_same_design_resource_across_scopes(db):
     sync_shared_resources_from_scope(db, child)
     db.commit()
 
-    resources = db.query(SharedResource).all()
+    resources = db.query(SharedCapability).all()
     assert len(resources) == 1
     assert resources[0].name == "移动应用"
-    assert set(resources[0].details["providers"]) == {"项目", "客户端层"}
+    assert set(resources[0].instructions["extras"]["providers"]) == {"项目", "客户端层"}
 
 
 def test_graph_updates_preserve_node_identity(db):

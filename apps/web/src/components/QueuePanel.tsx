@@ -4,7 +4,8 @@ import {
   LoadingOutlined,
   PauseCircleOutlined,
 } from "@ant-design/icons";
-import { App, Button, Empty, InputNumber, Space, Tag, Tooltip } from "antd";
+import { App, Button, Empty, InputNumber, Segmented, Space, Tag, Tooltip } from "antd";
+import { useState } from "react";
 
 import { jobStatusLabels, localizeTaskMessage } from "../localization";
 import type {
@@ -14,6 +15,7 @@ import type {
   ProjectActionRun,
 } from "../types";
 import {
+  implementationActivityDetail,
   implementationTaskDetail,
   implementationTaskTitle,
   newestFirst,
@@ -61,9 +63,10 @@ export function QueuePanel({
   onCancel,
 }: Props) {
   const { modal } = App.useApp();
+  const [filter, setFilter] = useState<"all" | "active" | "completed">("all");
   if (!open) return null;
   const queue = tasks;
-  const queueEntries = newestFirst(
+  const allEntries = newestFirst(
     [
       ...expansions.map((expansion) => ({
         kind: "expansion" as const,
@@ -83,16 +86,38 @@ export function QueuePanel({
     ],
     (entry) => entry.createdAt,
   );
+  const queueEntries = allEntries.filter((entry) => {
+    const status =
+      entry.kind === "implementation"
+        ? entry.task.run.status
+        : entry.kind === "expansion"
+          ? entry.expansion.status
+          : entry.projectAction.status;
+    const completed = ["completed", "cancelled"].includes(status);
+    if (filter === "completed") return completed;
+    if (filter === "active") return !completed;
+    return true;
+  });
 
   return (
     <section className="queue-panel bottom-panel">
       <div className="bottom-panel__header">
         <strong>任务队列与历史</strong>
-        <Tag>{queue.length + expansions.length + projectActions.length} 项</Tag>
+        <Space>
+          <Segmented
+            size="small"
+            value={filter}
+            onChange={(value) => setFilter(value as typeof filter)}
+            options={[
+              { value: "all", label: "全部" },
+              { value: "active", label: "活跃" },
+              { value: "completed", label: "已完成" },
+            ]}
+          />
+          <Tag>{queueEntries.length} 项</Tag>
+        </Space>
       </div>
-      {queue.length === 0 &&
-      expansions.length === 0 &&
-      projectActions.length === 0 ? (
+      {queueEntries.length === 0 ? (
         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无任务记录" />
       ) : (
         <div className="queue-list">
@@ -132,7 +157,9 @@ export function QueuePanel({
                           {projectAction.plan.title || "项目功能任务"}
                         </strong>
                       </Tooltip>
-                      <small>{job?.message || "项目级任务"}</small>
+                      <Tooltip title={projectAction.plan.summary}>
+                        <small>{job?.message || "项目级任务"}</small>
+                      </Tooltip>
                     </div>
                     <Tag>{jobStatusLabels[projectAction.status]}</Tag>
                   </div>
@@ -143,8 +170,7 @@ export function QueuePanel({
                       {projectAction.plan.commands.length} 条命令
                     </span>
                     <span>
-                      自动修复 {projectAction.repair_attempts}/
-                      {projectAction.max_repairs}
+                      已完成 {projectAction.repair_attempts} 次有效修复
                     </span>
                   </div>
                   <details className="queue-item__plan">
@@ -158,8 +184,31 @@ export function QueuePanel({
                       {projectAction.commit_sha && (
                         <span>提交：{projectAction.commit_sha}</span>
                       )}
+                      {projectAction.plan.capability_changes?.map(
+                        (change, index) => (
+                          <span
+                            key={`${change.action}-${change.stable_key ?? index}`}
+                          >
+                            共享能力 {change.action} ·{" "}
+                            {change.stable_key || change.capability?.name}
+                          </span>
+                        ),
+                      )}
                     </div>
                   </details>
+                  {(projectAction.repair_rounds?.length ?? 0) > 0 && (
+                    <details className="queue-item__plan">
+                      <summary>查看诊断与修复证据</summary>
+                      <div>
+                        {projectAction.repair_rounds.map((round) => (
+                          <span key={round.id}>
+                            第 {round.round_number} 次有效修复 · {round.strategy} ·{" "}
+                            {round.progress ? "产生进展" : "待验证或无进展"}
+                          </span>
+                        ))}
+                      </div>
+                    </details>
+                  )}
                   {projectAction.approvals
                     .filter((approval) => approval.status === "pending")
                     .map((approval) => (
@@ -211,11 +260,19 @@ export function QueuePanel({
                   </span>
                   <div>
                     <strong>递归细化设计</strong>
-                    <small>
-                      {job
-                        ? localizeTaskMessage(job.message, job.kind)
-                        : "设计细化任务"}
-                    </small>
+                    <Tooltip
+                      title={
+                        job
+                          ? localizeTaskMessage(job.message, job.kind)
+                          : "递归细化当前设计树并生成子层级"
+                      }
+                    >
+                      <small>
+                        {job
+                          ? localizeTaskMessage(job.message, job.kind)
+                          : "设计细化任务"}
+                      </small>
+                    </Tooltip>
                   </div>
                   <Tag>{jobStatusLabels[expansion.status]}</Tag>
                 </div>
@@ -246,15 +303,25 @@ export function QueuePanel({
             const pendingApprovals = task.approvals.filter(
               (approval) => approval.status === "pending",
             );
-            const canConfigure = run.status !== "running";
-            const historical = ["completed", "cancelled"].includes(run.status);
+            const waitingForUpgrade = run.stage === "waiting_project_action";
+            const planningSolution = run.stage === "solution_planning";
+            const canConfigure =
+              run.status !== "running" && !planningSolution;
+            const historical =
+              ["completed", "cancelled"].includes(run.status) ||
+              waitingForUpgrade;
             const canRetry =
-              run.status === "failed" || run.status === "interrupted";
+              !waitingForUpgrade &&
+              !planningSolution &&
+              (run.status === "failed" || run.status === "interrupted");
             const canCancel =
               run.job_id && (run.status === "queued" || run.status === "running");
-            const canComplete = ["queued", "running", "failed", "interrupted"].includes(
-              run.status,
-            );
+            const canComplete =
+              !waitingForUpgrade &&
+              !planningSolution &&
+              ["queued", "running", "failed", "interrupted"].includes(
+                run.status,
+              );
 
             return (
               <article
@@ -276,15 +343,19 @@ export function QueuePanel({
                     >
                       <strong>{implementationTaskTitle(task, 36)}</strong>
                     </Tooltip>
-                    <small>
-                      {job
-                        ? localizeTaskMessage(job.message, job.kind)
-                        : "等待执行"}
-                    </small>
+                    <Tooltip title={implementationActivityDetail(task)}>
+                      <small>
+                        {job
+                          ? localizeTaskMessage(job.message, job.kind)
+                          : "等待执行"}
+                      </small>
+                    </Tooltip>
                   </div>
                   <Tag>
                     {run.stage === "waiting_solution"
                       ? "等待选择方案"
+                      : run.stage === "solution_planning"
+                        ? "生成修复计划"
                       : run.stage === "waiting_approval"
                         ? "等待批准"
                         : run.stage === "waiting_project_action"
@@ -321,7 +392,7 @@ export function QueuePanel({
                     />
                   </label>
                   <span>已尝试 {run.attempts}/{run.max_attempts}</span>
-                  <span>自动修复 {run.repair_attempts}/{run.max_repairs}</span>
+                  <span>已完成 {run.repair_attempts} 次有效修复</span>
                   <span>
                     {run.plan.files.length} 个文件 · {run.plan.commands.length} 条验证命令
                   </span>
@@ -352,8 +423,24 @@ export function QueuePanel({
                     <p>请在“执行”面板查看模型建议或输入自定义方案。</p>
                   </div>
                 )}
+                {waitingForUpgrade && (
+                  <div className="solution-option-card">
+                    <strong>已升级为项目级或契约任务</strong>
+                    <p>
+                      当前组件任务不会再次执行；升级任务完成后会自动同步结果并释放依赖。
+                    </p>
+                  </div>
+                )}
+                {planningSolution && (
+                  <div className="solution-option-card">
+                    <strong>正在后台生成修复计划</strong>
+                    <p>刷新页面不会丢失进度，请在“执行”面板查看详情或取消操作。</p>
+                  </div>
+                )}
 
-                {(run.status === "failed" || run.status === "interrupted") && (
+                {!waitingForUpgrade &&
+                  !planningSolution &&
+                  (run.status === "failed" || run.status === "interrupted") && (
                   <div className="queue-item__error">
                     <strong>失败原因</strong>
                     <p>

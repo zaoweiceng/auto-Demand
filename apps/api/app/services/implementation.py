@@ -29,7 +29,7 @@ from app.models import (
     Job,
     JobStatus,
     Project,
-    SharedResource,
+    SharedCapability,
 )
 from app.schemas import (
     CommandAutoReviewDecision,
@@ -41,12 +41,16 @@ from app.schemas import (
     ImplementationSolutionOptions,
     RepairCommand,
 )
+from app.services.capabilities import (
+    consolidate_project_capabilities,
+    reconcile_capabilities_from_repository,
+    select_capabilities,
+)
 from app.services.design import (
     active_provider,
     can_implement,
     graph_snapshot,
     latest_technology,
-    shared_context,
 )
 from app.services.initialization import ensure_project_initialized
 from app.services.llm import OpenAICompatibleClient
@@ -70,6 +74,13 @@ from app.services.prompts import (
     IMPLEMENTATION_REPAIR_PROMPT,
     IMPLEMENTATION_SOLUTION_OPTIONS_PROMPT,
     PRODUCT_DESIGNER,
+)
+from app.services.repository_diagnostics import (
+    build_repository_diagnostic_bundle,
+    validate_plan_against_evidence,
+)
+from app.services.repository_diagnostics import (
+    patch_fingerprint as evidence_patch_fingerprint,
 )
 from app.services.workspace import (
     GitWorktreeTransaction,
@@ -165,11 +176,7 @@ def concise_implementation_title(
 
 
 def plan_fingerprint(plan: ImplementationPlan | dict[str, Any]) -> str:
-    payload = (
-        plan.model_dump()
-        if isinstance(plan, ImplementationPlan)
-        else plan
-    )
+    payload = plan.model_dump() if isinstance(plan, ImplementationPlan) else plan
     return hashlib.sha256(
         json.dumps(
             payload,
@@ -200,19 +207,14 @@ def refresh_batch_status(db: Session, run: ImplementationRun) -> None:
         return
     statuses = list(
         db.scalars(
-            select(ImplementationRun.status).where(
-                ImplementationRun.batch_id == batch.id
-            )
+            select(ImplementationRun.status).where(ImplementationRun.batch_id == batch.id)
         ).all()
     )
     if statuses and all(status == JobStatus.completed for status in statuses):
         batch.status = "completed"
     elif any(status == JobStatus.running for status in statuses):
         batch.status = "running"
-    elif any(
-        status in {JobStatus.failed, JobStatus.interrupted}
-        for status in statuses
-    ):
+    elif any(status in {JobStatus.failed, JobStatus.interrupted} for status in statuses):
         batch.status = "blocked"
     elif any(status == JobStatus.queued for status in statuses):
         batch.status = "queued"
@@ -221,9 +223,7 @@ def refresh_batch_status(db: Session, run: ImplementationRun) -> None:
 def refresh_dependent_jobs(db: Session, run: ImplementationRun) -> None:
     dependencies = list(
         db.scalars(
-            select(ImplementationDependency).where(
-                ImplementationDependency.depends_on_id == run.id
-            )
+            select(ImplementationDependency).where(ImplementationDependency.depends_on_id == run.id)
         ).all()
     )
     for dependency in dependencies:
@@ -258,11 +258,7 @@ async def analyze_implementation_impact(
         }
         for scope in scopes
     ]
-    mandatory = {
-        scope.id
-        for scope in scopes
-        if scope.implemented_revision is None
-    }
+    mandatory = {scope.id for scope in scopes if scope.implemented_revision is None}
     candidates_ids = {
         scope.id
         for scope in scopes
@@ -289,11 +285,7 @@ async def analyze_implementation_impact(
             ],
         )
     allowed = candidates_ids
-    affected = {
-        item.scope_id: item
-        for item in result.affected
-        if item.scope_id in allowed
-    }
+    affected = {item.scope_id: item for item in result.affected if item.scope_id in allowed}
     for scope in scopes:
         if scope.id in mandatory and scope.id not in affected:
             affected[scope.id] = {
@@ -329,14 +321,12 @@ async def auto_review_pending_commands(
     reviewed: list[ImplementationCommandApproval] = []
     for approval in approvals:
         if (
-            approval.source_commit_sha
-            and approval.source_commit_sha != source_commit_sha
-        ) or (
-            approval.contract_fingerprint
-            and approval.contract_fingerprint != contract.fingerprint
-        ) or (
-            approval.plan_fingerprint
-            and approval.plan_fingerprint != current_plan_fingerprint
+            (approval.source_commit_sha and approval.source_commit_sha != source_commit_sha)
+            or (
+                approval.contract_fingerprint
+                and approval.contract_fingerprint != contract.fingerprint
+            )
+            or (approval.plan_fingerprint and approval.plan_fingerprint != current_plan_fingerprint)
         ):
             approval.status = "stale"
             approval.auto_review = {
@@ -371,9 +361,7 @@ async def auto_review_pending_commands(
                         reason=approval.reason,
                         impact=approval.impact,
                         plan=json.dumps(run.plan, ensure_ascii=False)[:30_000],
-                        failure=json.dumps(
-                            run.last_failure or {}, ensure_ascii=False
-                        )[:15_000],
+                        failure=json.dumps(run.last_failure or {}, ensure_ascii=False)[:15_000],
                         history=json.dumps(
                             {
                                 "repairs": repair_history(db, run.id),
@@ -385,22 +373,15 @@ async def auto_review_pending_commands(
                                     }
                                     for item in db.scalars(
                                         select(CommandRun)
-                                        .where(
-                                            CommandRun.implementation_id
-                                            == run.id
-                                        )
+                                        .where(CommandRun.implementation_id == run.id)
                                         .order_by(CommandRun.created_at)
                                     ).all()
                                 ],
                             },
                             ensure_ascii=False,
                         )[:20_000],
-                        repository=json.dumps(
-                            repository, ensure_ascii=False
-                        )[:30_000],
-                        contract=json.dumps(
-                            contract.snapshot, ensure_ascii=False
-                        )[:20_000],
+                        repository=json.dumps(repository, ensure_ascii=False)[:30_000],
+                        contract=json.dumps(contract.snapshot, ensure_ascii=False)[:20_000],
                         source_commit_sha=source_commit_sha or "无提交",
                         plan_fingerprint=current_plan_fingerprint,
                         language=ui_language_name(),
@@ -440,6 +421,19 @@ async def generate_implementation_plan(
     contract = ensure_project_contract(db, project)
     client = OpenAICompatibleClient(active_provider(db))
     language = ui_language_name()
+    capabilities = await select_capabilities(
+        db,
+        project.id,
+        json.dumps(
+            {
+                "operation": "implementation_plan",
+                "scope": graph_snapshot(scope),
+                "instruction": instruction,
+            },
+            ensure_ascii=False,
+        ),
+        client=client,
+    )
     plan = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=IMPLEMENTATION_PROMPT.format(
@@ -457,7 +451,7 @@ async def generate_implementation_plan(
                 latest_technology(db, project.id, require_approved=True),
                 ensure_ascii=False,
             ),
-            shared=json.dumps(shared_context(db, project.id), ensure_ascii=False)[:20_000],
+            shared=json.dumps(capabilities, ensure_ascii=False)[:20_000],
             contract=json.dumps(contract.snapshot, ensure_ascii=False)[:30_000],
             instruction=(
                 (
@@ -474,6 +468,10 @@ async def generate_implementation_plan(
     )
     if not plan.owned_paths:
         plan.owned_paths = infer_owned_paths(plan)
+    selected_keys = {str(item.get("stable_key")) for item in capabilities if item.get("stable_key")}
+    invalid_refs = sorted(set(plan.capability_refs) - selected_keys)
+    if invalid_refs:
+        raise ValueError("实现计划引用了未选择或不可用的共享能力：" + "、".join(invalid_refs))
     validate_plan(plan)
     validate_plan_contract_boundaries(db, project, scope, plan)
     return plan, contract.fingerprint, current_commit(Path(project.path))
@@ -488,13 +486,11 @@ async def preview_implementation(
     batch_id: str | None = None,
     force_new: bool = False,
 ) -> ImplementationRun:
-    plan, contract_fingerprint, planned_commit_sha = (
-        await generate_implementation_plan(
-            db,
-            project,
-            scope,
-            instruction,
-        )
+    plan, contract_fingerprint, planned_commit_sha = await generate_implementation_plan(
+        db,
+        project,
+        scope,
+        instruction,
     )
     run = None
     if not force_new:
@@ -654,22 +650,18 @@ def validate_plan_contract_boundaries(
             problems.append(f"文件超出当前任务 owned_paths：{path}")
         owner = owners.get(path)
         if owner and owner != scope.id:
-            problems.append(
-                f"文件 {path} 已由其他设计层级拥有，必须提升为项目级或契约任务"
-            )
+            problems.append(f"文件 {path} 已由其他设计层级拥有，必须提升为项目级或契约任务")
         conflicting_boundary = next(
             (
                 (boundary, owner_scope_id)
                 for boundary, owner_scope_id in boundary_owners
-                if owner_scope_id != scope.id
-                and path_is_within_boundary(path, boundary)
+                if owner_scope_id != scope.id and path_is_within_boundary(path, boundary)
             ),
             None,
         )
         if conflicting_boundary:
             problems.append(
-                f"文件 {path} 进入其他层级拥有的边界 "
-                f"{conflicting_boundary[0]}，禁止跨模块写入"
+                f"文件 {path} 进入其他层级拥有的边界 {conflicting_boundary[0]}，禁止跨模块写入"
             )
     undeclared = [
         path
@@ -677,9 +669,7 @@ def validate_plan_contract_boundaries(
         if path not in {str(item.get("path") or "") for item in plan.files}
     ]
     if undeclared:
-        problems.append(
-            "contract_changes 包含未实际修改的文件：" + "、".join(undeclared)
-        )
+        problems.append("contract_changes 包含未实际修改的文件：" + "、".join(undeclared))
     if problems:
         raise TaskBoundaryViolation(
             {
@@ -691,8 +681,7 @@ def validate_plan_contract_boundaries(
                 "recommended_escalation": (
                     "upgrade_contract"
                     if any(
-                        "共享契约" in problem
-                        or "contract_changes" in problem
+                        "共享契约" in problem or "contract_changes" in problem
                         for problem in problems
                     )
                     else "upgrade_project"
@@ -705,8 +694,7 @@ def validate_project_structure(paths: list[Path]) -> None:
     implementation_files = [
         path
         for path in paths
-        if path.name not in ROOT_ORGANIZATION_FILES
-        and not path.name.startswith(".")
+        if path.name not in ROOT_ORGANIZATION_FILES and not path.name.startswith(".")
     ]
     root_files = [path for path in implementation_files if len(path.parts) == 1]
     organized_files = [path for path in implementation_files if len(path.parts) > 1]
@@ -752,9 +740,7 @@ def parse_command(command: str) -> list[CommandStep]:
                 f"命令依赖无法持久化的 Shell 内建操作：{argv[0]}；"
                 "请改为直接调用可执行程序并显式传递参数"
             )
-        if argv[0] in FORBIDDEN_COMMANDS or any(
-            part in FORBIDDEN_COMMANDS for part in argv
-        ):
+        if argv[0] in FORBIDDEN_COMMANDS or any(part in FORBIDDEN_COMMANDS for part in argv):
             raise ValueError(f"命令包含被禁止的操作：{command}")
         steps.append(CommandStep(argv=argv))
     return steps
@@ -834,9 +820,7 @@ PLACEHOLDER_DEPENDENCY_PATTERNS = (
         r"example|changeme)(?:[/:\s\"']|$)"
     ),
 )
-EMBEDDED_CREDENTIAL_PATTERN = re.compile(
-    r"(?i)(?:https?|git\+https?)://[^/\s:@]+:[^/\s@]+@"
-)
+EMBEDDED_CREDENTIAL_PATTERN = re.compile(r"(?i)(?:https?|git\+https?)://[^/\s:@]+:[^/\s@]+@")
 REMOTE_AUTH_FAILURE_PATTERNS = (
     "could not read username",
     "authentication failed",
@@ -905,9 +889,7 @@ def validate_go_module_imports(root: Path) -> None:
         content = source.read_text(errors="replace")
         for imported in import_pattern.findall(content):
             if imported.startswith(GO_PLACEHOLDER_MODULES):
-                problems.append(
-                    f"{source.relative_to(root)} 使用了占位 import：{imported}"
-                )
+                problems.append(f"{source.relative_to(root)} 使用了占位 import：{imported}")
                 continue
             if imported.startswith(f"{module}/"):
                 local_path = root / imported.removeprefix(f"{module}/")
@@ -948,10 +930,7 @@ def dependency_manifest_files(root: Path) -> list[Path]:
             continue
         if (
             path.name in DEPENDENCY_MANIFEST_NAMES
-            or (
-                path.name.startswith("requirements")
-                and path.suffix in {".in", ".txt"}
-            )
+            or (path.name.startswith("requirements") and path.suffix in {".in", ".txt"})
             or path.suffix == ".tf"
         ):
             manifests.append(path)
@@ -968,9 +947,7 @@ def validate_dependency_references(root: Path) -> None:
         for pattern in PLACEHOLDER_DEPENDENCY_PATTERNS:
             match = pattern.search(content)
             if match:
-                problems.append(
-                    f"{relative} 包含占位依赖或仓库引用：{match.group(0).strip()}"
-                )
+                problems.append(f"{relative} 包含占位依赖或仓库引用：{match.group(0).strip()}")
         if EMBEDDED_CREDENTIAL_PATTERN.search(content):
             problems.append(f"{relative} 在远程地址中嵌入了用户名或凭据")
     if problems:
@@ -1034,8 +1011,7 @@ def command_hash(command: str) -> str:
 def _paths_are_project_relative(argv: list[str]) -> bool:
     operands = [part for part in argv[1:] if not part.startswith("-")]
     return bool(operands) and all(
-        not Path(part).is_absolute() and ".." not in Path(part).parts
-        for part in operands
+        not Path(part).is_absolute() and ".." not in Path(part).parts for part in operands
     )
 
 
@@ -1053,13 +1029,12 @@ def classify_command(command: str) -> tuple[str, str]:
         if executable in FORBIDDEN_COMMANDS:
             return "forbidden", f"命令 {executable} 永久禁止执行"
         if (
-            "alembic" in argv
-            and any(part in {"upgrade", "downgrade"} for part in argv)
-        ) or (
-            "manage.py" in argv and "migrate" in argv
-        ) or any(
-            token in normalized
-            for token in ("prisma migrate", "drizzle-kit migrate", "sequelize db:migrate")
+            ("alembic" in argv and any(part in {"upgrade", "downgrade"} for part in argv))
+            or ("manage.py" in argv and "migrate" in argv)
+            or any(
+                token in normalized
+                for token in ("prisma migrate", "drizzle-kit migrate", "sequelize db:migrate")
+            )
         ):
             return "approval_required", "命令会执行数据库结构迁移"
         if executable in {"curl", "wget"}:
@@ -1068,13 +1043,18 @@ def classify_command(command: str) -> tuple[str, str]:
             if not _paths_are_project_relative(argv):
                 return "forbidden", "文件操作超出项目目录或影响范围不明确"
             return "approval_required", "命令会删除文件或修改文件权限"
-        if executable == "git" and len(argv) > 1 and argv[1] in {
-            "clean",
-            "reset",
-            "checkout",
-            "restore",
-            "rebase",
-        }:
+        if (
+            executable == "git"
+            and len(argv) > 1
+            and argv[1]
+            in {
+                "clean",
+                "reset",
+                "checkout",
+                "restore",
+                "rebase",
+            }
+        ):
             return "approval_required", "命令可能覆盖或删除 Git 工作区内容"
         if executable == "git" and git_command_accesses_remote(argv):
             return "approval_required", "命令会访问远程 Git 仓库，可能需要外部认证"
@@ -1153,9 +1133,7 @@ async def assess_command_risks(
             )
             if [item.command for item in assessment.decisions] != assessable:
                 raise ValueError("模型没有按原顺序返回全部命令")
-            model_decisions = {
-                item.command: item for item in assessment.decisions
-            }
+            model_decisions = {item.command: item for item in assessment.decisions}
         except Exception:
             for command in assessable:
                 risk, reason = classify_command(command)
@@ -1198,18 +1176,13 @@ def merge_repair_into_plan(
         owned_paths=list(plan.owned_paths),
         contract_changes=sorted(
             set(plan.contract_changes)
-            | {
-                str(item["path"])
-                for item in repair.files
-                if is_contract_path(str(item["path"]))
-            }
+            | {str(item["path"]) for item in repair.files if is_contract_path(str(item["path"]))}
         ),
         provides=list(plan.provides),
         requires=list(plan.requires),
+        capability_refs=list(plan.capability_refs),
     )
-    merged.owned_paths = sorted(
-        set(merged.owned_paths) | set(infer_owned_paths(merged))
-    )
+    merged.owned_paths = sorted(set(merged.owned_paths) | set(infer_owned_paths(merged)))
     return merged
 
 
@@ -1283,17 +1256,15 @@ async def refresh_stale_implementation_plan(
         and run.contract_fingerprint == contract.fingerprint
     ):
         return False
-    plan, contract_fingerprint, planned_commit_sha = (
-        await generate_implementation_plan(
-            db,
-            project,
-            scope,
-            (
-                "此前任务已经改变仓库或项目契约。请基于当前 HEAD 重新生成最小计划，"
-                "重新核验所有 imports、公共类型、接口、依赖和文件所有权；"
-                "不得沿用旧计划中的路径或签名假设。"
-            ),
-        )
+    plan, contract_fingerprint, planned_commit_sha = await generate_implementation_plan(
+        db,
+        project,
+        scope,
+        (
+            "此前任务已经改变仓库或项目契约。请基于当前 HEAD 重新生成最小计划，"
+            "重新核验所有 imports、公共类型、接口、依赖和文件所有权；"
+            "不得沿用旧计划中的路径或签名假设。"
+        ),
     )
     for approval in db.scalars(
         select(ImplementationCommandApproval).where(
@@ -1343,6 +1314,10 @@ async def generate_repair_plan(
 ) -> ImplementationRepairPlan:
     client = OpenAICompatibleClient(active_provider(db))
     language = ui_language_name()
+    repository_root = Path(str(failure.get("_repository_root") or project.path))
+    evidence = failure.get("_evidence") or {}
+    strategy = str(failure.get("_strategy") or "trace_symbol_reference_closure")
+    forbidden_fingerprints = failure.get("_forbidden_fingerprints") or []
     return await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=IMPLEMENTATION_REPAIR_PROMPT.format(
@@ -1356,7 +1331,7 @@ async def generate_repair_plan(
             ),
             plan=json.dumps(run.plan, ensure_ascii=False)[:50_000],
             repository=json.dumps(
-                scan_repository(Path(project.path), max_files=500),
+                scan_repository(repository_root, max_files=500),
                 ensure_ascii=False,
             )[:40_000],
             failure=json.dumps(failure, ensure_ascii=False)[:20_000],
@@ -1365,6 +1340,9 @@ async def generate_repair_plan(
                 rejected_commands(db, run.id),
                 ensure_ascii=False,
             ),
+            evidence=json.dumps(evidence, ensure_ascii=False)[:80_000],
+            strategy=strategy,
+            forbidden_fingerprints=json.dumps(forbidden_fingerprints),
             language=language,
         ),
         schema=ImplementationRepairPlan,
@@ -1376,6 +1354,10 @@ async def generate_valid_repair_plan(
     project: Project,
     run: ImplementationRun,
     failure: dict[str, Any],
+    repository_root: Path,
+    evidence: dict[str, Any],
+    strategy: str,
+    forbidden_fingerprints: list[str],
     *,
     attempts: int = 3,
 ) -> tuple[ImplementationRepairPlan, list[CommandRiskDecision]]:
@@ -1388,29 +1370,41 @@ async def generate_valid_repair_plan(
                 "上一份修复计划无法被安全执行。请不要重复这些命令，"
                 "改用独立、受支持的命令或纯文件修改。"
             )
+        feedback["_repository_root"] = str(repository_root)
+        feedback["_evidence"] = evidence
+        feedback["_strategy"] = strategy
+        feedback["_forbidden_fingerprints"] = forbidden_fingerprints
         repair = await generate_repair_plan(db, project, run, feedback)
         try:
             validate_repair_plan(repair)
+            semantic_problems = validate_plan_against_evidence(
+                {
+                    "files": repair.files,
+                    "diagnosis": repair.evidence,
+                    "capability_changes": [],
+                },
+                evidence,
+            )
+            if semantic_problems:
+                raise ValueError("；".join(semantic_problems))
+            candidate_fingerprint = evidence_patch_fingerprint(
+                {"files": repair.files, "capability_changes": []}
+            )
+            if candidate_fingerprint in forbidden_fingerprints:
+                raise ValueError("模型返回了已失败的重复补丁")
             decisions = await assess_command_risks(
                 db,
                 project,
                 [item.command for item in repair.commands],
             )
-            forbidden = [
-                item for item in decisions if item.risk == "forbidden"
-            ]
+            forbidden = [item for item in decisions if item.risk == "forbidden"]
             if forbidden:
-                raise ValueError(
-                    "；".join(
-                        f"{item.command}：{item.reason}" for item in forbidden
-                    )
-                )
+                raise ValueError("；".join(f"{item.command}：{item.reason}" for item in forbidden))
             return repair, decisions
         except ValueError as exc:
             validation_errors.append(str(exc))
     raise ValueError(
-        "模型连续生成了无法安全执行的修复计划："
-        + "；".join(validation_errors[-attempts:])
+        "模型连续生成了无法安全执行的修复计划：" + "；".join(validation_errors[-attempts:])
     )
 
 
@@ -1485,8 +1479,7 @@ def fallback_solution_options(
                 "id": "prepare_toolchain_then_continue",
                 "title": "先准备缺失工具链再继续",
                 "description": (
-                    "生成独立、可审核的工具安装步骤；用户批准并完成后，"
-                    "再恢复项目依赖和完整验证。"
+                    "生成独立、可审核的工具安装步骤；用户批准并完成后，再恢复项目依赖和完整验证。"
                 ),
                 "rationale": "当前修复依赖缺失的 SDK、工具或宿主环境配置。",
                 "tradeoffs": ["需要修改宿主开发环境", "相关命令必须逐条批准"],
@@ -1542,9 +1535,7 @@ async def generate_boundary_solution_options(
     if any(option.action not in allowed for option in result.options):
         raise ValueError("模型返回了框架不支持的边界处理动作")
     recommended = str(failure.get("recommended_escalation") or "")
-    if recommended and not any(
-        option.action == recommended for option in result.options
-    ):
+    if recommended and not any(option.action == recommended for option in result.options):
         raise ValueError("模型没有提供系统要求的升级方案")
     return result
 
@@ -1552,11 +1543,7 @@ async def generate_boundary_solution_options(
 def fallback_boundary_solution_options(
     failure: dict[str, Any],
 ) -> ImplementationSolutionOptions:
-    detail = str(
-        failure.get("output")
-        or failure.get("message")
-        or "当前计划需要跨越组件边界"
-    )
+    detail = str(failure.get("output") or failure.get("message") or "当前计划需要跨越组件边界")
     return ImplementationSolutionOptions(
         summary="当前修复超出了组件任务边界，请选择升级方式或重新生成受限计划。",
         options=[
@@ -1605,9 +1592,7 @@ async def require_boundary_solution(
     failure: dict[str, Any],
 ) -> None:
     try:
-        solutions = await generate_boundary_solution_options(
-            db, project, scope, run, failure
-        )
+        solutions = await generate_boundary_solution_options(db, project, scope, run, failure)
     except Exception:
         solutions = fallback_boundary_solution_options(failure)
     run.solution_options = solutions.model_dump()["options"]
@@ -1749,9 +1734,7 @@ def create_repair_round(
     db.add(row)
     db.flush()
     requires_approval = False
-    decision_by_command = {
-        item.command: item for item in (decisions or [])
-    }
+    decision_by_command = {item.command: item for item in (decisions or [])}
     for item in repair.commands:
         decision = decision_by_command.get(item.command)
         if not decision:
@@ -1857,7 +1840,7 @@ async def prepare_plan_command_approvals(
                     impact=decision.impact or decision.reason,
                     risk="approval_required",
                     status="pending",
-                source_commit_sha=run.planned_commit_sha,
+                    source_commit_sha=run.planned_commit_sha,
                     contract_fingerprint=run.contract_fingerprint,
                     plan_fingerprint=plan_fingerprint(run.plan),
                 )
@@ -1922,9 +1905,7 @@ async def execute_implementation(run_id: str) -> None:
                     "preflight": "initialization_failed",
                 }
                 raise ValueError(f"项目初始化失败：{exc}") from exc
-            if await refresh_stale_implementation_plan(
-                db, project, scope, run
-            ):
+            if await refresh_stale_implementation_plan(db, project, scope, run):
                 job.message = "仓库或项目契约已变化，已基于当前 HEAD 刷新实现计划"
                 job.result = {
                     "run_id": run.id,
@@ -2036,10 +2017,8 @@ async def execute_project_validation_commands(
                 "stage": "project_validation",
                 "failed_command": command,
                 "command_output": str(result.get("output") or ""),
-                "exception_type": result.get("exception_type")
-                or "ProjectValidationFailure",
-                "message": result.get("message")
-                or "模块验证通过，但项目级集成验证失败",
+                "exception_type": result.get("exception_type") or "ProjectValidationFailure",
+                "message": result.get("message") or "模块验证通过，但项目级集成验证失败",
             }
     return None
 
@@ -2135,11 +2114,10 @@ async def _execute(
                 )
             if not failure:
                 break
-            if (
+            repeated_failure = bool(
                 run.last_failure
-                and failure_signature(run.last_failure) != failure_signature(failure)
-            ):
-                reset_repair_cycle(run)
+                and failure_signature(run.last_failure) == failure_signature(failure)
+            )
             run.last_failure = failure
             job.result = failure | {"run_id": run.id, "scope_id": scope.id}
             if run.repair_attempts >= run.max_repairs:
@@ -2155,17 +2133,56 @@ async def _execute(
 
             run.stage = "repairing"
             job.progress = 70
-            job.message = (
-                f"正在自动诊断并修复（第 {run.repair_attempts + 1}/{run.max_repairs} 轮）"
-            )
+            job.message = f"已完成 {run.repair_attempts} 次有效修复，正在基于源码证据继续诊断"
             db.commit()
             await publish_job(job)
             try:
+                history = repair_history(db, run.id)
+                evidence = build_repository_diagnostic_bundle(
+                    db,
+                    project.id,
+                    worktree,
+                    failure,
+                    expansion_level=min(
+                        2,
+                        sum(
+                            1
+                            for item in history
+                            if failure_signature(item.get("failure")) == failure_signature(failure)
+                        ),
+                    ),
+                )
+                diagnostic_kind = (
+                    evidence.get("diagnostics", [{}])[0].get("kind") or "compile_error"
+                )
+                strategy = {
+                    "duplicate_definition": "select_canonical_definition",
+                    "missing_symbol": "reuse_compatible_symbol_before_create",
+                    "interface_mismatch": ("derive_signature_from_contract_and_consumers"),
+                    "module_reference": "repair_from_manifest_and_source_layout",
+                    "environment": "separate_environment_failure",
+                }.get(diagnostic_kind, "trace_symbol_reference_closure")
+                if repeated_failure:
+                    strategy += "_expanded"
+                forbidden_fingerprints = [
+                    evidence_patch_fingerprint(
+                        {
+                            "files": (item.get("plan") or {}).get("files", []),
+                            "capability_changes": [],
+                        }
+                    )
+                    for item in history
+                    if isinstance(item.get("plan"), dict)
+                ]
                 repair, decisions = await generate_valid_repair_plan(
                     db,
                     project,
                     run,
                     failure,
+                    worktree,
+                    evidence,
+                    strategy,
+                    forbidden_fingerprints,
                 )
             except Exception as exc:
                 failure = failure | {
@@ -2198,17 +2215,6 @@ async def _execute(
                 approval.plan_fingerprint = run.plan_fingerprint
             if failure.get("exception_type") == "ContractViolation":
                 run.contract_repair_attempts += 1
-                run.repair_attempts = max(0, run.repair_attempts - 1)
-                if run.contract_repair_attempts > 1:
-                    await require_user_solution(
-                        db,
-                        project,
-                        scope,
-                        run,
-                        job,
-                        failure,
-                        worktree,
-                    )
             if requires_approval:
                 await auto_review_pending_commands(db, project, run)
                 requires_approval = bool(pending_approvals(db, run.id))
@@ -2220,9 +2226,7 @@ async def _execute(
             job.message = "验证通过，正在集成提交"
             db.commit()
             await publish_job(job)
-            sha, branch = transaction.commit_and_integrate(
-                f"feat: implement {scope.name}"
-            )
+            sha, branch = transaction.commit_and_integrate(f"feat: implement {scope.name}")
         except RuntimeError as exc:
             if str(exc).startswith("integration_dirty_worktree"):
                 job.result = {
@@ -2251,13 +2255,27 @@ async def _execute(
     job.progress = 100
     job.message = "组件实现与验证已完成"
     job.result = {"run_id": run.id, "scope_id": scope.id, "commit_sha": sha, "branch": branch}
-    for resource in db.scalars(
-        select(SharedResource).where(
-            SharedResource.project_id == project.id,
-            SharedResource.provider == scope.name,
-        )
-    ).all():
+    implemented_keys: set[str] = set()
+    resources = list(
+        db.scalars(
+            select(SharedCapability).where(
+                SharedCapability.project_id == project.id,
+            )
+        ).all()
+    )
+    for resource in resources:
+        providers = set((resource.instructions or {}).get("extras", {}).get("providers", []))
+        if resource.provider != scope.name and scope.name not in providers:
+            continue
         resource.implementation_status = "implemented"
+        implemented_keys.add(resource.stable_key)
+    reconcile_capabilities_from_repository(
+        db,
+        project.id,
+        Path(project.path),
+        implemented_keys,
+    )
+    consolidate_project_capabilities(db, project.id)
     refresh_batch_status(db, run)
     refresh_dependent_jobs(db, run)
     db.commit()
@@ -2333,9 +2351,7 @@ async def execute_repair_commands(
         except CommandExecutionError as exc:
             result = exc.failure
         approval.exit_code = result["exit_code"]
-        approval.execution_output = str(
-            result.get("output") or result.get("message") or ""
-        )
+        approval.execution_output = str(result.get("output") or result.get("message") or "")
         approval.status = "executed" if result["exit_code"] == 0 else "failed"
         db.add(
             CommandRun(
@@ -2365,8 +2381,7 @@ async def execute_validation_commands(
 ) -> dict[str, Any] | None:
     previous_failed_command = (
         str(run.last_failure.get("failed_command"))
-        if isinstance(run.last_failure, dict)
-        and run.last_failure.get("failed_command")
+        if isinstance(run.last_failure, dict) and run.last_failure.get("failed_command")
         else None
     )
     for index, command in enumerate(plan.commands):

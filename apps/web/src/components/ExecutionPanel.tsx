@@ -18,6 +18,7 @@ import { useEffect, useState } from "react";
 
 import { jobStatusLabels, localizeTaskMessage } from "../localization";
 import type {
+  ActionRequest,
   ImplementationCommandApproval,
   ImplementationTask,
   ProjectActionApproval,
@@ -32,16 +33,19 @@ import {
   selectCurrentImplementationTask,
   selectImplementationTask,
   visibleImplementationStages,
+  isActiveExecutionStatus,
 } from "../utils/execution";
 
 interface Props {
   tasks: ImplementationTask[];
   projectActions: ProjectActionRun[];
+  actionRequests: ActionRequest[];
   open: boolean;
   retryingRunId?: string;
   decidingApprovalId?: string;
   revisingApprovalId?: string;
   selectingSolutionRunId?: string;
+  selectingSolutionOptionId?: string;
   updatingAutoReviewRunId?: string;
   onRetry?: (task: ImplementationTask) => void;
   onApproveCommand?: (approval: ImplementationCommandApproval) => void;
@@ -61,6 +65,21 @@ interface Props {
   onRetryProjectAction?: (run: ProjectActionRun) => void;
   onApproveProjectCommand?: (approval: ProjectActionApproval) => void;
   onRejectProjectCommand?: (approval: ProjectActionApproval) => void;
+  onToggleProjectAutoReview?: (
+    run: ProjectActionRun,
+    enabled: boolean,
+  ) => void;
+  onSelectProjectSolution?: (
+    run: ProjectActionRun,
+    payload: { option_id?: string; custom_solution?: string },
+  ) => void;
+  updatingProjectAutoReviewId?: string;
+  selectingProjectSolutionId?: string;
+  selectingProjectSolutionOptionId?: string;
+  onRetryActionRequest?: (action: ActionRequest) => void;
+  onCancelActionRequest?: (action: ActionRequest) => void;
+  retryingActionRequestId?: string;
+  cancellingActionRequestId?: string;
 }
 
 const stageLabels = {
@@ -69,6 +88,7 @@ const stageLabels = {
   writing: "写入",
   validating: "验证",
   repairing: "修复",
+  solution_planning: "生成方案",
   waiting_solution: "方案",
   waiting_approval: "审批",
   waiting_project_action: "升级任务",
@@ -85,11 +105,13 @@ function record(value: unknown): Record<string, unknown> {
 export function ExecutionPanel({
   tasks,
   projectActions,
+  actionRequests,
   open,
   retryingRunId,
   decidingApprovalId,
   revisingApprovalId,
   selectingSolutionRunId,
+  selectingSolutionOptionId,
   updatingAutoReviewRunId,
   onRetry,
   onApproveCommand,
@@ -100,14 +122,26 @@ export function ExecutionPanel({
   onRetryProjectAction,
   onApproveProjectCommand,
   onRejectProjectCommand,
+  onToggleProjectAutoReview,
+  onSelectProjectSolution,
+  updatingProjectAutoReviewId,
+  selectingProjectSolutionId,
+  selectingProjectSolutionOptionId,
+  onRetryActionRequest,
+  onCancelActionRequest,
+  retryingActionRequestId,
+  cancellingActionRequestId,
 }: Props) {
   const [customSolution, setCustomSolution] = useState("");
   const [revisionApprovalId, setRevisionApprovalId] = useState<string>();
   const [commandSuggestion, setCommandSuggestion] = useState("");
+  const [projectCustomSolution, setProjectCustomSolution] = useState("");
   const selectableTasks = tasks.filter(
-    (item) => !["completed", "cancelled"].includes(item.run.status),
+    (item) =>
+      isActiveExecutionStatus(item.run.status) &&
+      item.run.stage !== "waiting_project_action",
   );
-  const displayedTasks = selectableTasks.length ? selectableTasks : tasks;
+  const displayedTasks = selectableTasks;
   const defaultTask =
     selectCurrentImplementationTask(displayedTasks);
   const [selectedRunId, setSelectedRunId] = useState<string>();
@@ -117,11 +151,9 @@ export function ExecutionPanel({
     selectImplementationTask(displayedTasks, selectedRunId) ?? defaultTask
   )!;
   const activeProjectActions = projectActions.filter(
-    (item) => !["completed", "cancelled"].includes(item.status),
+    (item) => isActiveExecutionStatus(item.status),
   );
-  const displayedProjectActions = activeProjectActions.length
-    ? activeProjectActions
-    : projectActions;
+  const displayedProjectActions = activeProjectActions;
   const selectedProjectAction = displayedProjectActions.find(
     (item) => item.id === selectedProjectActionId,
   );
@@ -145,6 +177,11 @@ export function ExecutionPanel({
   }
   if (selectedProjectAction || (!task && displayedProjectActions[0])) {
     const action = selectedProjectAction ?? displayedProjectActions[0];
+    const activeActionRequest = actionRequests.find(
+      (item) =>
+        item.target_type === "project_action" &&
+        item.target_id === action.id,
+    );
     const pending = action.approvals.filter(
       (approval) => approval.status === "pending",
     );
@@ -152,7 +189,11 @@ export function ExecutionPanel({
       <section className="execution-panel bottom-panel">
         <div className="bottom-panel__header">
           <strong>执行情况</strong>
-          <Tag>{jobStatusLabels[action.status]}</Tag>
+          <Tag>
+            {action.stage === "solution_planning"
+              ? "正在生成修复计划"
+              : jobStatusLabels[action.status]}
+          </Tag>
         </div>
         <div className="execution-workspace">
           <aside className="execution-task-sidebar">
@@ -171,8 +212,20 @@ export function ExecutionPanel({
                   setSelectedRunId(undefined);
                 }}
               >
-                <span>{item.plan.title || "项目功能任务"}</span>
-                <small>{item.stage}</small>
+                <Tooltip
+                  title={
+                    <div>
+                      <strong>{item.plan.title || "项目功能任务"}</strong>
+                      <div>{item.plan.summary}</div>
+                    </div>
+                  }
+                  placement="right"
+                >
+                  <span>{item.plan.title || "项目功能任务"}</span>
+                </Tooltip>
+                <Tooltip title={item.plan.summary} placement="right">
+                  <small>{item.stage}</small>
+                </Tooltip>
               </button>
             ))}
             {displayedTasks.map((item) => (
@@ -185,8 +238,18 @@ export function ExecutionPanel({
                   setSelectedRunId(item.run.id);
                 }}
               >
-                <span>{implementationTaskTitle(item, 24)}</span>
-                <small>{jobStatusLabels[item.run.status]}</small>
+                <Tooltip
+                  title={implementationTaskDetail(item)}
+                  placement="right"
+                >
+                  <span>{implementationTaskTitle(item, 24)}</span>
+                </Tooltip>
+                <Tooltip
+                  title={implementationActivityDetail(item)}
+                  placement="right"
+                >
+                  <small>{jobStatusLabels[item.run.status]}</small>
+                </Tooltip>
               </button>
             ))}
           </aside>
@@ -204,12 +267,37 @@ export function ExecutionPanel({
                 )}
               </span>
               <div>
-                <strong>{action.plan.title || "项目功能任务"}</strong>
-                <small>{action.plan.summary}</small>
+                <Tooltip
+                  title={
+                    <div>
+                      <strong>{action.plan.title || "项目功能任务"}</strong>
+                      <div>{action.plan.summary}</div>
+                    </div>
+                  }
+                >
+                  <strong>{action.plan.title || "项目功能任务"}</strong>
+                </Tooltip>
+                <Tooltip title={action.plan.summary}>
+                  <small>{action.plan.summary}</small>
+                </Tooltip>
+                <label className="auto-command-review-toggle">
+                  <Switch
+                    size="small"
+                    checked={action.auto_command_review}
+                    loading={updatingProjectAutoReviewId === action.id}
+                    onChange={(enabled) =>
+                      onToggleProjectAutoReview?.(action, enabled)
+                    }
+                  />
+                  命令自动审核
+                </label>
               </div>
             </div>
             <Progress
-              percent={action.status === "completed" ? 100 : 0}
+              percent={
+                activeActionRequest?.progress ??
+                (action.status === "completed" ? 100 : 0)
+              }
               size="small"
               status={action.status === "failed" ? "exception" : undefined}
             />
@@ -218,6 +306,44 @@ export function ExecutionPanel({
                 (label) => <span className="execution-step" key={label}>{label}</span>,
               )}
             </div>
+            {activeActionRequest &&
+              ["queued", "running"].includes(activeActionRequest.status) && (
+                <div className="solution-option-card">
+                  <strong>项目修复方案正在后台处理</strong>
+                  <p>{activeActionRequest.message}</p>
+                  <Progress
+                    percent={activeActionRequest.progress}
+                    size="small"
+                  />
+                  <small>刷新页面后仍会继续执行。</small>
+                  <Button
+                    danger
+                    size="small"
+                    loading={cancellingActionRequestId === activeActionRequest.id}
+                    onClick={() => onCancelActionRequest?.(activeActionRequest)}
+                  >
+                    取消后台操作
+                  </Button>
+                </div>
+              )}
+            {activeActionRequest?.status === "failed" && (
+              <div className="execution-error">
+                <strong>项目修复方案生成失败</strong>
+                <p>
+                  {activeActionRequest.error?.message ||
+                    activeActionRequest.message}
+                </p>
+                {activeActionRequest.retryable && (
+                  <Button
+                    type="primary"
+                    loading={retryingActionRequestId === activeActionRequest.id}
+                    onClick={() => onRetryActionRequest?.(activeActionRequest)}
+                  >
+                    重试生成方案
+                  </Button>
+                )}
+              </div>
+            )}
             {pending.map((approval) => (
               <div className="command-approval-panel" key={approval.id}>
                 <strong>等待批准的项目命令</strong>
@@ -240,10 +366,122 @@ export function ExecutionPanel({
                 </Space>
               </div>
             ))}
+            {(action.repair_state?.diagnostic_kind ||
+              action.repair_rounds?.length > 0) && (
+              <div className="execution-error">
+                <strong>
+                  已完成 {action.repair_attempts} 次有效修复
+                </strong>
+                <p>
+                  诊断：{action.repair_state?.diagnostic_kind || "待分类"}
+                  {action.repair_state?.strategy
+                    ? ` · 策略：${action.repair_state.strategy}`
+                    : ""}
+                </p>
+                {(action.repair_state?.related_symbols?.length ?? 0) > 0 && (
+                  <p>
+                    相关符号：
+                    {action.repair_state.related_symbols?.join("、")}
+                  </p>
+                )}
+                {(action.repair_state?.evidence_files?.length ?? 0) > 0 && (
+                  <p>
+                    证据文件：
+                    {action.repair_state.evidence_files?.join("、")}
+                  </p>
+                )}
+                <small>
+                  {action.repair_state?.progress === false
+                    ? "本轮未改变失败签名，下一轮将扩大证据范围并更换策略。"
+                    : "系统会继续验证补丁是否真正产生进展。"}
+                </small>
+              </div>
+            )}
+            {(action.plan.capability_changes?.length ?? 0) > 0 && (
+              <div className="command-approval-panel">
+                <strong>共享能力变更</strong>
+                {action.plan.capability_changes.map((change, index) => (
+                  <p key={`${change.action}-${change.stable_key ?? index}`}>
+                    {change.action} ·{" "}
+                    {change.stable_key || change.capability?.name}：{change.reason}
+                  </p>
+                ))}
+              </div>
+            )}
             {action.last_failure && (
               <div className="execution-error">
                 <strong>失败信息</strong>
                 <pre>{String(action.last_failure.message ?? JSON.stringify(action.last_failure))}</pre>
+              </div>
+            )}
+            {action.stage === "waiting_solution" && (
+              <div className="solution-choice-panel">
+                <div>
+                  <strong>项目任务需要选择后续修复方案</strong>
+                  <p>请选择模型建议，或输入自己的项目级修复方向。</p>
+                </div>
+                {action.solution_options.map((option) => (
+                  <article className="solution-option-card" key={option.id}>
+                    <strong>{option.title}</strong>
+                    <p>{option.description}</p>
+                    <small>可行性：{option.rationale}</small>
+                    {option.tradeoffs.length > 0 && (
+                      <ul>
+                        {option.tradeoffs.map((tradeoff) => (
+                          <li key={tradeoff}>{tradeoff}</li>
+                        ))}
+                      </ul>
+                    )}
+                    <Button
+                      type="primary"
+                      loading={
+                        selectingProjectSolutionId === action.id &&
+                        selectingProjectSolutionOptionId === option.id
+                      }
+                      disabled={
+                        selectingProjectSolutionId === action.id &&
+                        selectingProjectSolutionOptionId !== option.id
+                      }
+                      onClick={() =>
+                        onSelectProjectSolution?.(action, {
+                          option_id: option.id,
+                        })
+                      }
+                    >
+                      使用此方案修复
+                    </Button>
+                  </article>
+                ))}
+                <div className="solution-option-card">
+                  <strong>使用我的项目方案</strong>
+                  <Input.TextArea
+                    rows={4}
+                    value={projectCustomSolution}
+                    placeholder="描述依赖、网络、接口或验证方面的替代修复方案"
+                    onChange={(event) =>
+                      setProjectCustomSolution(event.target.value)
+                    }
+                  />
+                  <Button
+                    type="primary"
+                    loading={
+                      selectingProjectSolutionId === action.id &&
+                      selectingProjectSolutionOptionId === "__custom__"
+                    }
+                    disabled={
+                      projectCustomSolution.trim().length < 3 ||
+                      (selectingProjectSolutionId === action.id &&
+                        selectingProjectSolutionOptionId !== "__custom__")
+                    }
+                    onClick={() =>
+                      onSelectProjectSolution?.(action, {
+                        custom_solution: projectCustomSolution.trim(),
+                      })
+                    }
+                  >
+                    按我的方案重新生成
+                  </Button>
+                </div>
               </div>
             )}
             {(action.status === "failed" || action.status === "interrupted") && (
@@ -278,6 +516,11 @@ export function ExecutionPanel({
   const isInterrupted = run.status === "interrupted";
   const isWaiting = run.stage === "waiting_approval";
   const isWaitingSolution = run.stage === "waiting_solution";
+  const activeActionRequest = actionRequests.find(
+    (item) =>
+      item.target_type === "implementation" &&
+      item.target_id === run.id,
+  );
 
   return (
     <section className="execution-panel bottom-panel">
@@ -286,6 +529,8 @@ export function ExecutionPanel({
         <Tag>
           {isWaitingSolution
             ? "等待选择方案"
+            : run.stage === "solution_planning"
+              ? "正在生成修复计划"
             : isWaiting
               ? "等待批准"
               : jobStatusLabels[run.status]}
@@ -304,8 +549,20 @@ export function ExecutionPanel({
                 setSelectedRunId(undefined);
               }}
             >
-              <span>{item.plan.title || "项目功能任务"}</span>
-              <small>{item.stage}</small>
+              <Tooltip
+                title={
+                  <div>
+                    <strong>{item.plan.title || "项目功能任务"}</strong>
+                    <div>{item.plan.summary}</div>
+                  </div>
+                }
+                placement="right"
+              >
+                <span>{item.plan.title || "项目功能任务"}</span>
+              </Tooltip>
+              <Tooltip title={item.plan.summary} placement="right">
+                <small>{item.stage}</small>
+              </Tooltip>
             </button>
           ))}
           {displayedTasks.map((item) => {
@@ -339,15 +596,18 @@ export function ExecutionPanel({
                 >
                   <span>{implementationTaskTitle(item, 24)}</span>
                 </Tooltip>
-                <small>
-                  {item.run.stage === "waiting_approval"
-                    ? `等待审批${pending ? ` ${pending}` : ""}`
-                    : item.run.stage === "waiting_solution"
-                      ? "等待方案"
-                      : item.run.stage === "waiting_project_action"
-                        ? "等待升级任务"
-                      : jobStatusLabels[item.run.status]}
-                </small>
+                <Tooltip
+                  title={implementationActivityDetail(item)}
+                  placement="right"
+                >
+                  <small>
+                    {item.run.stage === "waiting_approval"
+                      ? `等待审批${pending ? ` ${pending}` : ""}`
+                      : item.run.stage === "waiting_solution"
+                        ? "等待方案"
+                        : jobStatusLabels[item.run.status]}
+                  </small>
+                </Tooltip>
               </button>
             );
           })}
@@ -446,7 +706,14 @@ export function ExecutionPanel({
               )}
               <Button
                 type="primary"
-                loading={selectingSolutionRunId === run.id}
+                loading={
+                  selectingSolutionRunId === run.id &&
+                  selectingSolutionOptionId === option.id
+                }
+                disabled={
+                  selectingSolutionRunId === run.id &&
+                  selectingSolutionOptionId !== option.id
+                }
                 onClick={() =>
                   onSelectSolution?.(task, { option_id: option.id })
                 }
@@ -475,8 +742,15 @@ export function ExecutionPanel({
             />
             <Button
               type="primary"
-              disabled={customSolution.trim().length < 3}
-              loading={selectingSolutionRunId === run.id}
+              loading={
+                selectingSolutionRunId === run.id &&
+                selectingSolutionOptionId === "__custom__"
+              }
+              disabled={
+                customSolution.trim().length < 3 ||
+                (selectingSolutionRunId === run.id &&
+                  selectingSolutionOptionId !== "__custom__")
+              }
               onClick={() =>
                 onSelectSolution?.(task, {
                   custom_solution: customSolution.trim(),
@@ -486,6 +760,41 @@ export function ExecutionPanel({
               按我的方案生成修复计划
             </Button>
           </div>
+        </div>
+      )}
+
+      {run.stage === "solution_planning" && activeActionRequest && (
+        <div className="solution-option-card">
+          <strong>正在后台生成修复计划</strong>
+          <p>{activeActionRequest.message}</p>
+          <Progress percent={activeActionRequest.progress} size="small" />
+          <small>可以关闭面板或刷新页面，任务状态不会丢失。</small>
+          <Button
+            danger
+            size="small"
+            loading={cancellingActionRequestId === activeActionRequest.id}
+            onClick={() => onCancelActionRequest?.(activeActionRequest)}
+          >
+            取消后台操作
+          </Button>
+        </div>
+      )}
+
+      {activeActionRequest?.status === "failed" && (
+        <div className="execution-error">
+          <strong>修复方案生成失败</strong>
+          <p>
+            {activeActionRequest.error?.message || activeActionRequest.message}
+          </p>
+          {activeActionRequest.retryable && (
+            <Button
+              type="primary"
+              loading={retryingActionRequestId === activeActionRequest.id}
+              onClick={() => onRetryActionRequest?.(activeActionRequest)}
+            >
+              重试生成方案
+            </Button>
+          )}
         </div>
       )}
 

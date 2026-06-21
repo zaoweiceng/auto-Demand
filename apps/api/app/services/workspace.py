@@ -240,10 +240,7 @@ class GitWorktreeTransaction:
         sha = commit_changes(self.path, message)
         status = git_status(self.root)
         if status["dirty"]:
-            raise RuntimeError(
-                "integration_dirty_worktree\n"
-                + str(status.get("changes") or "")
-            )
+            raise RuntimeError("integration_dirty_worktree\n" + str(status.get("changes") or ""))
         if status["branch"] != self.branch:
             raise RuntimeError(
                 f"integration_branch_changed\n当前分支：{status['branch'] or '(detached)'}"

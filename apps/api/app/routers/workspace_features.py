@@ -1,4 +1,3 @@
-import re
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -7,30 +6,33 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import (
+    CapabilityCandidate,
     DesignExpansionRun,
     DesignScope,
     DesignStatus,
     Job,
     JobStatus,
     Project,
-    SharedResource,
+    SharedCapability,
     TechnologyRoute,
 )
 from app.schemas import (
+    CapabilityCandidateRead,
     DesignExpansionRead,
     DesignExpansionRetryRequest,
-    SharedResourceRead,
-    SharedResourceWrite,
+    SharedCapabilityDetail,
+    SharedCapabilityRead,
+    SharedCapabilityWrite,
     TechnologyRouteRead,
     TechnologyRouteUpdate,
 )
+from app.services.capabilities import (
+    capability_stable_key,
+    consolidate_project_capabilities,
+    find_capability,
+)
 from app.services.design import mark_descendants_stale, next_technology_revision
 from app.services.expansion import launch_expansion
-from app.services.shared_catalog import (
-    consolidate_shared_resources,
-    find_shared_resource,
-    shared_stable_key,
-)
 
 router = APIRouter(tags=["workspace"])
 
@@ -52,14 +54,18 @@ def read_technology(project_id: str, db: Session = Depends(get_db)) -> Technolog
     )
     if not route:
         languages = list((project.scan_summary or {}).get("languages", {}).keys())
-        items = [
-            {
-                "category": "language",
-                "name": "现有编程语言",
-                "choice": "、".join(languages),
-                "purpose": "根据已导入仓库识别，可继续修改",
-            }
-        ] if languages else []
+        items = (
+            [
+                {
+                    "category": "language",
+                    "name": "现有编程语言",
+                    "choice": "、".join(languages),
+                    "purpose": "根据已导入仓库识别，可继续修改",
+                }
+            ]
+            if languages
+            else []
+        )
         route = TechnologyRoute(
             project_id=project.id,
             revision=1,
@@ -125,123 +131,154 @@ def approve_technology(project_id: str, db: Session = Depends(get_db)) -> Techno
     return route
 
 
-def stable_key(payload: SharedResourceWrite) -> str:
-    return shared_stable_key(
+def stable_key(payload: SharedCapabilityWrite) -> str:
+    return capability_stable_key(
         payload.category,
         payload.name,
-        payload.signature,
-        payload.details,
+        payload.instructions.model_dump(),
     )
 
 
-@router.get("/projects/{project_id}/shared", response_model=list[SharedResourceRead])
-def list_shared(project_id: str, db: Session = Depends(get_db)) -> list[SharedResource]:
+@router.get(
+    "/projects/{project_id}/capabilities",
+    response_model=list[SharedCapabilityRead],
+)
+def list_capabilities(
+    project_id: str,
+    db: Session = Depends(get_db),
+) -> list[SharedCapability]:
     project = project_or_404(db, project_id)
-    sync_shared_from_repository(db, project)
-    resources = consolidate_shared_resources(db, project_id)
-    db.commit()
-    return sorted(
-        resources,
-        key=lambda item: (item.category, item.name, item.signature),
+    sync_capabilities_from_repository(db, project)
+    return list(
+        db.scalars(
+            select(SharedCapability)
+            .where(SharedCapability.project_id == project_id)
+            .order_by(SharedCapability.category, SharedCapability.name)
+        ).all()
     )
 
 
-def sync_shared_from_repository(db: Session, project: Project) -> None:
+def sync_capabilities_from_repository(db: Session, project: Project) -> None:
+    from app.services.repository_analysis import (
+        ANALYZABLE_SUFFIXES,
+        parse_file,
+    )
+
     root = Path(project.path)
-    files = (project.scan_summary or {}).get("files", [])
-    patterns = {
-        ".py": [
-            ("function", re.compile(r"^def\s+([A-Za-z_]\w*)\s*(\([^\n]*\))", re.MULTILINE)),
-            (
-                "api",
-                re.compile(
-                    r"^@\w+\.(?:get|post|put|patch|delete)\([\"']([^\"']+)",
-                    re.MULTILINE,
-                ),
-            ),
-        ],
-        ".ts": [
-            (
-                "function",
-                re.compile(
-                    r"export\s+(?:async\s+)?function\s+([A-Za-z_]\w*)\s*(\([^\n]*\))"
-                ),
-            ),
-            ("interface", re.compile(r"export\s+interface\s+([A-Za-z_]\w*)")),
-            ("type", re.compile(r"export\s+type\s+([A-Za-z_]\w*)")),
-        ],
-        ".tsx": [
-            (
-                "function",
-                re.compile(
-                    r"export\s+(?:async\s+)?function\s+([A-Za-z_]\w*)\s*(\([^\n]*\))"
-                ),
-            ),
-            ("interface", re.compile(r"export\s+interface\s+([A-Za-z_]\w*)")),
-        ],
-    }
-    resources = consolidate_shared_resources(db, project.id)
+    files = list((project.scan_summary or {}).get("files", []))
+    current_files = [
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file()
+        and ".git" not in path.parts
+        and path.suffix.lower() in ANALYZABLE_SUFFIXES
+    ]
+    files = list(dict.fromkeys([*files, *current_files]))
+    capabilities = list(
+        db.scalars(select(SharedCapability).where(SharedCapability.project_id == project.id)).all()
+    )
+    allow_discovery = not capabilities
     changed = False
-    for relative in files[:200]:
+    for relative in files[:500]:
         path = root / relative
-        candidates = patterns.get(path.suffix.lower())
-        if not candidates or not path.is_file() or path.stat().st_size > 200_000:
+        if (
+            path.suffix.lower() not in ANALYZABLE_SUFFIXES
+            or not path.is_file()
+            or path.stat().st_size > 200_000
+        ):
             continue
-        try:
-            text = path.read_text(errors="replace")
-        except OSError:
+        fact = parse_file(root, relative)
+        if not fact:
             continue
-        for category, pattern in candidates:
-            for match in list(pattern.finditer(text))[:30]:
-                name = match.group(1)
-                signature = "".join(match.groups()[1:]) if len(match.groups()) > 1 else ""
-                key = shared_stable_key(category, name, signature)
-                existing = find_shared_resource(resources, category, name, signature)
-                if existing:
-                    if existing.implementation_status != "implemented":
-                        existing.implementation_status = "implemented"
-                        changed = True
-                    continue
-                resource = SharedResource(
-                    project_id=project.id,
-                    stable_key=key,
-                    category=category,
-                    name=name,
-                    signature=signature,
-                    description=f"从 {relative} 自动识别",
-                    provider=relative,
-                    source="repository",
-                    implementation_status="implemented",
-                )
-                db.add(resource)
-                resources.append(resource)
-                changed = True
+        lines = path.read_text(errors="replace").splitlines()
+        for symbol in fact.symbols[:60]:
+            category = (
+                symbol.kind if symbol.kind in {"function", "interface", "type"} else "function"
+            )
+            name = symbol.name
+            signature = "\n".join(lines[symbol.line_start - 1 : symbol.line_end]).strip()
+            instructions = {"signature": signature}
+            existing = find_capability(
+                capabilities,
+                category,
+                name,
+                instructions,
+                provider=relative,
+                summary=f"从 {relative} 自动识别",
+            )
+            if existing:
+                if existing.implementation_status != "implemented":
+                    existing.implementation_status = "implemented"
+                    changed = True
+                if existing.source != "repository":
+                    existing.source = "repository"
+                    changed = True
+                if not existing.provider or existing.provider != relative:
+                    existing.provider = relative
+                    changed = True
+                if signature and (existing.instructions or {}).get("signature") != signature:
+                    existing.instructions = dict(existing.instructions or {}) | {
+                        "signature": signature
+                    }
+                    changed = True
+                continue
+            if not allow_discovery:
+                continue
+            resource = SharedCapability(
+                project_id=project.id,
+                stable_key=capability_stable_key(
+                    category,
+                    name,
+                    instructions,
+                ),
+                category=category,
+                name=name,
+                summary=f"从 {relative} 自动识别",
+                provider=relative,
+                source="repository",
+                status="ready",
+                implementation_status="implemented",
+                instructions=instructions,
+            )
+            db.add(resource)
+            capabilities.append(resource)
+            changed = True
+    if consolidate_project_capabilities(db, project.id):
+        changed = True
     if changed:
         db.commit()
 
 
-@router.post("/projects/{project_id}/shared", response_model=SharedResourceRead)
-def create_shared(
+@router.post(
+    "/projects/{project_id}/capabilities",
+    response_model=SharedCapabilityDetail,
+)
+def create_capability(
     project_id: str,
-    payload: SharedResourceWrite,
+    payload: SharedCapabilityWrite,
     db: Session = Depends(get_db),
-) -> SharedResource:
+) -> SharedCapability:
     project_or_404(db, project_id)
     key = stable_key(payload)
-    resources = consolidate_shared_resources(db, project_id)
-    existing = find_shared_resource(
-        resources,
+    capabilities = list(
+        db.scalars(select(SharedCapability).where(SharedCapability.project_id == project_id)).all()
+    )
+    existing = find_capability(
+        capabilities,
         payload.category,
         payload.name,
-        payload.signature,
-        payload.details,
+        payload.instructions.model_dump(),
+        provider=payload.provider,
+        summary=payload.summary,
     )
     if existing:
-        raise HTTPException(409, "共享目录中已存在相同条目")
-    item = SharedResource(
+        raise HTTPException(409, "能力目录中已存在相同条目")
+    values = payload.model_dump(exclude={"stable_key"})
+    values["instructions"] = payload.instructions.model_dump()
+    item = SharedCapability(
         project_id=project_id,
         stable_key=key,
-        **payload.model_dump(exclude={"stable_key"}),
+        **values,
     )
     db.add(item)
     db.commit()
@@ -249,26 +286,49 @@ def create_shared(
     return item
 
 
-@router.put("/shared/{resource_id}", response_model=SharedResourceRead)
-def update_shared(
-    resource_id: str,
-    payload: SharedResourceWrite,
+@router.get(
+    "/capabilities/{capability_id}/instructions",
+    response_model=SharedCapabilityDetail,
+)
+def read_capability_instructions(
+    capability_id: str,
     db: Session = Depends(get_db),
-) -> SharedResource:
-    item = db.get(SharedResource, resource_id)
+) -> SharedCapability:
+    item = db.get(SharedCapability, capability_id)
     if not item:
-        raise HTTPException(404, "未找到共享条目")
-    resources = consolidate_shared_resources(db, item.project_id)
-    duplicate = find_shared_resource(
-        [resource for resource in resources if resource.id != item.id],
+        raise HTTPException(404, "未找到共享能力")
+    return item
+
+
+@router.put("/capabilities/{capability_id}", response_model=SharedCapabilityDetail)
+def update_capability(
+    capability_id: str,
+    payload: SharedCapabilityWrite,
+    db: Session = Depends(get_db),
+) -> SharedCapability:
+    item = db.get(SharedCapability, capability_id)
+    if not item:
+        raise HTTPException(404, "未找到共享能力")
+    capabilities = list(
+        db.scalars(
+            select(SharedCapability).where(
+                SharedCapability.project_id == item.project_id,
+                SharedCapability.id != item.id,
+            )
+        ).all()
+    )
+    duplicate = find_capability(
+        capabilities,
         payload.category,
         payload.name,
-        payload.signature,
-        payload.details,
+        payload.instructions.model_dump(),
+        provider=payload.provider,
+        summary=payload.summary,
     )
     if duplicate:
-        raise HTTPException(409, "共享目录中已存在相同条目")
+        raise HTTPException(409, "能力目录中已存在相同条目")
     values = payload.model_dump(exclude={"stable_key"})
+    values["instructions"] = payload.instructions.model_dump()
     for key, value in values.items():
         setattr(item, key, value)
     item.stable_key = stable_key(payload)
@@ -277,13 +337,103 @@ def update_shared(
     return item
 
 
-@router.delete("/shared/{resource_id}", status_code=204)
-def delete_shared(resource_id: str, db: Session = Depends(get_db)) -> None:
-    item = db.get(SharedResource, resource_id)
+@router.delete("/capabilities/{capability_id}", status_code=204)
+def delete_capability(capability_id: str, db: Session = Depends(get_db)) -> None:
+    item = db.get(SharedCapability, capability_id)
     if not item:
-        raise HTTPException(404, "未找到共享条目")
+        raise HTTPException(404, "未找到共享能力")
     db.delete(item)
     db.commit()
+
+
+@router.get(
+    "/projects/{project_id}/capability-candidates",
+    response_model=list[CapabilityCandidateRead],
+)
+def list_capability_candidates(
+    project_id: str,
+    db: Session = Depends(get_db),
+) -> list[CapabilityCandidate]:
+    project_or_404(db, project_id)
+    return list(
+        db.scalars(
+            select(CapabilityCandidate)
+            .where(CapabilityCandidate.project_id == project_id)
+            .order_by(CapabilityCandidate.created_at.desc())
+        ).all()
+    )
+
+
+@router.post(
+    "/capability-candidates/{candidate_id}/accept",
+    response_model=SharedCapabilityDetail,
+)
+def accept_capability_candidate(
+    candidate_id: str,
+    payload: SharedCapabilityWrite | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> SharedCapability:
+    candidate = db.get(CapabilityCandidate, candidate_id)
+    if not candidate:
+        raise HTTPException(404, "未找到能力候选")
+    if candidate.status != "pending":
+        raise HTTPException(409, "该候选已经处理")
+    candidate_payload = payload or SharedCapabilityWrite(
+        category=candidate.category,
+        name=candidate.name,
+        summary=candidate.summary,
+        provider=candidate.provider,
+        source="extracted",
+        instructions=candidate.instructions,
+    )
+    capabilities = list(
+        db.scalars(
+            select(SharedCapability).where(SharedCapability.project_id == candidate.project_id)
+        ).all()
+    )
+    instructions = candidate_payload.instructions.model_dump()
+    if find_capability(
+        capabilities,
+        candidate_payload.category,
+        candidate_payload.name,
+        instructions,
+        provider=candidate_payload.provider,
+        summary=candidate_payload.summary,
+    ):
+        raise HTTPException(409, "能力目录中已存在相同条目")
+    values = candidate_payload.model_dump(exclude={"stable_key"})
+    values["instructions"] = instructions
+    item = SharedCapability(
+        project_id=candidate.project_id,
+        stable_key=capability_stable_key(
+            candidate_payload.category,
+            candidate_payload.name,
+            instructions,
+        ),
+        **values,
+    )
+    db.add(item)
+    candidate.status = "accepted"
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@router.post(
+    "/capability-candidates/{candidate_id}/reject",
+    response_model=CapabilityCandidateRead,
+)
+def reject_capability_candidate(
+    candidate_id: str,
+    db: Session = Depends(get_db),
+) -> CapabilityCandidate:
+    candidate = db.get(CapabilityCandidate, candidate_id)
+    if not candidate:
+        raise HTTPException(404, "未找到能力候选")
+    candidate.status = "rejected"
+    db.commit()
+    db.refresh(candidate)
+    return candidate
 
 
 def create_expansion(
@@ -330,9 +480,7 @@ def create_expansion(
 
 
 @router.get("/projects/{project_id}/expansions", response_model=list[DesignExpansionRead])
-def list_expansions(
-    project_id: str, db: Session = Depends(get_db)
-) -> list[DesignExpansionRun]:
+def list_expansions(project_id: str, db: Session = Depends(get_db)) -> list[DesignExpansionRun]:
     project_or_404(db, project_id)
     return list(
         db.scalars(
@@ -346,9 +494,7 @@ def list_expansions(
 @router.post("/expansions/{run_id}/retry", response_model=DesignExpansionRead)
 async def retry_expansion(
     run_id: str,
-    payload: DesignExpansionRetryRequest = Body(
-        default_factory=DesignExpansionRetryRequest
-    ),
+    payload: DesignExpansionRetryRequest = Body(default_factory=DesignExpansionRetryRequest),
     db: Session = Depends(get_db),
 ) -> DesignExpansionRun:
     run = db.get(DesignExpansionRun, run_id)
@@ -367,10 +513,7 @@ async def retry_expansion(
         job.status = JobStatus.queued
         job.progress = 0
         job.error = None
-        job.message = (
-            f"递归设计重试已排队（最大深度 {run.max_depth}，"
-            f"节点上限 {run.node_limit}）"
-        )
+        job.message = f"递归设计重试已排队（最大深度 {run.max_depth}，节点上限 {run.node_limit}）"
     db.commit()
     launch_expansion(run.id)
     return run

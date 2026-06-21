@@ -96,9 +96,7 @@ def detected_configs(project: Project) -> list[dict]:
 
 
 def ensure_detected(db: Session, project: Project) -> None:
-    existing = db.scalar(
-        select(StartupConfig.id).where(StartupConfig.project_id == project.id)
-    )
+    existing = db.scalar(select(StartupConfig.id).where(StartupConfig.project_id == project.id))
     if existing:
         return
     for item in detected_configs(project):
@@ -190,9 +188,7 @@ def validate_runtime_command(command: str) -> list[str]:
 
 
 @router.post("/startup-configs/{config_id}/start", response_model=RuntimeSessionRead)
-async def start_runtime(
-    config_id: str, db: Session = Depends(get_db)
-) -> RuntimeSession:
+async def start_runtime(config_id: str, db: Session = Depends(get_db)) -> RuntimeSession:
     config = db.get(StartupConfig, config_id)
     if not config:
         raise HTTPException(404, "未找到启动配置")
@@ -251,9 +247,7 @@ async def run_runtime(session_id: str) -> None:
             return
         try:
             argv = validate_runtime_command(config.command)
-            cwd = ensure_within(
-                Path(project.path), Path(project.path) / config.working_directory
-            )
+            cwd = ensure_within(Path(project.path), Path(project.path) / config.working_directory)
             process = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=cwd,
@@ -299,9 +293,7 @@ async def run_runtime(session_id: str) -> None:
 
 
 @router.post("/runtime-sessions/{session_id}/stop", response_model=RuntimeSessionRead)
-async def stop_runtime(
-    session_id: str, db: Session = Depends(get_db)
-) -> RuntimeSession:
+async def stop_runtime(session_id: str, db: Session = Depends(get_db)) -> RuntimeSession:
     session = db.get(RuntimeSession, session_id)
     if not session:
         raise HTTPException(404, "未找到启动会话")
@@ -330,9 +322,7 @@ async def stop_runtime(
 
 
 @router.post("/runtime-sessions/{session_id}/restart", response_model=RuntimeSessionRead)
-async def restart_runtime(
-    session_id: str, db: Session = Depends(get_db)
-) -> RuntimeSession:
+async def restart_runtime(session_id: str, db: Session = Depends(get_db)) -> RuntimeSession:
     session = db.get(RuntimeSession, session_id)
     if not session:
         raise HTTPException(404, "未找到启动会话")

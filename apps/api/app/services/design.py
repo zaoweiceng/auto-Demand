@@ -17,7 +17,7 @@ from app.models import (
     ProjectBriefRevision,
     ProjectPlanRevision,
     ProviderConfig,
-    SharedResource,
+    SharedCapability,
     TechnologyRoute,
 )
 from app.schemas import (
@@ -29,6 +29,12 @@ from app.schemas import (
     ScopeGraphUpdate,
     TechnologyContent,
 )
+from app.services.capabilities import (
+    capability_stable_key,
+    consolidate_project_capabilities,
+    find_capability,
+    select_capabilities,
+)
 from app.services.llm import OpenAICompatibleClient
 from app.services.prompts import (
     ARCHITECTURE_PROMPT,
@@ -38,11 +44,6 @@ from app.services.prompts import (
     PRODUCT_DESIGNER,
     REDESIGN_PROMPT,
     TECHNOLOGY_PROMPT,
-)
-from app.services.shared_catalog import (
-    consolidate_shared_resources,
-    find_shared_resource,
-    shared_stable_key,
 )
 
 
@@ -125,17 +126,13 @@ RevisionModel = type[ProjectBriefRevision] | type[ProjectPlanRevision]
 
 
 def next_revision(db: Session, model: RevisionModel, project_id: str) -> int:
-    current = db.scalar(
-        select(func.max(model.revision)).where(model.project_id == project_id)
-    )
+    current = db.scalar(select(func.max(model.revision)).where(model.project_id == project_id))
     return int(current or 0) + 1
 
 
 def next_technology_revision(db: Session, project_id: str) -> int:
     current = db.scalar(
-        select(func.max(TechnologyRoute.revision)).where(
-            TechnologyRoute.project_id == project_id
-        )
+        select(func.max(TechnologyRoute.revision)).where(TechnologyRoute.project_id == project_id)
     )
     return int(current or 0) + 1
 
@@ -152,34 +149,9 @@ def latest_technology(db: Session, project_id: str, *, require_approved: bool = 
     return dict(route.content or {})
 
 
-def shared_context(db: Session, project_id: str) -> list[dict[str, Any]]:
-    resources = db.scalars(
-        select(SharedResource)
-        .where(SharedResource.project_id == project_id)
-        .order_by(SharedResource.category, SharedResource.name)
-    ).all()
-    return [
-        {
-            "category": item.category,
-            "name": item.name,
-            "signature": item.signature,
-            "description": item.description,
-            "provider": item.provider,
-            "source": item.source,
-            "implementation_status": item.implementation_status,
-            "invocation": item.details if item.category.startswith("external_") else {},
-        }
-        for item in resources
-    ]
-
-
-def latest_content(
-    db: Session, model: RevisionModel, project_id: str
-) -> dict[str, Any]:
+def latest_content(db: Session, model: RevisionModel, project_id: str) -> dict[str, Any]:
     row = db.scalar(
-        select(model)
-        .where(model.project_id == project_id)
-        .order_by(model.revision.desc())
+        select(model).where(model.project_id == project_id).order_by(model.revision.desc())
     )
     if not row:
         raise ValueError("请先生成项目简报和实施计划")
@@ -197,16 +169,34 @@ async def generate_scope(
     *,
     allow_unapproved_parent: bool = False,
 ) -> DesignScope:
-    if parent and not allow_unapproved_parent and parent.status not in {
-        DesignStatus.approved,
-        DesignStatus.implemented,
-    }:
+    if (
+        parent
+        and not allow_unapproved_parent
+        and parent.status
+        not in {
+            DesignStatus.approved,
+            DesignStatus.implemented,
+        }
+    ):
         raise ValueError("请先确认父级设计，再生成下一层设计")
     brief = latest_content(db, ProjectBriefRevision, project.id)
     plan = latest_content(db, ProjectPlanRevision, project.id)
     client = OpenAICompatibleClient(active_provider(db))
     language = ui_language_name()
     if parent and source_node:
+        capabilities = await select_capabilities(
+            db,
+            project.id,
+            json.dumps(
+                {
+                    "operation": "design_component",
+                    "component": node_snapshot(source_node),
+                    "parent": graph_snapshot(parent),
+                },
+                ensure_ascii=False,
+            ),
+            client=client,
+        )
         prompt = CHILD_ARCHITECTURE_PROMPT.format(
             brief=json.dumps(brief, ensure_ascii=False),
             component=json.dumps(node_snapshot(source_node), ensure_ascii=False),
@@ -214,15 +204,29 @@ async def generate_scope(
                 latest_technology(db, project.id, require_approved=True),
                 ensure_ascii=False,
             ),
-            shared=json.dumps(shared_context(db, project.id), ensure_ascii=False)[:20_000],
+            shared=json.dumps(capabilities, ensure_ascii=False)[:20_000],
             language=language,
         )
         name = source_node.label
         depth = parent.depth + 1
     else:
+        capabilities = await select_capabilities(
+            db,
+            project.id,
+            json.dumps(
+                {
+                    "operation": "design_root_architecture",
+                    "brief": brief,
+                    "plan": plan,
+                },
+                ensure_ascii=False,
+            ),
+            client=client,
+        )
         prompt = ARCHITECTURE_PROMPT.format(
             brief=json.dumps(brief, ensure_ascii=False),
             plan=json.dumps(plan, ensure_ascii=False),
+            shared=json.dumps(capabilities, ensure_ascii=False)[:20_000],
             language=language,
         )
         name = project.name
@@ -261,9 +265,7 @@ def normalize_function_nodes(nodes: list[NodePayload]) -> None:
         if node.kind == "function":
             node.has_children = False
             allowed = {"signature", "inputs", "outputs", "errors", "calls"}
-            node.details = {
-                key: value for key, value in node.details.items() if key in allowed
-            }
+            node.details = {key: value for key, value in node.details.items() if key in allowed}
 
 
 def node_snapshot(node: DesignNode) -> dict[str, Any]:
@@ -369,12 +371,14 @@ def graph_snapshot(scope: DesignScope) -> dict[str, Any]:
 
 
 def save_revision(db: Session, scope: DesignScope, reason: str) -> None:
+    project = db.get(Project, scope.project_id)
     db.add(
         DesignRevision(
             scope_id=scope.id,
             revision=scope.revision,
             reason=reason,
             snapshot=graph_snapshot(scope),
+            change_set_id=project.current_change_set_id if project else None,
         )
     )
 
@@ -439,14 +443,8 @@ def position_generated_nodes(nodes: list[NodePayload], *, is_root: bool) -> None
         return
 
     normalize_root_architecture(nodes)
-    layers = [
-        node
-        for node in nodes
-        if node.details.get("architecture_role") == "layer"
-    ]
-    modules_by_layer: dict[str, list[NodePayload]] = {
-        layer.key: [] for layer in layers
-    }
+    layers = [node for node in nodes if node.details.get("architecture_role") == "layer"]
+    modules_by_layer: dict[str, list[NodePayload]] = {layer.key: [] for layer in layers}
     for node in nodes:
         if node.details.get("architecture_role") != "module":
             continue
@@ -471,8 +469,7 @@ def normalize_root_architecture(nodes: list[NodePayload]) -> None:
     layers = [
         node
         for node in nodes
-        if node.details.get("architecture_role") == "layer"
-        and not node.parent_node_id
+        if node.details.get("architecture_role") == "layer" and not node.parent_node_id
     ]
     if not layers:
         layers = [node for node in nodes if not node.parent_node_id]
@@ -528,11 +525,7 @@ def update_scope(db: Session, scope: DesignScope, update: ScopeGraphUpdate) -> D
     while queue:
         parent_id = queue.popleft()
         children = list(
-            db.scalars(
-                select(DesignScope).where(
-                    DesignScope.parent_scope_id == parent_id
-                )
-            ).all()
+            db.scalars(select(DesignScope).where(DesignScope.parent_scope_id == parent_id)).all()
         )
         if any(child.status == DesignStatus.implementing for child in children):
             raise ValueError("存在正在实现的子级，完成或中断后才能修改父级设计")
@@ -541,9 +534,7 @@ def update_scope(db: Session, scope: DesignScope, update: ScopeGraphUpdate) -> D
     scope.revision += 1
     scope.status = DesignStatus.awaiting_approval
     scope.implementation_status = (
-        "changes_pending"
-        if scope.implemented_revision is not None
-        else "not_started"
+        "changes_pending" if scope.implemented_revision is not None else "not_started"
     )
     scope.viewport = update.viewport
     replace_graph(db, scope, update.nodes, update.edges)
@@ -588,6 +579,24 @@ def approve_scope(db: Session, scope: DesignScope, note: str = "") -> DesignScop
     )
     if stale_child:
         raise ValueError("请先检查并确认已过期的子级设计")
+    referenced_keys = {
+        str(key)
+        for node in db.scalars(select(DesignNode).where(DesignNode.scope_id == scope.id)).all()
+        for key in (node.details or {}).get("capability_refs", [])
+    }
+    if referenced_keys:
+        available_keys = set(
+            db.scalars(
+                select(SharedCapability.stable_key).where(
+                    SharedCapability.project_id == scope.project_id,
+                    SharedCapability.stable_key.in_(referenced_keys),
+                    SharedCapability.status == "ready",
+                )
+            ).all()
+        )
+        missing = sorted(referenced_keys - available_keys)
+        if missing:
+            raise ValueError("设计引用了不存在、待审核或不可用的共享能力：" + "、".join(missing))
     scope.status = DesignStatus.approved
     db.add(Approval(scope_id=scope.id, revision=scope.revision, note=note))
     sync_shared_resources_from_scope(db, scope)
@@ -606,9 +615,7 @@ def approve_descendant_scopes(
     while queue:
         parent_id = queue.popleft()
         children = list(
-            db.scalars(
-                select(DesignScope).where(DesignScope.parent_scope_id == parent_id)
-            ).all()
+            db.scalars(select(DesignScope).where(DesignScope.parent_scope_id == parent_id)).all()
         )
         descendants.extend(children)
         queue.extend(child.id for child in children)
@@ -633,7 +640,11 @@ def approve_descendant_scopes(
 
 
 def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
-    resources = consolidate_shared_resources(db, scope.project_id)
+    capabilities = list(
+        db.scalars(
+            select(SharedCapability).where(SharedCapability.project_id == scope.project_id)
+        ).all()
+    )
     category_by_kind = {
         "function": "function",
         "interface": "interface",
@@ -647,34 +658,43 @@ def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
             continue
         category = category or "other"
         signature = str(details.get("signature") or details.get("endpoint") or "")
-        stable_key = shared_stable_key(category, node.label, signature, details)
-        item = find_shared_resource(
-            resources,
+        instructions = {"signature": signature, "extras": details}
+        stable_key = capability_stable_key(category, node.label, instructions)
+        item = find_capability(
+            capabilities,
             category,
             node.label,
-            signature,
-            details,
+            instructions,
+            provider=scope.name,
+            summary=node.description,
         )
         if not item:
-            item = SharedResource(
+            item = SharedCapability(
                 project_id=scope.project_id,
                 stable_key=stable_key,
                 category=category,
                 name=node.label,
                 source="design",
+                status="ready",
+                instructions=instructions,
             )
             db.add(item)
-            resources.append(item)
+            capabilities.append(item)
         item.name = node.label
-        item.signature = signature
-        item.description = node.description
-        existing_providers = set((item.details or {}).get("providers", []))
+        item.summary = node.description
+        existing_instructions = dict(item.instructions or {})
+        extras = dict(existing_instructions.get("extras") or {})
+        existing_providers = set(extras.get("providers", []))
         if item.provider:
             existing_providers.add(item.provider)
         existing_providers.add(scope.name)
         item.provider = item.provider or scope.name
-        item.implementation_status = "planned"
-        item.details = details | {"providers": sorted(existing_providers)}
+        if item.implementation_status != "implemented":
+            item.implementation_status = "planned"
+        item.instructions = instructions | {
+            "extras": details | {"providers": sorted(existing_providers)}
+        }
+    consolidate_project_capabilities(db, scope.project_id)
 
 
 def can_implement(db: Session, scope: DesignScope) -> tuple[bool, str]:
@@ -702,11 +722,28 @@ async def redesign_scope(
 ) -> ArchitecturePayload:
     client = OpenAICompatibleClient(active_provider(db))
     language = ui_language_name()
+    capabilities = await select_capabilities(
+        db,
+        project.id,
+        json.dumps(
+            {
+                "operation": "redesign",
+                "scope": graph_snapshot(scope),
+                "instruction": instruction,
+            },
+            ensure_ascii=False,
+        ),
+        client=client,
+    )
     architecture = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=REDESIGN_PROMPT.format(
             architecture=json.dumps(graph_snapshot(scope), ensure_ascii=False),
-            instruction=instruction,
+            instruction=(
+                f"{instruction}\n"
+                f"仅可按以下已选择共享能力的使用说明进行复用："
+                f"{json.dumps(capabilities, ensure_ascii=False)}"
+            ),
             language=language,
         ),
         schema=ArchitecturePayload,

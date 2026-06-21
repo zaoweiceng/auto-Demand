@@ -62,9 +62,7 @@ async def start_repository_analysis(
 )
 async def retry_repository_analysis(
     run_id: str,
-    payload: RepositoryAnalysisRetryRequest = Body(
-        default_factory=RepositoryAnalysisRetryRequest
-    ),
+    payload: RepositoryAnalysisRetryRequest = Body(default_factory=RepositoryAnalysisRetryRequest),
     db: Session = Depends(get_db),
 ) -> RepositoryAnalysisRun:
     run = analysis_or_404(db, run_id)

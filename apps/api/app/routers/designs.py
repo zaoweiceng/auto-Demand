@@ -118,9 +118,7 @@ def read_scope(scope_id: str, db: Session = Depends(get_db)) -> ScopeGraph:
         scope=ScopeRead.model_validate(scope),
         nodes=[NodeRead.model_validate(node) for node in scope.nodes],
         edges=[EdgeRead.model_validate(edge) for edge in scope.edges],
-        breadcrumbs=[
-            ScopeRead.model_validate(item) for item in breadcrumbs(db, scope)
-        ],
+        breadcrumbs=[ScopeRead.model_validate(item) for item in breadcrumbs(db, scope)],
     )
 
 

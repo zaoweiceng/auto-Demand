@@ -48,6 +48,7 @@ export interface Project {
   };
   created_at: string;
   updated_at: string;
+  current_change_set_id?: string;
 }
 
 export type NodeKind =
@@ -151,6 +152,40 @@ export interface Job {
   updated_at?: string;
 }
 
+export interface ActionRequest {
+  id: string;
+  project_id: string;
+  action_type: string;
+  target_type: string;
+  target_id: string;
+  idempotency_key: string;
+  payload: Record<string, unknown>;
+  status:
+    | "queued"
+    | "running"
+    | "succeeded"
+    | "failed"
+    | "interrupted"
+    | "cancelled";
+  stage: string;
+  progress: number;
+  message: string;
+  result?: unknown;
+  error?: {
+    code: string;
+    message: string;
+    stage: string;
+    retryable: boolean;
+    context: Record<string, unknown>;
+  };
+  job_id?: string;
+  retryable: boolean;
+  recovery_policy: string;
+  completed_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ImplementationRun {
   id: string;
   project_id: string;
@@ -170,6 +205,7 @@ export interface ImplementationRun {
     contract_changes?: string[];
     provides?: string[];
     requires?: string[];
+    capability_refs?: string[];
   };
   summary: string;
   stage: ImplementationStage;
@@ -198,6 +234,7 @@ export type ImplementationStage =
   | "writing"
   | "validating"
   | "repairing"
+  | "solution_planning"
   | "waiting_solution"
   | "waiting_approval"
   | "waiting_project_action"
@@ -299,6 +336,7 @@ export interface ImplementationBatch {
     affected?: Array<{ scope_id: string; reason: string }>;
   };
   contract_fingerprint?: string;
+  change_set_id?: string;
   tasks: ImplementationTask[];
   dependencies: Array<{
     implementation_id: string;
@@ -358,7 +396,18 @@ export interface TechnologyRoute {
   updated_at: string;
 }
 
-export interface SharedResource {
+export interface CapabilityInstructions {
+  signature: string;
+  location: string;
+  authentication: string;
+  credential_ref: string;
+  call_instructions: string;
+  input_example?: unknown;
+  output_schema?: unknown;
+  extras: Record<string, unknown>;
+}
+
+export interface SharedCapability {
   id: string;
   project_id: string;
   stable_key: string;
@@ -382,12 +431,59 @@ export interface SharedResource {
     | "external_sdk"
     | "other";
   name: string;
-  signature: string;
-  description: string;
+  summary: string;
   provider: string;
   source: string;
+  status: "ready" | "needs_review";
   implementation_status: "planned" | "implemented";
-  details: Record<string, unknown>;
+  instructions?: CapabilityInstructions;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CapabilityCandidate {
+  id: string;
+  project_id: string;
+  action_request_id?: string;
+  category: SharedCapability["category"];
+  name: string;
+  summary: string;
+  provider: string;
+  instructions: CapabilityInstructions;
+  rationale: string;
+  status: "pending" | "accepted" | "rejected";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectChangeSet {
+  id: string;
+  project_id: string;
+  parent_id?: string;
+  source: string;
+  instruction: string;
+  summary: string;
+  status: "draft" | "applied";
+  impact_analysis: {
+    root_scope_id?: string;
+    added_node_keys?: string[];
+    removed_node_keys?: string[];
+    affected?: Array<{ scope_id: string; reason: string }>;
+  };
+  design_snapshot: Record<string, unknown>;
+  implementation_plan?: unknown;
+  implementation_plan_revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChangeSetPlanRevision {
+  id: string;
+  change_set_id: string;
+  parent_id?: string;
+  revision: number;
+  instruction: string;
+  plan: ImplementationBatch;
   created_at: string;
   updated_at: string;
 }
@@ -430,6 +526,26 @@ export interface ProjectActionRun {
       summary?: string;
       affected?: Array<{ scope_id: string; reason: string }>;
     };
+    capability_changes: Array<{
+      action: "create" | "update" | "delete";
+      stable_key?: string;
+      capability?: {
+        stable_key?: string;
+        category: SharedCapability["category"];
+        name: string;
+        summary: string;
+        provider: string;
+        source: string;
+        status: "ready" | "needs_review";
+        implementation_status: "planned" | "implemented";
+        instructions: CapabilityInstructions;
+      };
+      reason: string;
+      affected_consumers: string[];
+      before_fingerprint?: string;
+    }>;
+    diagnosis: Record<string, unknown>;
+    repair_strategy: string;
   };
   excluded_files: string[];
   source_fingerprint: string;
@@ -441,8 +557,36 @@ export interface ProjectActionRun {
   repair_attempts: number;
   max_repairs: number;
   last_failure?: Record<string, unknown>;
+  repair_state: {
+    effective_repairs?: number;
+    diagnostic_kind?: string;
+    related_symbols?: string[];
+    evidence_files?: string[];
+    strategy?: string;
+    progress?: boolean | null;
+    expansion_level?: number;
+    elapsed_seconds?: number;
+  };
+  repair_started_at?: string;
   auto_command_review: boolean;
+  solution_options: ImplementationSolutionOption[];
+  selected_solution?: Record<string, unknown>;
   approvals: ProjectActionApproval[];
+  repair_rounds: Array<{
+    id: string;
+    round_number: number;
+    diagnosis: Record<string, unknown>;
+    strategy: string;
+    evidence: Record<string, unknown>;
+    failure_signature: string;
+    patch_fingerprint: string;
+    plan: Record<string, unknown>;
+    validation_result?: Record<string, unknown>;
+    progress: boolean;
+    status: string;
+    created_at: string;
+    updated_at: string;
+  }>;
   created_at: string;
   updated_at: string;
 }
