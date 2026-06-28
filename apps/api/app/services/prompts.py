@@ -2,7 +2,8 @@ PRODUCT_DESIGNER = """你是一名资深产品与软件架构师，采用渐进�
 所有展示给用户的名称、说明、摘要、计划、边标签和错误描述必须使用{language}；
 只有代码标识符、协议名、库名和必要的技术术语可以保留英文。
 设计必须具体、内部一致、可实施，不增加无关功能。只设计当前要求的层级，
-更深层组件将在用户确认后按需展开。"""
+更深层组件将在用户确认后按需展开。每次只处理一个层级或一项功能；
+先明确该层级对外提供和依赖的接口，再设计内部职责，禁止在一次调用中实现整个项目。"""
 
 CAPABILITY_SELECTION_PROMPT = """请判断当前任务需要使用哪些项目共享能力。
 当前任务：{task}
@@ -70,9 +71,16 @@ CHILD_ARCHITECTURE_PROMPT = """请设计该组件下一层的内部架构。
 已确认技术路线：{technology}
 项目共享能力：{shared}
 不要重复整个系统，也不要一次深入超过一层。节点表示内部子组件、接口或数据边界，
-不要把算法步骤画成流程图。当父组件已经可以通过核心函数解释清楚时，只生成必要的
-function 节点，并设置 has_children=false。函数 details 仅包含 signature、inputs、outputs、
-errors 和核心 calls；禁止生成工具函数、日志封装、系统调用、框架胶水或未来扩展函数。
+先在节点 details 中明确 provides、requires、接口签名、所有者和调用方向；
+接口无法确认时标记 unknown，不得猜测。只生成父组件的直接下一层，不继续展开孙级。
+不要把算法步骤画成流程图。当父组件已经可以通过核心声明解释清楚时，只生成必要的
+function、interface、type 和 variable 节点，并全部设置 has_children=false。
+函数 details 仅包含 signature、inputs、outputs、errors 和核心 calls；
+variable details 必须包含 name、type、default、mutable、visibility 和 purpose 中适用的字段；
+type/interface 必须给出可供后续实现直接使用的字段或方法签名。
+禁止生成工具函数、日志封装、系统调用、框架胶水或未来扩展函数。
+递归细化完成的判定是：所有业务分支都已经落到核心函数、接口、类型或变量定义，
+不能停留在笼统的“处理器”“服务”“管理器”等组件名称上。
 非函数节点只有确实需要继续拆分时才设置 has_children=true。优先复用共享能力。
 当共享能力类别以 external_ 开头时，必须严格按照
 其 invocation 中的 location、authentication、call_instructions、input_example 和
@@ -123,17 +131,34 @@ Rust、Java/Kotlin、Dart/Flutter、Ruby、PHP、Swift 等使用各自真实清�
 项目契约：{contract}
 必须严格遵守项目契约中的模块标识、workspace、源码根目录、共享目录、清单文件和验证规则。
 owned_paths 列出当前层级拥有并允许修改的目录或文件前缀；不得把整个项目根目录声明为所有权。
-provides 列出本任务新增或维护的公共类型、接口、Schema、服务或包；requires 列出所依赖的公共契约。
+provides/requires 每项必须填写 interface_id、owner_scope_id、真实 signature、status、
+evidence_paths 和 consumers。无法从设计或源码确认签名时 status 使用 unknown，禁止猜测。
+若 requires 的提供方尚未实现，只能在共享契约边界创建可编译契约桩：
+保留真实签名并明确返回“未实现”错误，测试使用 mock/fake；禁止返回伪造业务结果，
+禁止修改提供方私有实现。此时 status 使用 stubbed，并把桩文件列入 evidence_paths。
 capability_refs 只列出当前实现实际使用的共享能力 stable_key，不得填写名称或自行猜测调用方式。
+共享能力是项目级设计契约；implementation_status=planned 仅表示代码尚未落地，
+不影响调用方或实现方按其接口、类型、变量规范进行引用和实现。
 如果需要修改清单、锁文件、公共 model/type/interface、Proto、OpenAPI、GraphQL Schema、
 共享配置或 workspace 定义，必须把对应路径放入 contract_changes；普通私有实现不得顺手修改契约。
 禁止重新定义 requires 中已有的公共类型或接口，也禁止为绕过缺失契约创建同名替代类型。
 每个文件保持精简。命令默认会在项目根目录执行，不要生成 cd /path/to/project、
 cd <project-root> 或其他切换到项目根目录的占位命令；如需进入子目录，只能使用相对路径。
-commands 是按顺序执行的命令任务队列，每个元素只负责一个独立目的。
+validation.mode 固定为 component。validation.commands 是当前组件的验证任务队列，
+每项包含 command、purpose、paths 和 interface_ids；paths 可包含 owned_paths 内的组件文件，
+也可包含只读的项目入口、配置、清单、锁文件或共享契约文件
+（如 index.html、tsconfig、package.json、workspace 配置）作为验证上下文；
+不要为了验证而把这些共享配置加入 owned_paths。
+若确实需要修改配置、清单、锁文件、共享契约或其它模块实现，必须声明 contract_changes
+并升级为项目级/契约任务，或在共享能力中新增需要提供/消费的接口约束后再调整组件计划。
+validation.test_paths 只列当前组件测试，禁止使用全仓测试路径或整项目命令。
 多项检查、构建或测试必须拆成多个元素，禁止用 ||、分号、管道、重定向、export、
 命令替换或 Shell 成功/失败分支拼成长命令。仅进入项目内相对子目录时允许
 `cd relative/subdir && executable args`。
+系统会自动捕获 stdout/stderr，禁止在命令中添加 2>&1、2>/dev/null、>/dev/null
+等重定向，也禁止用分号串联命令；需要多个步骤时必须拆成多个 validation.commands 元素。
+计划阶段只声明将来需要执行的验证步骤，不要添加 `|| true`、`|| exit 0`
+或其他吞掉失败的尾缀；验证失败由系统在实现阶段记录、修复和重试。
 命令只能是非交互式验证命令。禁止破坏性命令、提权、远程 shell
 和项目目录之外的写入。title、summary、测试说明和面向用户的描述使用{language}。"""
 
@@ -143,6 +168,27 @@ IMPLEMENTATION_IMPACT_PROMPT = """请分析一次设计子树变更对已实现�
 只允许从候选 scope_id 中选择 affected；未实现模块必须列入 affected。
 对于已实现模块，仅在设计 revision、父子契约或依赖变化确实要求代码调整时列入。
 返回简洁的总体摘要，以及每个受影响 scope_id 和具体原因。使用{language}。"""
+
+VALIDATION_CONTEXT_PATH_PROMPT = """请判断组件验证命令引用的任务边界外路径是否可以作为只读验证上下文。
+项目：{project}
+当前组件设计：{scope}
+实现计划：{plan}
+候选路径：{paths}
+仓库与项目契约上下文：{repository}
+
+判断原则：
+1. 这是验证命令的 paths，不是 files 写入列表；允许只读引用构建入口、包清单、
+   workspace、tsconfig、测试配置、公共类型或当前前端/后端应用根目录等必要上下文。
+2. 如果当前任务就是实现某个前端/后端应用或展示层，引用该应用根目录（如 frontend/.）
+   作为验证上下文通常可以允许；但不能因此允许写入无关模块私有实现。
+3. 如果候选路径明显属于另一个业务模块的私有源码，且与当前组件验证无直接关系，应拒绝，
+   并建议升级为项目级任务或契约任务。
+4. 绝对路径只有在服务端已经确认位于项目目录内时才会出现在候选中；请按其项目内相对路径判断。
+5. 不要因为路径不在 owned_paths 内就机械拒绝，要结合当前任务、仓库结构和验证目的判断。
+
+必须对每个候选路径返回一个 decision，path 必须与候选路径完全一致。
+classification 可选 task_area、project_context、shared_contract、other_module、unsafe。
+allow=true 只表示可作为只读验证上下文，不表示允许修改该路径。使用{language}。"""
 
 COMMAND_AUTO_REVIEW_PROMPT = """你是严格的本地开发命令安全审核员。
 命令：{command}
@@ -196,24 +242,30 @@ PROJECT_ACTION_PROMPT = """请为项目级维护任务生成可审查、可执�
 现有目标文档：{documents}
 许可证选择：{license_type}
 
-返回 title、summary、files、commands、impact_analysis、capability_changes、diagnosis
+返回 title、summary、files、validation、impact_analysis、capability_changes、diagnosis
 和 repair_strategy。
 files 每项包含 path、action（create/update/delete）和 content；create/update 必须给完整内容，
 delete 的 content 为空字符串。只能使用项目内相对路径，禁止操作 .git、凭据、密钥、构建缓存
 和项目目录外路径。不要删除未明确属于当前任务的文件。
-修改模块标识、workspace、公共类型、接口、Schema 或依赖清单时，必须同时更新所有消费者，
-并保持项目契约一致；禁止只修复单个模块而遗留跨模块编译错误。
+普通项目维护 validation.mode 必须是 project_maintenance，只验证 files 声明的修改范围。
+integration_test 的 validation.mode 必须是 project_integration，只有它允许执行完整项目验证。
+integration_test 必须逐项核对机器接口清单中的 deferred_interfaces，并把已由完整构建、
+测试和真实实现确认的 interface_id 写入 diagnosis.resolved_interfaces；未核对的接口不得宣告完成。
+契约任务发现提供方组件尚未实现时，diagnosis.kind 必须是 unimplemented_dependency；
+只能更新共享契约桩、接口清单和当前消费者测试，不得实现或修改提供方私有文件。
 README 和项目文档任务采用整体重写：根据当前设计、代码和配置重建目标文档；文档目录固定为
 doc/。项目文档至少覆盖 doc/README.md、architecture.md、design.md、implementation.md、
 api.md、development.md、testing.md、deployment.md。
 项目健康检查写入 doc/project-health.md。许可证任务未提供 license_type 时不得生成许可证。
-commands 是有序命令任务队列，仅包含必要的非交互验证命令。
+validation.commands 是有序命令任务队列，仅包含必要的非交互验证命令。
 执行器会逐条校验、逐条审核和逐条执行；任一命令失败后停止后续命令。
 不要执行安装、远程 shell、提权或读取凭据。
 每个 commands 元素只能执行一个实际程序。禁止使用 ||、分号、管道、重定向、export、
 命令替换或成功/失败分支；多项检查必须拆成多个 commands 元素。
 只有需要进入项目内相对子目录时，才允许使用一次
 `cd relative/subdir && executable args`，除此之外禁止 &&。
+不要添加 `|| true`、`|| exit 0` 或其他吞掉失败的尾缀；失败必须交给系统执行记录、
+修复和重试流程处理。
 impact_analysis 包含 documentation_only 布尔值、summary，以及 affected 数组；
 affected 每项只能使用设计树中真实的 scope_id，并说明 reason。纯文档任务 affected 为空。
 capability_changes 默认为空。只有 contract_repair 才可声明共享能力 create、update 或 delete；

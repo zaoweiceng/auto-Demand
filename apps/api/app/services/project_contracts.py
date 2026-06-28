@@ -42,6 +42,16 @@ MANIFEST_NAMES = {
     "mix.exs",
     "mix.lock",
 }
+CONFIG_CONTRACT_PATTERNS = (
+    re.compile(r"^tsconfig(?:\.[^.]+)?\.json$"),
+    re.compile(r"^jsconfig(?:\.[^.]+)?\.json$"),
+    re.compile(
+        r"^(?:vite|vitest|webpack|rollup|esbuild|babel|jest|playwright|cypress|"
+        r"eslint|prettier|tailwind|postcss)\.config\.[cm]?[jt]s$"
+    ),
+    re.compile(r"^\.eslintrc(?:\.[cm]?[jt]s|\.json|\.ya?ml)?$"),
+    re.compile(r"^\.prettierrc(?:\.[cm]?[jt]s|\.json|\.ya?ml)?$"),
+)
 LOCKFILE_NAMES = {
     "go.sum",
     "yarn.lock",
@@ -152,6 +162,8 @@ def manifest_identity(path: Path, content: str) -> dict[str, Any]:
 def is_contract_path(path: str | Path) -> bool:
     candidate = Path(path)
     if candidate.name in MANIFEST_NAMES or candidate.name in LOCKFILE_NAMES:
+        return True
+    if any(pattern.match(candidate.name) for pattern in CONFIG_CONTRACT_PATTERNS):
         return True
     if candidate.suffix in {".csproj", ".fsproj", ".gemspec", ".proto"}:
         return True
@@ -285,8 +297,20 @@ def validate_contract_snapshot(root: Path, snapshot: dict[str, Any]) -> list[str
     return problems
 
 
-def validate_local_references(root: Path) -> list[str]:
+def validate_local_references(
+    root: Path,
+    source_paths: set[str] | None = None,
+) -> list[str]:
     problems: list[str] = []
+    def included(path: Path) -> bool:
+        if source_paths is None:
+            return True
+        relative = path.relative_to(root).as_posix()
+        return any(
+            relative == candidate or relative.startswith(f"{candidate.rstrip('/')}/")
+            for candidate in source_paths
+        )
+
     go_modules: list[tuple[Path, str]] = []
     for go_mod in root.rglob("go.mod"):
         if any(part in IGNORED_NAMES or part == ".git" for part in go_mod.parts):
@@ -297,6 +321,8 @@ def validate_local_references(root: Path) -> list[str]:
     for module_root, module in go_modules:
         for source in module_root.rglob("*.go"):
             if any(part in IGNORED_NAMES for part in source.parts):
+                continue
+            if not included(source):
                 continue
             for imported in re.findall(r'["`]([^"`\s]+)["`]', text(source)):
                 if imported.startswith(f"{module}/"):
@@ -316,6 +342,8 @@ def validate_local_references(root: Path) -> list[str]:
         for source in root.rglob(suffix):
             if any(part in IGNORED_NAMES for part in source.parts):
                 continue
+            if not included(source):
+                continue
             for imported in relative_import.findall(text(source)):
                 base = (source.parent / imported).resolve()
                 candidates = [
@@ -331,11 +359,29 @@ def validate_local_references(root: Path) -> list[str]:
     for project_file in [*root.rglob("*.csproj"), *root.rglob("*.fsproj")]:
         if any(part in IGNORED_NAMES for part in project_file.parts):
             continue
+        if not included(project_file):
+            continue
         for reference in re.findall(r'<ProjectReference\s+Include="([^"]+)"', text(project_file)):
             target = (project_file.parent / reference).resolve()
             if not target.exists():
                 problems.append(f"{project_file.relative_to(root)} 引用不存在的项目：{reference}")
     return list(dict.fromkeys(problems))
+
+
+def validate_scoped_contract_files(root: Path, paths: set[str]) -> list[str]:
+    problems: list[str] = []
+    for raw_path in paths:
+        path = root / raw_path
+        if not path.is_file():
+            continue
+        if (
+            path.name in MANIFEST_NAMES
+            or path.suffix in {".csproj", ".fsproj", ".gemspec"}
+        ):
+            content = text(path)
+            if contains_placeholder_identity(content):
+                problems.append(f"{raw_path} 包含占位模块、包名或仓库标识")
+    return problems
 
 
 def project_validation_commands(root: Path) -> list[str]:

@@ -35,6 +35,7 @@ from app.services.capabilities import (
     find_capability,
     select_capabilities,
 )
+from app.services.context import ContextSection, TaskContextAssembler
 from app.services.llm import OpenAICompatibleClient
 from app.services.prompts import (
     ARCHITECTURE_PROMPT,
@@ -61,13 +62,29 @@ def active_provider(db: Session) -> ProviderConfig:
 async def create_intake(
     db: Session, project: Project
 ) -> tuple[BriefContent, PlanContent, TechnologyContent]:
-    client = OpenAICompatibleClient(active_provider(db))
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
     language = ui_language_name()
-    repository = (
-        json.dumps(project.scan_summary or {}, ensure_ascii=False)[:30_000]
-        if project.share_repository_context
-        else "用户未授权向模型发送仓库上下文。"
-    )
+    repository = "用户未授权向模型发送仓库上下文。"
+    if project.share_repository_context:
+        repository = await TaskContextAssembler(
+            db,
+            project,
+            provider,
+            client=client,
+        ).assemble(
+            task="生成项目简报与技术路线",
+            fixed_prompt_tokens=3000,
+            sections=[
+                ContextSection(
+                    "repository",
+                    "仓库扫描摘要",
+                    project.scan_summary or {},
+                    ["repository-scan"],
+                    100,
+                )
+            ],
+        )
     brief = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=BRIEF_PROMPT.format(
@@ -204,7 +221,7 @@ async def generate_scope(
                 latest_technology(db, project.id, require_approved=True),
                 ensure_ascii=False,
             ),
-            shared=json.dumps(capabilities, ensure_ascii=False)[:20_000],
+            shared=json.dumps(capabilities, ensure_ascii=False),
             language=language,
         )
         name = source_node.label
@@ -226,7 +243,7 @@ async def generate_scope(
         prompt = ARCHITECTURE_PROMPT.format(
             brief=json.dumps(brief, ensure_ascii=False),
             plan=json.dumps(plan, ensure_ascii=False),
-            shared=json.dumps(capabilities, ensure_ascii=False)[:20_000],
+            shared=json.dumps(capabilities, ensure_ascii=False),
             language=language,
         )
         name = project.name
@@ -264,8 +281,26 @@ def normalize_function_nodes(nodes: list[NodePayload]) -> None:
     for node in nodes:
         if node.kind == "function":
             node.has_children = False
-            allowed = {"signature", "inputs", "outputs", "errors", "calls"}
+            allowed = {"signature", "inputs", "outputs", "errors", "calls", "capability_refs"}
             node.details = {key: value for key, value in node.details.items() if key in allowed}
+        elif node.kind == "variable":
+            node.has_children = False
+            allowed = {
+                "name",
+                "type",
+                "default",
+                "mutable",
+                "visibility",
+                "purpose",
+                "capability_refs",
+            }
+            node.details = {key: value for key, value in node.details.items() if key in allowed}
+        elif node.kind == "type":
+            node.has_children = False
+        elif node.kind == "interface":
+            node.has_children = False
+        elif node.kind in {"service", "component", "system"}:
+            node.has_children = True
 
 
 def node_snapshot(node: DesignNode) -> dict[str, Any]:
@@ -316,6 +351,25 @@ def canonical_child_source(
     parent_scope: DesignScope,
     source_node: DesignNode,
 ) -> tuple[DesignScope, DesignNode]:
+    if not parent_scope.source_node_id and source_node.parent_node_id:
+        container_node = db.scalar(
+            select(DesignNode).where(
+                DesignNode.scope_id == source_node.scope_id,
+                DesignNode.node_key == source_node.parent_node_id,
+            )
+        )
+        container_scope = (
+            db.scalar(
+                select(DesignScope).where(
+                    DesignScope.parent_scope_id == parent_scope.id,
+                    DesignScope.source_node_id == container_node.id,
+                )
+            )
+            if container_node
+            else None
+        )
+        if container_scope:
+            return container_scope, source_node
     if not parent_scope.source_node_id:
         return parent_scope, source_node
     container_node = db.get(DesignNode, parent_scope.source_node_id)
@@ -464,6 +518,168 @@ def position_generated_nodes(nodes: list[NodePayload], *, is_root: bool) -> None
         current_y += 122 + rows * 128 + 60
 
 
+def architecture_layer_from_text(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    aliases = {
+        "client": "client",
+        "frontend": "client",
+        "front-end": "client",
+        "ui": "client",
+        "presentation": "client",
+        "display": "client",
+        "access": "client",
+        "gateway": "gateway",
+        "api": "gateway",
+        "bff": "gateway",
+        "edge": "gateway",
+        "router": "gateway",
+        "routing": "gateway",
+        "backend": "backend",
+        "server": "backend",
+        "service": "backend",
+        "application": "backend",
+        "domain": "backend",
+        "business": "backend",
+        "core": "backend",
+        "data": "data",
+        "database": "data",
+        "storage": "data",
+        "persistence": "data",
+        "repository": "data",
+        "cache": "data",
+        "external": "external",
+        "integration": "external",
+        "infrastructure": "external",
+        "infra": "external",
+        "platform": "external",
+        "third-party": "external",
+    }
+    if text in aliases:
+        return aliases[text]
+    checks = [
+        (
+            "client",
+            (
+                "frontend",
+                "front-end",
+                "ui",
+                "presentation",
+                "display",
+                "access",
+                "展示",
+                "表现",
+                "表示",
+                "前端",
+                "界面",
+                "用户",
+                "访问",
+                "页面",
+            ),
+        ),
+        (
+            "gateway",
+            (
+                "gateway",
+                "api",
+                "bff",
+                "edge",
+                "router",
+                "routing",
+                "网关",
+                "接口",
+                "路由",
+                "入口",
+                "http",
+                "rpc",
+                "认证",
+                "安全",
+            ),
+        ),
+        (
+            "backend",
+            (
+                "backend",
+                "server",
+                "service",
+                "application",
+                "domain",
+                "business",
+                "core",
+                "服务",
+                "业务",
+                "应用",
+                "核心",
+                "处理",
+                "管理",
+                "逻辑",
+            ),
+        ),
+        (
+            "data",
+            (
+                "data",
+                "database",
+                "storage",
+                "persistence",
+                "repository",
+                "cache",
+                "sql",
+                "数据",
+                "数据库",
+                "存储",
+                "持久",
+                "缓存",
+                "日志",
+            ),
+        ),
+        (
+            "external",
+            (
+                "external",
+                "integration",
+                "infrastructure",
+                "infra",
+                "platform",
+                "third",
+                "外部",
+                "集成",
+                "基础设施",
+                "平台",
+                "第三方",
+            ),
+        ),
+    ]
+    for layer, needles in checks:
+        if any(needle in text for needle in needles):
+            return layer
+    return None
+
+
+def architecture_layer_for_node(node: NodePayload) -> str:
+    for value in (
+        node.details.get("architecture_layer"),
+        node.details.get("layer"),
+    ):
+        layer = architecture_layer_from_text(value)
+        if layer:
+            return layer
+    if node.details.get("architecture_role") == "layer":
+        for value in (node.key, node.label):
+            layer = architecture_layer_from_text(value)
+            if layer:
+                return layer
+    kind_layer = normalize_architecture_layer("", node.kind)
+    if node.details.get("architecture_role") != "layer":
+        return kind_layer
+    for value in (node.key, node.label):
+        layer = architecture_layer_from_text(value)
+        if layer:
+            return layer
+    return normalize_architecture_layer("", node.kind)
+
+
 def normalize_root_architecture(nodes: list[NodePayload]) -> None:
     by_key = {node.key: node for node in nodes}
     layers = [
@@ -478,17 +694,21 @@ def normalize_root_architecture(nodes: list[NodePayload]) -> None:
 
     layer_keys = {node.key for node in layers}
     first_layer_key = layers[0].key if layers else None
+    layer_by_architecture: dict[str, str] = {}
     for node in layers:
         node.parent_node_id = None
         node.details["architecture_role"] = "layer"
         node.details.setdefault("architecture_role_description", "架构分层容器")
         node.has_children = True
+        layer_by_architecture.setdefault(architecture_layer_for_node(node), node.key)
 
     for node in nodes:
         if node.key in layer_keys:
             continue
         if node.parent_node_id not in by_key or node.parent_node_id not in layer_keys:
-            node.parent_node_id = first_layer_key
+            node.parent_node_id = (
+                layer_by_architecture.get(architecture_layer_for_node(node)) or first_layer_key
+            )
         node.details["architecture_role"] = "module"
         node.details.setdefault("architecture_role_description", "层内组件或功能模块")
 
@@ -520,6 +740,100 @@ def normalize_architecture_layer(raw_layer: str, kind: str) -> str:
     }.get(kind, "backend")
 
 
+def root_scope_payload(scope: DesignScope) -> tuple[list[NodePayload], list[EdgePayload]]:
+    nodes = [
+        NodePayload(
+            key=node.node_key,
+            kind=node.kind,
+            label=node.label,
+            description=node.description,
+            details=dict(node.details or {}),
+            position=dict(node.position or {}),
+            parent_node_id=node.parent_node_id,
+            has_children=node.has_children,
+        )
+        for node in scope.nodes
+    ]
+    edges = [
+        EdgePayload(
+            source=edge.source_node_key,
+            target=edge.target_node_key,
+            label=edge.label,
+            kind=edge.kind,
+        )
+        for edge in scope.edges
+    ]
+    return nodes, edges
+
+
+def root_architecture_signature(
+    nodes: list[NodePayload],
+    edges: list[EdgePayload],
+) -> tuple[tuple[Any, ...], ...]:
+    node_signature = tuple(
+        sorted(
+            (
+                node.key,
+                node.details.get("architecture_role"),
+                node.details.get("architecture_layer"),
+                node.parent_node_id,
+                node.has_children,
+            )
+            for node in nodes
+        )
+    )
+    edge_signature = tuple(
+        sorted((edge.source, edge.target, edge.label, edge.kind) for edge in edges)
+    )
+    return node_signature + edge_signature
+
+
+def normalize_root_scope_graph(
+    db: Session,
+    scope: DesignScope,
+    *,
+    reason: str = "修复根架构层级",
+) -> bool:
+    if scope.depth != 0:
+        raise ValueError("只有根设计层级可以修复架构层级")
+    nodes, edges = root_scope_payload(scope)
+    before = root_architecture_signature(nodes, edges)
+    position_generated_nodes(nodes, is_root=True)
+    edges = []
+    after = root_architecture_signature(nodes, edges)
+    if before == after:
+        return False
+    save_revision(db, scope, f"修复前：{reason}")
+    scope.revision += 1
+    scope.status = DesignStatus.awaiting_approval
+    scope.implementation_status = (
+        "changes_pending" if scope.implemented_revision is not None else "not_started"
+    )
+    replace_graph(db, scope, nodes, edges)
+    mark_descendants_stale(db, scope.id)
+    save_revision(db, scope, reason)
+    db.commit()
+    db.refresh(scope)
+    return True
+
+
+def repair_root_architecture_scopes(db: Session) -> int:
+    repaired = 0
+    roots = list(
+        db.scalars(
+            select(DesignScope).where(
+                DesignScope.depth == 0,
+                DesignScope.parent_scope_id.is_(None),
+                DesignScope.status != DesignStatus.implementing,
+            )
+        ).all()
+    )
+    for scope in roots:
+        if normalize_root_scope_graph(db, scope):
+            repaired += 1
+    return repaired
+
+
 def update_scope(db: Session, scope: DesignScope, update: ScopeGraphUpdate) -> DesignScope:
     queue = deque([scope.id])
     while queue:
@@ -537,7 +851,12 @@ def update_scope(db: Session, scope: DesignScope, update: ScopeGraphUpdate) -> D
         "changes_pending" if scope.implemented_revision is not None else "not_started"
     )
     scope.viewport = update.viewport
-    replace_graph(db, scope, update.nodes, update.edges)
+    nodes = update.nodes
+    edges = update.edges
+    if scope.depth == 0:
+        position_generated_nodes(nodes, is_root=True)
+        edges = []
+    replace_graph(db, scope, nodes, edges)
     mark_descendants_stale(db, scope.id)
     save_revision(db, scope, update.reason)
     db.commit()
@@ -590,13 +909,12 @@ def approve_scope(db: Session, scope: DesignScope, note: str = "") -> DesignScop
                 select(SharedCapability.stable_key).where(
                     SharedCapability.project_id == scope.project_id,
                     SharedCapability.stable_key.in_(referenced_keys),
-                    SharedCapability.status == "ready",
                 )
             ).all()
         )
         missing = sorted(referenced_keys - available_keys)
         if missing:
-            raise ValueError("设计引用了不存在、待审核或不可用的共享能力：" + "、".join(missing))
+            raise ValueError("设计引用了不存在的共享能力：" + "、".join(missing))
     scope.status = DesignStatus.approved
     db.add(Approval(scope_id=scope.id, revision=scope.revision, note=note))
     sync_shared_resources_from_scope(db, scope)
@@ -650,6 +968,7 @@ def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
         "interface": "interface",
         "type": "type",
         "data": "type",
+        "variable": "variable",
     }
     for node in scope.nodes:
         category = category_by_kind.get(node.kind)
@@ -658,7 +977,32 @@ def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
             continue
         category = category or "other"
         signature = str(details.get("signature") or details.get("endpoint") or "")
-        instructions = {"signature": signature, "extras": details}
+        instructions = {
+            "signature": signature,
+            "contract_role": "design_constraint",
+            "usage_semantics": (
+                "该共享能力来自已确认设计，是调用者和实现者都必须遵守的接口、类型、"
+                "函数或变量契约；即使尚未实现，也可以在实现计划中引用作为约束。"
+            ),
+            "implementation_requirement": (
+                "implementation_status 表示代码落地进度，不影响契约可见性；"
+                "planned 状态仍应作为设计规范使用。"
+            ),
+            "interface_contract": {
+                "kind": node.kind,
+                "signature": signature,
+                "inputs": details.get("inputs"),
+                "outputs": details.get("outputs"),
+                "errors": details.get("errors"),
+                "endpoint": details.get("endpoint"),
+                "type": details.get("type"),
+                "default": details.get("default"),
+                "mutable": details.get("mutable"),
+                "visibility": details.get("visibility"),
+                "calls": details.get("calls"),
+            },
+            "extras": details,
+        }
         stable_key = capability_stable_key(category, node.label, instructions)
         item = find_capability(
             capabilities,

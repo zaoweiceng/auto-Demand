@@ -26,7 +26,12 @@ from app.models import (
     ProjectActionRepairRound,
     ProjectActionRun,
 )
-from app.schemas import ImplementationSolutionOptions, JobRead, ProjectActionPlan
+from app.schemas import (
+    ImplementationSolutionOptions,
+    JobRead,
+    ProjectActionPlan,
+    ValidationCommand,
+)
 from app.services.capabilities import (
     apply_capability_changes,
     capability_snapshot,
@@ -34,6 +39,7 @@ from app.services.capabilities import (
     select_capabilities,
     validate_capability_changes,
 )
+from app.services.context import ContextSection, TaskContextAssembler
 from app.services.design import (
     active_provider,
     graph_snapshot,
@@ -43,17 +49,28 @@ from app.services.implementation import (
     assess_command_risks,
     classify_command,
     command_hash,
+    historical_boundary_owners,
+    normalize_validation_commands,
     refresh_batch_status,
     refresh_dependent_jobs,
     run_command,
+)
+from app.services.interface_contracts import (
+    integration_readiness,
+    latest_interface_document,
+    rebuild_interface_document,
+    record_project_action_deferred_interface,
+    resolve_interfaces_after_integration,
 )
 from app.services.llm import OpenAICompatibleClient
 from app.services.project_contracts import (
     build_contract_snapshot,
     ensure_project_contract,
+    is_contract_path,
     project_validation_commands,
     validate_contract_snapshot,
     validate_local_references,
+    validate_scoped_contract_files,
 )
 from app.services.prompts import (
     PRODUCT_DESIGNER,
@@ -72,7 +89,12 @@ from app.services.repository_diagnostics import (
 )
 from app.services.workspace import (
     GitWorktreeTransaction,
+    configure_git_identity,
+    ensure_default_gitignore,
     ensure_within,
+    git_head_exists,
+    git_status,
+    remove_transient_system_files,
     run_git,
     scan_repository,
 )
@@ -88,7 +110,15 @@ ACTION_CATALOG = {
     "license_security": ("许可证与安全", "生成或更新许可证、安全规范和 SECURITY.md"),
     "contract_repair": (
         "项目契约修复",
-        "统一模块标识、workspace、公共类型、接口、Schema、依赖清单及全部消费者",
+        "维护共享接口边界；未实现提供方只创建可编译契约桩，不实现其私有组件",
+    ),
+    "integration_test": (
+        "项目联调测试",
+        "在全部组件完成后执行完整构建、测试、接口一致性与端到端验证",
+    ),
+    "git_workspace": (
+        "Git 工作区清理",
+        "清理系统临时文件、补全默认忽略规则，并自动提交当前未提交更改",
     ),
     "custom": ("自定义项目任务", "按自然语言要求执行跨模块项目级维护或重构"),
 }
@@ -141,8 +171,33 @@ def existing_documents(project: Project) -> dict[str, str]:
     result: dict[str, str] = {}
     for path in targets:
         if path.is_file():
-            result[path.relative_to(root).as_posix()] = path.read_text(errors="replace")[:30_000]
+            result[path.relative_to(root).as_posix()] = path.read_text(errors="replace")
     return result
+
+
+def git_workspace_maintenance_plan() -> ProjectActionPlan:
+    return ProjectActionPlan(
+        title="清理 Git 工作区",
+        summary=(
+            "移除 macOS 系统临时文件，补齐 AutoDemand 默认忽略规则，"
+            "并在存在未提交更改时自动创建一次维护提交。"
+        ),
+        files=[],
+        validation={"mode": "project_maintenance", "commands": []},
+        impact_analysis={
+            "documentation_only": True,
+            "affected": [],
+            "git_workspace": True,
+        },
+        diagnosis={
+            "kind": "git_workspace_maintenance",
+            "operations": [
+                "remove_transient_system_files",
+                "ensure_default_gitignore",
+                "auto_commit_dirty_worktree",
+            ],
+        },
+    )
 
 
 def base_project_action_instruction(instruction: str) -> str:
@@ -179,11 +234,70 @@ def validate_project_action_plan(
         if action != "delete" and not isinstance(operation.get("content"), str):
             raise ValueError(f"文件操作必须包含完整内容：{raw_path}")
         seen.add(raw_path)
-    for command in plan.commands:
-        risk, reason = classify_command(command)
+    expected_mode = (
+        "project_integration" if action_type == "integration_test" else "project_maintenance"
+    )
+    if plan.validation.mode != expected_mode:
+        raise ValueError(
+            f"{action_type or '项目维护'} 的 validation.mode 必须是 {expected_mode}"
+        )
+    normalize_validation_commands(plan)
+    for item in plan.validation.commands:
+        risk, reason = classify_command(item.command)
         if risk == "forbidden":
             raise ValueError(reason)
     if db and project:
+        if action_type == "integration_test":
+            unresolved_ids = {
+                str(item.get("interface_id"))
+                for item in latest_interface_document(db, project).get(
+                    "deferred_interfaces",
+                    [],
+                )
+                if item.get("interface_id")
+            }
+            resolved_ids = {
+                str(item)
+                for item in plan.diagnosis.get("resolved_interfaces", [])
+            }
+            missing = sorted(unresolved_ids - resolved_ids)
+            if missing:
+                raise ValueError(
+                    "联调计划必须在 diagnosis.resolved_interfaces 中明确核对遗留接口："
+                    + "、".join(missing)
+                )
+        if plan.diagnosis.get("kind") == "unimplemented_dependency":
+            provider_scope_id = str(plan.diagnosis.get("provider_scope_id") or "")
+            interface_id = str(plan.diagnosis.get("interface_id") or "")
+            signature = str(plan.diagnosis.get("signature") or "")
+            if not provider_scope_id or not interface_id or not signature:
+                raise ValueError(
+                    "unimplemented_dependency 诊断必须提供 provider_scope_id、"
+                    "interface_id 和真实 signature"
+                )
+            provider_boundaries = [
+                boundary
+                for boundary, owner_scope_id in historical_boundary_owners(
+                    db,
+                    project.id,
+                )
+                if owner_scope_id == provider_scope_id
+            ]
+            forbidden = [
+                str(item.get("path") or "")
+                for item in plan.files
+                if not is_contract_path(str(item.get("path") or ""))
+                and any(
+                    str(item.get("path") or "") == boundary
+                    or str(item.get("path") or "").startswith(f"{boundary}/")
+                    for boundary in provider_boundaries
+                )
+            ]
+            if forbidden:
+                raise ValueError(
+                    "未实现依赖任务禁止修改提供方私有组件："
+                    + "、".join(forbidden)
+                )
         validate_capability_changes(
             db,
             project.id,
@@ -201,8 +315,23 @@ def with_mandatory_validation(
     plan: ProjectActionPlan,
     root: Path,
 ) -> ProjectActionPlan:
-    commands = list(dict.fromkeys([*plan.commands, *project_validation_commands(root)]))
-    return plan.model_copy(update={"commands": commands})
+    if plan.validation.mode != "project_integration":
+        return plan
+    existing = {item.command for item in plan.validation.commands}
+    commands = list(plan.validation.commands)
+    for command in project_validation_commands(root):
+        if command not in existing:
+            commands.append(
+                ValidationCommand(
+                    command=command,
+                    purpose="完整项目联调验证",
+                    paths=["."],
+                    interface_ids=[],
+                )
+            )
+    return plan.model_copy(
+        update={"validation": plan.validation.model_copy(update={"commands": commands})}
+    )
 
 
 def repair_strategy(bundle: dict[str, Any], repeated: bool) -> str:
@@ -236,7 +365,7 @@ async def correct_project_action_plan(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
         prompt=PROJECT_ACTION_PLAN_CORRECTION_PROMPT.format(
             task_context=task_context,
-            plan=json.dumps(plan.model_dump(), ensure_ascii=False)[:60_000],
+            plan=json.dumps(plan.model_dump(), ensure_ascii=False),
             validation_error=str(validation_error),
             language=ui_language_name(),
         ),
@@ -262,11 +391,18 @@ async def generate_project_action_plan(
 ) -> ProjectActionPlan:
     if action_type not in ACTION_CATALOG:
         raise ValueError("未知的项目功能类型")
+    if action_type == "git_workspace":
+        return git_workspace_maintenance_plan()
     if action_type == "custom" and not instruction.strip():
         raise ValueError("自定义项目任务必须填写具体要求")
     if action_type == "license_security" and not license_type and "许可证类型：" not in instruction:
         raise ValueError("生成许可证前必须选择许可证类型")
-    client = OpenAICompatibleClient(active_provider(db))
+    if action_type == "integration_test":
+        readiness = integration_readiness(db, project)
+        if not readiness["ready"]:
+            raise ValueError("项目尚未满足联调条件：" + "；".join(readiness["blockers"]))
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
     task_instruction = instruction.strip() or ACTION_CATALOG[action_type][1]
     capabilities = await select_capabilities(
         db,
@@ -280,6 +416,66 @@ async def generate_project_action_plan(
             ensure_ascii=False,
         ),
         client=client,
+    )
+    task_context = await TaskContextAssembler(
+        db,
+        project,
+        provider,
+        client=client,
+    ).assemble(
+        task=f"项目任务：{action_type}",
+        fixed_prompt_tokens=6000,
+        sections=[
+            ContextSection(
+                "design",
+                "项目设计树",
+                project_snapshot(db, project),
+                ["design-scopes"],
+                90,
+            ),
+            ContextSection(
+                "design",
+                "技术路线",
+                latest_technology(db, project.id),
+                ["technology-route"],
+                70,
+            ),
+            ContextSection(
+                "interface_document",
+                "机器接口清单",
+                latest_interface_document(db, project),
+                ["doc/ai-interface-contracts.json"],
+                100,
+            ),
+            ContextSection(
+                "interface_document",
+                "项目契约",
+                ensure_project_contract(db, project).snapshot,
+                ["project-contract"],
+                95,
+            ),
+            ContextSection(
+                "repository",
+                "相关仓库结构",
+                scan_repository(Path(project.path), max_files=500),
+                ["repository"],
+                85,
+            ),
+            ContextSection(
+                "design",
+                "共享能力",
+                capabilities,
+                ["shared-capabilities"],
+                60,
+            ),
+            ContextSection(
+                "design",
+                "已有项目文档",
+                existing_documents(project),
+                ["README.md", "doc/"],
+                40,
+            ),
+        ],
     )
     plan = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
@@ -296,18 +492,12 @@ async def generate_project_action_plan(
             ),
             action_type=action_type,
             instruction=task_instruction,
-            design=json.dumps(project_snapshot(db, project), ensure_ascii=False)[:60_000],
-            technology=json.dumps(latest_technology(db, project.id), ensure_ascii=False)[:20_000],
-            shared=json.dumps(capabilities, ensure_ascii=False)[:20_000],
-            contract=json.dumps(
-                ensure_project_contract(db, project).snapshot,
-                ensure_ascii=False,
-            )[:30_000],
-            repository=json.dumps(
-                scan_repository(Path(project.path), max_files=500),
-                ensure_ascii=False,
-            )[:60_000],
-            documents=json.dumps(existing_documents(project), ensure_ascii=False)[:60_000],
+            design=task_context,
+            technology="已包含在项目设计树上下文中。",
+            shared="已包含在项目设计树上下文中。",
+            contract="已包含在项目设计树上下文中。",
+            repository="已包含在项目设计树上下文中。",
+            documents="已包含在项目设计树上下文中。",
             license_type=license_type or "未选择",
             language=ui_language_name(),
         ),
@@ -458,6 +648,54 @@ def earlier_implementation_is_active(db: Session, run: ProjectActionRun) -> bool
     )
 
 
+def current_git_branch(root: Path) -> str | None:
+    branch = run_git(root, "branch", "--show-current", check=False).stdout.strip()
+    return branch or None
+
+
+def execute_git_workspace_maintenance(
+    project: Project,
+    instruction: str = "",
+) -> dict[str, Any]:
+    root = Path(project.path).expanduser().resolve()
+    if not root.exists():
+        raise ValueError("项目目录不存在，无法清理 Git 工作区")
+    if not (root / ".git").exists():
+        run_git(root, "init")
+    configure_git_identity(root)
+    if not git_head_exists(root) and not current_git_branch(root):
+        run_git(root, "symbolic-ref", "HEAD", f"refs/heads/autodemand/{project.slug}")
+
+    before = git_status(root)
+    removed_files = remove_transient_system_files(root)
+    gitignore_updated = ensure_default_gitignore(root)
+    run_git(root, "add", "--all")
+    staged = run_git(root, "diff", "--cached", "--quiet", check=False)
+    committed = staged.returncode != 0
+    commit_message = "chore: clean git workspace"
+    if instruction.strip():
+        commit_message = f"{commit_message}\n\n{instruction.strip()[:1000]}"
+    if committed:
+        run_git(root, "commit", "-m", commit_message)
+    elif not git_head_exists(root):
+        run_git(root, "commit", "--allow-empty", "-m", "chore: initialize git workspace")
+        committed = True
+
+    after = git_status(root)
+    if after["dirty"]:
+        raise RuntimeError("Git 工作区清理后仍不干净：\n" + str(after.get("changes") or ""))
+    sha = run_git(root, "rev-parse", "HEAD", check=False).stdout.strip()
+    return {
+        "commit_sha": sha or None,
+        "branch": after.get("branch") or current_git_branch(root),
+        "committed": committed,
+        "removed_files": removed_files,
+        "gitignore_updated": gitignore_updated,
+        "before": before,
+        "after": after,
+    }
+
+
 def resume_queued_project_actions() -> None:
     with SessionLocal() as db:
         recoverable = list(
@@ -530,6 +768,76 @@ def pending_approval(
     )
 
 
+async def assemble_project_action_recovery_context(
+    db: Session,
+    project: Project,
+    provider: Any,
+    client: OpenAICompatibleClient,
+    *,
+    task: str,
+    run: ProjectActionRun,
+    repository_root: Path,
+    failure: dict[str, Any],
+    evidence: dict[str, Any] | None = None,
+) -> str:
+    return await TaskContextAssembler(
+        db,
+        project,
+        provider,
+        client=client,
+    ).assemble(
+        task=task,
+        fixed_prompt_tokens=6000,
+        sections=[
+            ContextSection(
+                "repository",
+                "相关仓库结构",
+                scan_repository(repository_root, max_files=700),
+                [str(repository_root)],
+                90,
+            ),
+            ContextSection(
+                "interface_document",
+                "机器接口清单",
+                latest_interface_document(db, project),
+                ["doc/ai-interface-contracts.json"],
+                100,
+            ),
+            ContextSection(
+                "code",
+                "当前项目任务计划",
+                run.plan,
+                [f"project-action:{run.id}"],
+                100,
+            ),
+            ContextSection(
+                "test_output",
+                "当前失败",
+                failure,
+                [f"project-action:{run.id}:failure"],
+                100,
+            ),
+            ContextSection(
+                "repair_history",
+                "项目修复状态",
+                {
+                    "repair_state": run.repair_state,
+                    "repair_attempts": run.repair_attempts,
+                },
+                [f"project-action:{run.id}:repairs"],
+                75,
+            ),
+            ContextSection(
+                "code",
+                "结构化诊断证据",
+                evidence or {},
+                [f"project-action:{run.id}:evidence"],
+                95,
+            ),
+        ],
+    )
+
+
 async def repair_project_action_plan(
     db: Session,
     project: Project,
@@ -541,17 +849,27 @@ async def repair_project_action_plan(
     strategy: str,
     forbidden_fingerprints: list[str],
 ) -> ProjectActionPlan:
-    client = OpenAICompatibleClient(active_provider(db))
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
+    context = await assemble_project_action_recovery_context(
+        db,
+        project,
+        provider,
+        client,
+        task="修复项目任务失败",
+        run=run,
+        repository_root=worktree,
+        failure=failure,
+        evidence=evidence,
+    )
     repaired = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
         prompt=PROJECT_ACTION_REPAIR_PROMPT.format(
-            plan=json.dumps(plan.model_dump(), ensure_ascii=False)[:60_000],
-            repository=json.dumps(scan_repository(worktree, max_files=500), ensure_ascii=False)[
-                :60_000
-            ],
-            failure=json.dumps(failure, ensure_ascii=False)[:20_000],
+            plan=context,
+            repository="已包含在任务上下文中。",
+            failure="已包含在任务上下文中。",
             repair_round=run.repair_attempts + 1,
-            evidence=json.dumps(evidence, ensure_ascii=False)[:80_000],
+            evidence="已包含在任务上下文中。",
             strategy=strategy,
             forbidden_fingerprints=json.dumps(forbidden_fingerprints),
             language=ui_language_name(),
@@ -581,7 +899,7 @@ async def repair_project_action_plan(
                     "failure": failure,
                 },
                 ensure_ascii=False,
-            )[:25_000],
+            ),
             db=db,
             project=project,
             action_type=run.action_type,
@@ -598,19 +916,27 @@ async def generate_project_action_solution_options(
     run: ProjectActionRun,
     failure: dict[str, Any],
 ) -> ImplementationSolutionOptions:
-    contract = ensure_project_contract(db, project)
-    return await OpenAICompatibleClient(active_provider(db)).complete_json(
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
+    context = await assemble_project_action_recovery_context(
+        db,
+        project,
+        provider,
+        client,
+        task="生成项目任务失败后续方案",
+        run=run,
+        repository_root=Path(project.path),
+        failure=failure,
+    )
+    return await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
         prompt=PROJECT_ACTION_SOLUTION_OPTIONS_PROMPT.format(
             action_type=run.action_type,
             instruction=run.instruction,
-            plan=json.dumps(run.plan, ensure_ascii=False)[:60_000],
-            failure=json.dumps(failure, ensure_ascii=False)[:25_000],
-            repository=json.dumps(
-                scan_repository(Path(project.path), max_files=700),
-                ensure_ascii=False,
-            )[:50_000],
-            contract=json.dumps(contract.snapshot, ensure_ascii=False)[:30_000],
+            plan=context,
+            failure="已包含在任务上下文中。",
+            repository="已包含在任务上下文中。",
+            contract="已包含在任务上下文的机器接口清单中。",
             language=ui_language_name(),
         ),
         schema=ImplementationSolutionOptions,
@@ -686,6 +1012,38 @@ async def _execute_project_action_locked(run_id: str) -> None:
         await publish_project_action(job, project.id)
         try:
             plan = ProjectActionPlan.model_validate(run.plan)
+            if run.action_type == "git_workspace":
+                run.stage = "cleaning"
+                job.progress = 35
+                job.message = "正在清理 Git 工作区并提交未提交更改"
+                db.commit()
+                await publish_project_action(job, project.id)
+                result = execute_git_workspace_maintenance(project, run.instruction)
+                run.status = JobStatus.completed
+                run.stage = "completed"
+                run.commit_sha = str(result.get("commit_sha") or "")
+                run.branch = str(result.get("branch") or "")
+                run.impact_analysis = plan.impact_analysis
+                run.last_failure = None
+                run.solution_options = []
+                run.selected_solution = None
+                ensure_project_contract(db, project)
+                job.status = JobStatus.completed
+                job.progress = 100
+                job.message = "Git 工作区已清理"
+                job.result = {
+                    "project_action_id": run.id,
+                    "commit_sha": run.commit_sha,
+                    "branch": run.branch,
+                    "committed": bool(result.get("committed")),
+                    "removed_files": result.get("removed_files") or [],
+                    "gitignore_updated": bool(result.get("gitignore_updated")),
+                    "before": result.get("before") or {},
+                    "after": result.get("after") or {},
+                }
+                db.commit()
+                await publish_project_action(job, project.id)
+                return
             current_fingerprint = source_fingerprint(project)
             if run.source_fingerprint and run.source_fingerprint != current_fingerprint:
                 job.message = "仓库已变化，正在基于当前 HEAD 重新生成项目计划"
@@ -724,6 +1082,12 @@ async def _execute_project_action_locked(run_id: str) -> None:
                         continue
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(str(operation.get("content") or ""))
+                rebuild_interface_document(
+                    db,
+                    project,
+                    root=worktree,
+                    persist_revision=False,
+                )
                 failure: dict[str, Any] | None = None
                 execution_plan = with_mandatory_validation(plan, worktree)
                 try:
@@ -742,12 +1106,27 @@ async def _execute_project_action_locked(run_id: str) -> None:
                         "exception_type": "PlanEvidenceViolation",
                         "message": "项目修复计划未通过证据与契约校验",
                         "command_index": 0,
-                        "command_count": len(execution_plan.commands),
+                        "command_count": len(execution_plan.validation.commands),
                     }
-                contract_problems = [
-                    *validate_contract_snapshot(worktree, build_contract_snapshot(worktree)),
-                    *validate_local_references(worktree),
-                ]
+                changed_paths = {
+                    str(item.get("path") or "")
+                    for item in execution_plan.files
+                    if item.get("path")
+                }
+                contract_problems = (
+                    [
+                        *validate_contract_snapshot(
+                            worktree,
+                            build_contract_snapshot(worktree),
+                        ),
+                        *validate_local_references(worktree),
+                    ]
+                    if execution_plan.validation.mode == "project_integration"
+                    else [
+                        *validate_scoped_contract_files(worktree, changed_paths),
+                        *validate_local_references(worktree, changed_paths),
+                    ]
+                )
                 if contract_problems and not failure:
                     failure = {
                         "exit_code": 126,
@@ -760,11 +1139,12 @@ async def _execute_project_action_locked(run_id: str) -> None:
                 job.message = "正在验证项目级变更"
                 db.commit()
                 await publish_project_action(job, project.id)
-                command_count = len(execution_plan.commands)
-                for command_index, command in enumerate(
-                    execution_plan.commands if not failure else [],
+                command_count = len(execution_plan.validation.commands)
+                for command_index, validation_command in enumerate(
+                    execution_plan.validation.commands if not failure else [],
                     start=1,
                 ):
+                    command = validation_command.command
                     job.message = (
                         f"正在执行项目命令 {command_index}/{command_count}：{command[:160]}"
                     )
@@ -840,7 +1220,9 @@ async def _execute_project_action_locked(run_id: str) -> None:
                         latest_round.status = "validated"
                         latest_round.validation_result = {
                             "success": True,
-                            "commands": execution_plan.commands,
+                            "commands": [
+                                item.command for item in execution_plan.validation.commands
+                            ],
                         }
                     break
                 run.last_failure = failure
@@ -1034,7 +1416,35 @@ async def _execute_project_action_locked(run_id: str) -> None:
             job.message = "正在集成项目级变更"
             db.commit()
             previous_sha = run_git(Path(project.path), "rev-parse", "HEAD").stdout.strip()
-            sha, branch = transaction.commit_and_integrate(f"chore: {plan.title[:60]}")
+            record_project_action_deferred_interface(
+                db,
+                project,
+                run,
+                plan.diagnosis,
+            )
+            if run.action_type == "integration_test":
+                resolve_interfaces_after_integration(
+                    db,
+                    project,
+                    [
+                        str(item)
+                        for item in plan.diagnosis.get("resolved_interfaces", [])
+                    ],
+                )
+            rebuild_interface_document(
+                db,
+                project,
+                root=worktree,
+                persist_revision=False,
+            )
+            db.flush()
+            try:
+                sha, branch = transaction.commit_and_integrate(
+                    f"chore: {plan.title[:60]}"
+                )
+            except Exception:
+                db.rollback()
+                raise
             try:
                 revisions = apply_capability_changes(
                     db,
@@ -1102,6 +1512,7 @@ async def _execute_project_action_locked(run_id: str) -> None:
             run.solution_options = []
             run.selected_solution = None
             ensure_project_contract(db, project)
+            rebuild_interface_document(db, project)
             job.status = JobStatus.completed
             job.progress = 100
             job.message = f"项目功能已完成：{plan.title}"

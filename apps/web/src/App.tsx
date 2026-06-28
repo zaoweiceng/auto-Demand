@@ -168,6 +168,9 @@ export default function App() {
   const implementationTasks = workbenchQuery.data ?? [];
   const expansionTasks = expansionsQuery.data ?? [];
   const projectActionTasks = projectActionsQuery.data ?? [];
+  const implementationPreviewJobs = jobs.filter(
+    (job) => job.kind === "implementation_preview",
+  );
   const actionRequests = useMemo(
     () => actionRequestsQuery.data ?? [],
     [actionRequestsQuery.data],
@@ -183,10 +186,14 @@ export default function App() {
     [actionRequests, jobs],
   );
   const queueCount =
-    implementationTasks.length + expansionTasks.length + projectActionTasks.length;
+    implementationTasks.length +
+    expansionTasks.length +
+    projectActionTasks.length +
+    implementationPreviewJobs.length;
   const bottomOpen = Boolean(activeBottomTab);
   const invalidateExecutionState = () => {
     void queryClient.invalidateQueries({ queryKey: ["jobs", selectedProjectId] });
+    void queryClient.invalidateQueries({ queryKey: ["implementationBatch"] });
     void queryClient.invalidateQueries({
       queryKey: ["implementationWorkbench", selectedProjectId],
     });
@@ -201,6 +208,18 @@ export default function App() {
     });
     void queryClient.invalidateQueries({ queryKey: ["scopes", selectedProjectId] });
   };
+  const retryPreviewJobMutation = useMutation({
+    mutationFn: (batchId: string) => api.retryImplementationBatchPreview(batchId),
+    onSuccess: () => {
+      setActiveBottomTab("queue");
+      invalidateExecutionState();
+      message.success("递归实现计划已重新加入生成队列");
+    },
+    onError: (error) => {
+      invalidateExecutionState();
+      message.error(`重试失败：${error.message}`);
+    },
+  });
   const approveCommandMutation = useMutation({
     mutationFn: (approvalId: string) =>
       api.approveImplementationCommand(approvalId),
@@ -702,6 +721,7 @@ export default function App() {
       <InspectorPanel
         project={project}
         scope={scope}
+        scopes={scopes}
         repositoryAnalysis={repositoryAnalysisQuery.data ?? undefined}
         hasProvider={Boolean(provider?.has_api_key)}
         onImplementationStarted={() => {
@@ -925,6 +945,11 @@ export default function App() {
                     ? cancelQueueMutation.variables
                     : undefined
                 }
+                retryingPreviewBatchId={
+                  retryPreviewJobMutation.isPending
+                    ? retryPreviewJobMutation.variables
+                    : undefined
+                }
                 onUpdate={(task, patch) =>
                   updateQueueMutation.mutate({ runId: task.run.id, patch })
                 }
@@ -933,6 +958,12 @@ export default function App() {
                 onCancel={(task) =>
                   task.run.job_id && cancelQueueMutation.mutate(task.run.job_id)
                 }
+                onRetryPreview={(job) => {
+                  const result = job.result as { batch_id?: string } | null;
+                  if (result?.batch_id) {
+                    retryPreviewJobMutation.mutate(result.batch_id);
+                  }
+                }}
               />
             )}
             {activeBottomTab === "tasks" && <TaskLog jobs={jobs} open />}

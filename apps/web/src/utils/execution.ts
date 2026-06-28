@@ -61,7 +61,7 @@ export function implementationActivityDetail(
   const command =
     typeof failure?.failed_command === "string"
       ? failure.failed_command
-      : task.run.plan.commands[0];
+      : task.run.plan.validation?.commands[0]?.command;
   return [
     task.job?.message,
     implementationTaskDetail(task),

@@ -3,6 +3,7 @@ import json
 import re
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import select
@@ -12,6 +13,7 @@ from app.locale import ui_language_name
 from app.models import (
     DesignNode,
     DesignScope,
+    Project,
     ProjectActionRun,
     SharedCapability,
     SharedCapabilityRevision,
@@ -551,15 +553,18 @@ def capability_details(
     db: Session,
     project_id: str,
     stable_keys: list[str],
+    *,
+    limit: int | None = 20,
 ) -> list[dict[str, Any]]:
-    unique = list(dict.fromkeys(stable_keys))[:20]
+    unique = list(dict.fromkeys(stable_keys))
+    if limit is not None:
+        unique = unique[:limit]
     if not unique:
         return []
     rows = db.scalars(
         select(SharedCapability).where(
             SharedCapability.project_id == project_id,
             SharedCapability.stable_key.in_(unique),
-            SharedCapability.status == "ready",
         )
     ).all()
     by_key = {item.stable_key: item for item in rows}
@@ -570,6 +575,7 @@ def capability_details(
             "name": item.name,
             "summary": item.summary,
             "provider": item.provider,
+            "status": item.status,
             "implementation_status": item.implementation_status,
             "instructions": dict(item.instructions or {}),
         }
@@ -589,16 +595,45 @@ async def select_capabilities(
     selectable = [item for item in catalog if item["status"] == "ready"]
     if not selectable:
         return []
+    project = db.get(Project, project_id)
+    if not project:
+        raise ValueError("未找到共享能力所属项目")
     model = client
     if model is None:
         from app.services.design import active_provider
 
-        model = OpenAICompatibleClient(active_provider(db))
+        provider = active_provider(db)
+        model = OpenAICompatibleClient(provider)
+    else:
+        provider = SimpleNamespace(
+            context_window_tokens=getattr(model, "context_window_tokens", 128000),
+            output_reserve_tokens=getattr(model, "output_reserve_tokens", 8000),
+        )
+    from app.services.context import ContextSection, TaskContextAssembler
+
+    catalog_context = await TaskContextAssembler(
+        db,
+        project,
+        provider,
+        client=model,
+    ).assemble(
+        task="选择当前任务需要的共享能力",
+        fixed_prompt_tokens=2000,
+        sections=[
+            ContextSection(
+                "interface_document",
+                "可用共享能力目录",
+                selectable,
+                ["shared-capabilities"],
+                100,
+            )
+        ],
+    )
     selection = await model.complete_json(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
         prompt=CAPABILITY_SELECTION_PROMPT.format(
             task=task,
-            catalog=json.dumps(selectable, ensure_ascii=False)[:30_000],
+            catalog=catalog_context,
             language=ui_language_name(),
         ),
         schema=CapabilitySelection,

@@ -13,6 +13,7 @@ from app.models import (
     ActionRequest,
     ChangeSetPlanRevision,
     CommandRun,
+    DesignExpansionRun,
     DesignScope,
     DesignStatus,
     ImplementationBatch,
@@ -48,12 +49,14 @@ from app.services.action_requests import (
 )
 from app.services.change_sets import ensure_baseline_change_set
 from app.services.implementation import (
+    TaskBoundaryViolation,
     analyze_implementation_impact,
     assess_command_risks,
     auto_review_pending_commands,
     command_hash,
     create_repair_round,
     execute_implementation,
+    fallback_boundary_solution_options,
     generate_directed_repair_plan,
     generate_implementation_plan,
     generate_revised_command,
@@ -314,6 +317,561 @@ def save_change_set_plan_revision(
     return serialized
 
 
+def cleanup_draft_implementation_batch(db: Session, batch: ImplementationBatch) -> None:
+    db.rollback()
+    persisted_batch = db.get(ImplementationBatch, batch.id)
+    if not persisted_batch:
+        return
+    runs = list(
+        db.scalars(
+            select(ImplementationRun).where(ImplementationRun.batch_id == persisted_batch.id)
+        ).all()
+    )
+    for run in runs:
+        db.delete(run)
+    db.delete(persisted_batch)
+    db.commit()
+
+
+def clear_batch_preview_runs(db: Session, batch: ImplementationBatch) -> None:
+    dependencies = list(
+        db.scalars(
+            select(ImplementationDependency).where(ImplementationDependency.batch_id == batch.id)
+        ).all()
+    )
+    for dependency in dependencies:
+        db.delete(dependency)
+    runs = list(
+        db.scalars(select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)).all()
+    )
+    for run in runs:
+        db.delete(run)
+
+
+def queue_batch_runs(
+    db: Session,
+    batch: ImplementationBatch,
+    runs: list[ImplementationRun],
+) -> int:
+    queued = 0
+    for run in runs:
+        if run.job_id:
+            continue
+        job = Job(
+            project_id=run.project_id,
+            kind="implementation",
+            status=JobStatus.queued,
+            progress=0,
+            message="递归实现任务已排队，等待子级依赖完成",
+            result={
+                "run_id": run.id,
+                "scope_id": run.scope_id,
+                "batch_id": batch.id,
+            },
+        )
+        db.add(job)
+        db.flush()
+        run.job_id = job.id
+        reset_run_for_queue(run, job, "递归实现任务已排队")
+        queued += 1
+    return queued
+
+
+def collect_batch_dependency_closure(
+    db: Session,
+    batch: ImplementationBatch,
+    root_run: ImplementationRun,
+) -> list[ImplementationRun]:
+    runs = {
+        run.id: run
+        for run in db.scalars(
+            select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)
+        ).all()
+    }
+    dependencies: dict[str, set[str]] = {}
+    for dependency in db.scalars(
+        select(ImplementationDependency).where(ImplementationDependency.batch_id == batch.id)
+    ).all():
+        dependencies.setdefault(dependency.implementation_id, set()).add(dependency.depends_on_id)
+    selected: list[ImplementationRun] = []
+    visited: set[str] = set()
+    pending = [root_run.id]
+    while pending:
+        run_id = pending.pop()
+        if run_id in visited:
+            continue
+        visited.add(run_id)
+        run = runs.get(run_id)
+        if not run:
+            continue
+        selected.append(run)
+        pending.extend(dependencies.get(run_id, set()))
+    return selected
+
+
+def all_batch_runs_submitted(db: Session, batch: ImplementationBatch) -> bool:
+    runs = list(
+        db.scalars(select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)).all()
+    )
+    return bool(runs) and all(run.job_id or run.status == JobStatus.completed for run in runs)
+
+
+def unresolved_boundary_runs(runs: list[ImplementationRun]) -> list[ImplementationRun]:
+    return [
+        run
+        for run in runs
+        if run.stage in {"waiting_solution", "solution_planning", "waiting_project_action"}
+    ]
+
+
+def batch_coordination_conflicts(batch: ImplementationBatch) -> list[str]:
+    impact_analysis = batch.impact_analysis if isinstance(batch.impact_analysis, dict) else {}
+    conflicts = impact_analysis.get("coordination_conflicts") or []
+    return [str(item) for item in conflicts if str(item)]
+
+
+def add_batch_dependency(
+    db: Session,
+    batch: ImplementationBatch,
+    implementation_id: str,
+    depends_on_id: str,
+    existing_dependencies: set[tuple[str, str]],
+) -> None:
+    if implementation_id == depends_on_id:
+        return
+    pair = (implementation_id, depends_on_id)
+    if pair in existing_dependencies:
+        return
+    db.add(
+        ImplementationDependency(
+            batch_id=batch.id,
+            implementation_id=implementation_id,
+            depends_on_id=depends_on_id,
+        )
+    )
+    existing_dependencies.add(pair)
+
+
+def run_scope_names(db: Session, runs: list[ImplementationRun]) -> list[str]:
+    names: list[str] = []
+    for run in runs:
+        scope = db.get(DesignScope, run.scope_id)
+        names.append(scope.name if scope else run.summary)
+    return names
+
+
+def boundary_placeholder_plan(scope: DesignScope, failure: dict[str, object]) -> dict[str, object]:
+    return ImplementationPlan(
+        title=f"{scope.name} 边界处理",
+        summary=str(failure.get("message") or "当前计划需要先处理任务边界"),
+        files=[],
+        validation={
+            "mode": "component",
+            "commands": [],
+            "test_paths": [],
+            "owned_paths": [],
+            "interface_ids": [],
+        },
+        owned_paths=[],
+    ).model_dump()
+
+
+def create_boundary_preview_run(
+    db: Session,
+    project: Project,
+    scope: DesignScope,
+    batch: ImplementationBatch,
+    failure: dict[str, object],
+) -> ImplementationRun:
+    solutions = fallback_boundary_solution_options(failure)
+    plan = boundary_placeholder_plan(scope, failure)
+    run = ImplementationRun(
+        project_id=project.id,
+        scope_id=scope.id,
+        batch_id=batch.id,
+        status=JobStatus.interrupted,
+        stage="waiting_solution",
+        design_revision=scope.revision,
+        plan_type="full" if scope.implemented_revision is None else "incremental",
+        plan=plan,
+        summary=f"{scope.name} 需要处理任务边界",
+        last_failure=failure,
+        solution_options=solutions.model_dump()["options"],
+        contract_fingerprint=batch.contract_fingerprint,
+        plan_fingerprint=plan_fingerprint(plan),
+    )
+    db.add(run)
+    db.flush()
+    return run
+
+
+def ensure_scope_ready_for_implementation_preview(
+    db: Session,
+    root: DesignScope,
+) -> tuple[Project, list[DesignScope]]:
+    project = db.get(Project, root.project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    scopes = collect_scope_subtree(db, root)
+    expansion_scope_ids = {root.id}
+    parent_id = root.parent_scope_id
+    while parent_id:
+        expansion_scope_ids.add(parent_id)
+        parent = db.get(DesignScope, parent_id)
+        parent_id = parent.parent_scope_id if parent else None
+    expansion_scope_ids.update(scope.id for scope in scopes)
+    latest_expansion = db.scalar(
+        select(DesignExpansionRun)
+        .where(DesignExpansionRun.root_scope_id.in_(expansion_scope_ids))
+        .order_by(DesignExpansionRun.created_at.desc())
+    )
+    if latest_expansion and latest_expansion.status != JobStatus.completed:
+        raise HTTPException(
+            409,
+            "当前设计仍在递归细化或存在未完成分支，细化完成后才能预览实现",
+        )
+    invalid = [
+        scope.name
+        for scope in scopes
+        if scope.status not in {DesignStatus.approved, DesignStatus.implemented}
+    ]
+    if invalid:
+        raise HTTPException(409, f"以下设计尚未确认：{'、'.join(invalid)}")
+    return project, scopes
+
+
+def batch_design_snapshot(scopes: list[DesignScope]) -> dict[str, object]:
+    return {
+        "scopes": [
+            {
+                "scope_id": scope.id,
+                "parent_scope_id": scope.parent_scope_id,
+                "name": scope.name,
+                "revision": scope.revision,
+            }
+            for scope in scopes
+        ]
+    }
+
+
+async def publish_job_update(job: Job) -> None:
+    await event_bus.publish({"type": "job.updated", "job": JobRead.model_validate(job).model_dump(mode="json")})
+
+
+def preview_job_batch_id(job: Job) -> str | None:
+    result = job.result if isinstance(job.result, dict) else {}
+    return result.get("batch_id")
+
+
+def active_preview_job_for_batch(db: Session, batch: ImplementationBatch) -> Job | None:
+    jobs = list(
+        db.scalars(
+            select(Job)
+            .where(
+                Job.project_id == batch.project_id,
+                Job.kind == "implementation_preview",
+                Job.status.in_([JobStatus.queued, JobStatus.running]),
+            )
+            .order_by(Job.created_at.desc())
+        ).all()
+    )
+    return next((job for job in jobs if preview_job_batch_id(job) == batch.id), None)
+
+
+def create_preview_job(db: Session, batch: ImplementationBatch, *, retry: bool = False) -> Job:
+    job = Job(
+        project_id=batch.project_id,
+        kind="implementation_preview",
+        status=JobStatus.running,
+        progress=1,
+        message="递归实现计划重新生成已排队" if retry else "递归实现计划生成已排队",
+        result={
+            "batch_id": batch.id,
+            "scope_id": batch.root_scope_id,
+            **({"retry": True} if retry else {}),
+        },
+    )
+    db.add(job)
+    return job
+
+
+async def build_implementation_batch_preview(
+    batch_id: str,
+    instruction: str,
+    job_id: str | None = None,
+) -> None:
+    with SessionLocal() as db:
+        batch = db.get(ImplementationBatch, batch_id)
+        if not batch:
+            return
+        job = db.get(Job, job_id) if job_id else None
+        root = db.get(DesignScope, batch.root_scope_id)
+        if not root:
+            if job:
+                job.status = JobStatus.failed
+                job.error = "未找到设计层级"
+            batch.status = "failed"
+            batch.impact_analysis = {"summary": "未找到设计层级", "affected": []}
+            db.commit()
+            if job:
+                await publish_job_update(job)
+            return
+        try:
+            project, scopes = ensure_scope_ready_for_implementation_preview(db, root)
+            if job:
+                job.status = JobStatus.running
+                job.progress = 10
+                job.message = "正在分析设计子树与实现影响范围"
+                db.commit()
+                await publish_job_update(job)
+            analysis = await analyze_implementation_impact(db, project, scopes)
+            contract = ensure_project_contract(db, project)
+            ensure_baseline_change_set(db, project)
+            affected_ids = {item.scope_id for item in analysis.affected}
+            for scope in scopes:
+                if (
+                    scope.id not in affected_ids
+                    and scope.implemented_revision is not None
+                    and scope.revision == scope.implemented_revision
+                ):
+                    scope.implementation_status = "up_to_date"
+            batch.design_snapshot = batch_design_snapshot(scopes)
+            batch.impact_analysis = analysis.model_dump()
+            batch.contract_fingerprint = contract.fingerprint
+            db.commit()
+            if job:
+                job.progress = 25
+                job.message = "正在为受影响层级生成实现计划"
+                db.commit()
+                await publish_job_update(job)
+
+            runs_by_scope: dict[str, ImplementationRun] = {}
+            boundary_failures: list[dict[str, object]] = []
+            reasons = {item.scope_id: item.reason for item in analysis.affected}
+            for scope in sorted(scopes, key=lambda item: item.depth, reverse=True):
+                if scope.id not in affected_ids:
+                    continue
+                try:
+                    run = await preview_implementation(
+                        db,
+                        project,
+                        scope,
+                        "\n".join(
+                            part
+                            for part in [
+                                instruction.strip(),
+                                f"影响分析：{reasons.get(scope.id, '')}",
+                            ]
+                            if part
+                        ),
+                        batch_id=batch.id,
+                        force_new=True,
+                    )
+                except TaskBoundaryViolation as exc:
+                    failure = {
+                        **exc.failure,
+                        "scope_id": scope.id,
+                        "scope_name": scope.name,
+                    }
+                    run = create_boundary_preview_run(db, project, scope, batch, failure)
+                    boundary_failures.append(failure)
+                runs_by_scope[scope.id] = run
+            if job:
+                job.progress = 70
+                job.message = "正在校验实现计划边界与依赖顺序"
+                db.commit()
+                await publish_job_update(job)
+            for scope_id_value, run in runs_by_scope.items():
+                for child in scopes:
+                    if child.parent_scope_id == scope_id_value and child.id in runs_by_scope:
+                        db.add(
+                            ImplementationDependency(
+                                batch_id=batch.id,
+                                implementation_id=run.id,
+                                depends_on_id=runs_by_scope[child.id].id,
+                            )
+                        )
+            file_owners: dict[str, str] = {}
+            file_writers: dict[str, list[str]] = {}
+            collisions: list[str] = []
+            providers: dict[str, str] = {}
+            plans: dict[str, ImplementationPlan] = {}
+            for scope_id_value, run in runs_by_scope.items():
+                plan = ImplementationPlan.model_validate(run.plan)
+                plans[scope_id_value] = plan
+                for item in plan.files:
+                    path = str(item.get("path") or "")
+                    if not path:
+                        continue
+                    file_writers.setdefault(path, []).append(scope_id_value)
+                    previous = file_owners.get(path)
+                    if previous and previous != scope_id_value:
+                        continue
+                    file_owners[path] = scope_id_value
+                for provided in plan.provides:
+                    interface_id = provided.interface_id
+                    if interface_id in providers and providers[interface_id] != scope_id_value:
+                        collisions.append(f"公共契约 {interface_id}")
+                    providers[interface_id] = scope_id_value
+            coordination_conflicts = sorted(set(collisions))
+            existing_dependencies = {
+                (item.implementation_id, item.depends_on_id)
+                for item in db.scalars(
+                    select(ImplementationDependency).where(
+                        ImplementationDependency.batch_id == batch.id
+                    )
+                ).all()
+            }
+
+            def dependency_reaches(start: str, target: str) -> bool:
+                edges: dict[str, set[str]] = {}
+                for implementation_id, depends_on_id in existing_dependencies:
+                    edges.setdefault(implementation_id, set()).add(depends_on_id)
+                pending = [start]
+                visited: set[str] = set()
+                while pending:
+                    current = pending.pop()
+                    if current == target:
+                        return True
+                    if current in visited:
+                        continue
+                    visited.add(current)
+                    pending.extend(edges.get(current, set()))
+                return False
+
+            scope_order = {
+                scope.id: index
+                for index, scope in enumerate(
+                    sorted(scopes, key=lambda item: (-item.depth, item.created_at))
+                )
+            }
+            serialized_paths: list[str] = []
+            for path, writer_scope_ids in file_writers.items():
+                ordered_scope_ids = sorted(
+                    dict.fromkeys(writer_scope_ids),
+                    key=lambda scope_id_value: scope_order.get(scope_id_value, 0),
+                )
+                if len(ordered_scope_ids) <= 1:
+                    continue
+                serialized_paths.append(path)
+                for previous_scope_id, next_scope_id in zip(
+                    ordered_scope_ids,
+                    ordered_scope_ids[1:],
+                    strict=False,
+                ):
+                    previous_run_id = runs_by_scope[previous_scope_id].id
+                    next_run_id = runs_by_scope[next_scope_id].id
+                    if dependency_reaches(next_run_id, previous_run_id):
+                        continue
+                    if dependency_reaches(previous_run_id, next_run_id):
+                        add_batch_dependency(
+                            db,
+                            batch,
+                            previous_run_id,
+                            next_run_id,
+                            existing_dependencies,
+                        )
+                    else:
+                        add_batch_dependency(
+                            db,
+                            batch,
+                            next_run_id,
+                            previous_run_id,
+                            existing_dependencies,
+                        )
+
+            dependency_conflicts: list[str] = []
+            for consumer_scope_id, plan in plans.items():
+                consumer = runs_by_scope[consumer_scope_id]
+                for required in plan.requires:
+                    provider_scope_id = required.owner_scope_id or providers.get(required.interface_id)
+                    if not provider_scope_id or provider_scope_id == consumer_scope_id:
+                        continue
+                    provider = runs_by_scope.get(provider_scope_id)
+                    if not provider:
+                        continue
+                    pair = (consumer.id, provider.id)
+                    if pair not in existing_dependencies:
+                        if dependency_reaches(provider.id, consumer.id):
+                            dependency_conflicts.append(required.interface_id)
+                            continue
+                        add_batch_dependency(
+                            db,
+                            batch,
+                            consumer.id,
+                            provider.id,
+                            existing_dependencies,
+                        )
+            if dependency_conflicts:
+                coordination_conflicts.extend(
+                    f"公共契约依赖循环 {item}" for item in sorted(set(dependency_conflicts))
+                )
+            if boundary_failures or coordination_conflicts or serialized_paths:
+                impact_analysis = dict(batch.impact_analysis or {})
+                summary_parts = [impact_analysis.get("summary") or "递归实现计划已生成"]
+                if boundary_failures:
+                    summary_parts.append(f"{len(boundary_failures)} 个层级需要先处理任务边界")
+                    impact_analysis["boundary_failures"] = boundary_failures
+                if coordination_conflicts:
+                    summary_parts.append(
+                        f"{len(coordination_conflicts)} 项公共契约或依赖顺序冲突需在实施前协调"
+                    )
+                    impact_analysis["coordination_conflicts"] = coordination_conflicts
+                if serialized_paths:
+                    summary_parts.append(
+                        f"{len(serialized_paths)} 个共享文件写入已自动串行化执行"
+                    )
+                    impact_analysis["serialized_write_paths"] = serialized_paths
+                impact_analysis["summary"] = "；".join(summary_parts) + "。"
+                batch.impact_analysis = impact_analysis
+            batch.status = "draft" if runs_by_scope else "completed"
+            db.commit()
+            save_change_set_plan_revision(db, batch, instruction)
+            if job:
+                job.status = JobStatus.completed
+                job.progress = 100
+                job.message = (
+                    (
+                        f"递归实现计划已生成，共 {len(runs_by_scope)} 个层级任务，"
+                        f"{len(boundary_failures)} 个需先处理边界方案，"
+                        f"{len(coordination_conflicts)} 项公共契约冲突需实施前协调"
+                    )
+                    if boundary_failures or coordination_conflicts
+                    else f"递归实现计划已生成，共 {len(runs_by_scope)} 个层级任务"
+                    if runs_by_scope
+                    else "当前设计子树无需新增实现任务"
+                )
+                job.result = {
+                    "batch_id": batch.id,
+                    "scope_id": batch.root_scope_id,
+                    "tasks": len(runs_by_scope),
+                }
+                db.commit()
+                await publish_job_update(job)
+            await publish_workbench_update(batch.project_id)
+        except Exception as exc:
+            db.rollback()
+            batch = db.get(ImplementationBatch, batch_id)
+            if batch:
+                clear_batch_preview_runs(db, batch)
+                batch.status = "failed"
+                batch.impact_analysis = {
+                    "summary": f"递归实现计划生成失败：{exc}",
+                    "affected": [],
+                    "error": str(exc),
+                }
+            if job:
+                job.status = JobStatus.failed
+                job.progress = 100
+                job.message = "递归实现计划生成失败"
+                job.error = str(exc)
+            db.commit()
+            if job:
+                await publish_job_update(job)
+            if batch:
+                await publish_workbench_update(batch.project_id)
+
+
 @router.post(
     "/scopes/{scope_id}/implementation-batches/preview",
     response_model=ImplementationBatchRead,
@@ -326,166 +884,84 @@ async def preview_implementation_batch(
     root = db.get(DesignScope, scope_id)
     if not root:
         raise HTTPException(404, "未找到设计层级")
-    project = db.get(Project, root.project_id)
-    if not project:
-        raise HTTPException(404, "未找到项目")
-    scopes = collect_scope_subtree(db, root)
-    invalid = [
-        scope.name
-        for scope in scopes
-        if scope.status not in {DesignStatus.approved, DesignStatus.implemented}
-    ]
-    if invalid:
-        raise HTTPException(409, f"以下设计尚未确认：{'、'.join(invalid)}")
-    analysis = await analyze_implementation_impact(db, project, scopes)
-    contract = ensure_project_contract(db, project)
+    project, scopes = ensure_scope_ready_for_implementation_preview(db, root)
+    existing = db.scalar(
+        select(ImplementationBatch)
+        .where(
+            ImplementationBatch.root_scope_id == root.id,
+            ImplementationBatch.status == "planning",
+        )
+        .order_by(ImplementationBatch.updated_at.desc())
+    )
+    if existing:
+        if active_preview_job_for_batch(db, existing):
+            return serialize_implementation_batch(db, existing)
+        clear_batch_preview_runs(db, existing)
+        existing.status = "failed"
+        existing.impact_analysis = {
+            "summary": "递归实现计划生成中断，可重新生成。",
+            "affected": [],
+            "error": "未找到正在运行的计划生成任务",
+        }
+        db.commit()
+        return serialize_implementation_batch(db, existing)
     ensure_baseline_change_set(db, project)
-    affected_ids = {item.scope_id for item in analysis.affected}
-    for scope in scopes:
-        if (
-            scope.id not in affected_ids
-            and scope.implemented_revision is not None
-            and scope.revision == scope.implemented_revision
-        ):
-            scope.implementation_status = "up_to_date"
     batch = ImplementationBatch(
         project_id=project.id,
         root_scope_id=root.id,
         change_set_id=project.current_change_set_id,
-        status="draft",
-        design_snapshot={
-            "scopes": [
-                {
-                    "scope_id": scope.id,
-                    "parent_scope_id": scope.parent_scope_id,
-                    "name": scope.name,
-                    "revision": scope.revision,
-                }
-                for scope in scopes
-            ]
+        status="planning",
+        design_snapshot=batch_design_snapshot(scopes),
+        impact_analysis={
+            "summary": "正在生成递归实现计划",
+            "affected": [],
         },
-        impact_analysis=analysis.model_dump(),
-        contract_fingerprint=contract.fingerprint,
     )
     db.add(batch)
     db.flush()
-    runs_by_scope: dict[str, ImplementationRun] = {}
-    reasons = {item.scope_id: item.reason for item in analysis.affected}
-    for scope in sorted(scopes, key=lambda item: item.depth, reverse=True):
-        if scope.id not in affected_ids:
-            continue
-        run = await preview_implementation(
-            db,
-            project,
-            scope,
-            "\n".join(
-                part
-                for part in [
-                    payload.instruction.strip(),
-                    f"影响分析：{reasons.get(scope.id, '')}",
-                ]
-                if part
-            ),
-            batch_id=batch.id,
-            force_new=True,
-        )
-        runs_by_scope[scope.id] = run
-    for scope_id_value, run in runs_by_scope.items():
-        for child in scopes:
-            if child.parent_scope_id == scope_id_value and child.id in runs_by_scope:
-                db.add(
-                    ImplementationDependency(
-                        batch_id=batch.id,
-                        implementation_id=run.id,
-                        depends_on_id=runs_by_scope[child.id].id,
-                    )
-                )
-    file_owners: dict[str, str] = {}
-    collisions: list[str] = []
-    providers: dict[str, str] = {}
-    plans: dict[str, ImplementationPlan] = {}
-    for scope_id_value, run in runs_by_scope.items():
-        plan = ImplementationPlan.model_validate(run.plan)
-        plans[scope_id_value] = plan
-        for item in plan.files:
-            path = str(item.get("path") or "")
-            previous = file_owners.get(path)
-            if previous and previous != scope_id_value:
-                collisions.append(path)
-            file_owners[path] = scope_id_value
-        for provided in plan.provides:
-            if provided in providers and providers[provided] != scope_id_value:
-                collisions.append(f"公共契约 {provided}")
-            providers[provided] = scope_id_value
-    if collisions:
-        for run in runs_by_scope.values():
-            db.delete(run)
-        db.delete(batch)
-        db.commit()
-        raise HTTPException(
-            409,
-            "递归实现计划存在跨任务写入或公共契约冲突，"
-            "请先创建项目级契约任务统一处理：" + "、".join(sorted(set(collisions))),
-        )
-    existing_dependencies = {
-        (item.implementation_id, item.depends_on_id)
-        for item in db.scalars(
-            select(ImplementationDependency).where(ImplementationDependency.batch_id == batch.id)
-        ).all()
-    }
-
-    def dependency_reaches(start: str, target: str) -> bool:
-        edges: dict[str, set[str]] = {}
-        for implementation_id, depends_on_id in existing_dependencies:
-            edges.setdefault(implementation_id, set()).add(depends_on_id)
-        pending = [start]
-        visited: set[str] = set()
-        while pending:
-            current = pending.pop()
-            if current == target:
-                return True
-            if current in visited:
-                continue
-            visited.add(current)
-            pending.extend(edges.get(current, set()))
-        return False
-
-    dependency_conflicts: list[str] = []
-    for consumer_scope_id, plan in plans.items():
-        consumer = runs_by_scope[consumer_scope_id]
-        for required in plan.requires:
-            provider_scope_id = providers.get(required)
-            if not provider_scope_id or provider_scope_id == consumer_scope_id:
-                continue
-            provider = runs_by_scope[provider_scope_id]
-            pair = (consumer.id, provider.id)
-            if pair not in existing_dependencies:
-                if dependency_reaches(provider.id, consumer.id):
-                    dependency_conflicts.append(required)
-                    continue
-                db.add(
-                    ImplementationDependency(
-                        batch_id=batch.id,
-                        implementation_id=consumer.id,
-                        depends_on_id=provider.id,
-                    )
-                )
-                existing_dependencies.add(pair)
-    if dependency_conflicts:
-        for run in runs_by_scope.values():
-            db.delete(run)
-        db.delete(batch)
-        db.commit()
-        raise HTTPException(
-            409,
-            "公共契约依赖与设计树执行顺序形成循环，"
-            "请将这些契约提升为项目级任务先行实现：" + "、".join(sorted(set(dependency_conflicts))),
-        )
-    if not runs_by_scope:
-        batch.status = "completed"
+    job = create_preview_job(db, batch)
     db.commit()
     db.refresh(batch)
-    return save_change_set_plan_revision(db, batch, payload.instruction)
+    db.refresh(job)
+    asyncio.create_task(build_implementation_batch_preview(batch.id, payload.instruction, job.id))
+    await publish_job_update(job)
+    return serialize_implementation_batch(db, batch)
+
+
+@router.post(
+    "/implementation-batches/{batch_id}/retry-preview",
+    response_model=ImplementationBatchRead,
+)
+async def retry_implementation_batch_preview(
+    batch_id: str,
+    payload: ImplementationBatchRegenerateRequest,
+    db: Session = Depends(get_db),
+) -> ImplementationBatchRead:
+    batch = db.get(ImplementationBatch, batch_id)
+    if not batch:
+        raise HTTPException(404, "未找到递归实现批次")
+    if batch.status not in {"failed", "planning"}:
+        raise HTTPException(409, "只有失败的递归实现计划可以重新生成")
+    if batch.status == "planning":
+        if active_preview_job_for_batch(db, batch):
+            return serialize_implementation_batch(db, batch)
+    root = db.get(DesignScope, batch.root_scope_id)
+    if not root:
+        raise HTTPException(404, "未找到设计层级")
+    ensure_scope_ready_for_implementation_preview(db, root)
+    clear_batch_preview_runs(db, batch)
+    batch.status = "planning"
+    batch.impact_analysis = {
+        "summary": "正在按修改意见重新生成递归实现计划",
+        "affected": [],
+    }
+    job = create_preview_job(db, batch, retry=True)
+    db.commit()
+    db.refresh(batch)
+    db.refresh(job)
+    asyncio.create_task(build_implementation_batch_preview(batch.id, payload.instruction, job.id))
+    await publish_job_update(job)
+    return serialize_implementation_batch(db, batch)
 
 
 @router.get(
@@ -586,28 +1062,92 @@ async def approve_implementation_batch(
     runs = list(
         db.scalars(select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)).all()
     )
+    blocked = unresolved_boundary_runs(runs)
+    if blocked:
+        raise HTTPException(
+            409,
+            "以下层级需要先处理边界方案：" + "、".join(run_scope_names(db, blocked)),
+        )
+    conflicts = batch_coordination_conflicts(batch)
+    if conflicts:
+        raise HTTPException(
+            409,
+            "递归实现计划存在公共契约或依赖顺序冲突，请先协调后再整批实施："
+            + "、".join(conflicts),
+        )
     if not runs:
         batch.status = "completed"
         db.commit()
         return serialize_implementation_batch(db, batch)
-    for run in runs:
-        job = Job(
-            project_id=run.project_id,
-            kind="implementation",
-            status=JobStatus.queued,
-            progress=0,
-            message="递归实现任务已排队，等待子级依赖完成",
-            result={
-                "run_id": run.id,
-                "scope_id": run.scope_id,
-                "batch_id": batch.id,
-            },
-        )
-        db.add(job)
-        db.flush()
-        run.job_id = job.id
-        reset_run_for_queue(run, job, "递归实现任务已排队")
+    queue_batch_runs(db, batch, runs)
     batch.status = "queued"
+    db.commit()
+    launch()
+    await publish_workbench_update(batch.project_id)
+    return serialize_implementation_batch(db, batch)
+
+
+@router.post(
+    "/implementation-batches/{batch_id}/scopes/{scope_id}/approve",
+    response_model=ImplementationBatchRead,
+)
+async def approve_implementation_batch_scope(
+    batch_id: str,
+    scope_id: str,
+    db: Session = Depends(get_db),
+) -> ImplementationBatchRead:
+    batch = db.get(ImplementationBatch, batch_id)
+    if not batch:
+        raise HTTPException(404, "未找到递归实现批次")
+    if batch.status != "draft":
+        raise HTTPException(409, "该批次已经提交")
+    if batch.change_set_id:
+        project = db.get(Project, batch.project_id)
+        if not project or project.current_change_set_id != batch.change_set_id:
+            raise HTTPException(409, "旧版本的实现计划不能提交执行")
+    run = db.scalar(
+        select(ImplementationRun).where(
+            ImplementationRun.batch_id == batch.id,
+            ImplementationRun.scope_id == scope_id,
+        )
+    )
+    if not run:
+        raise HTTPException(404, "该层级不在当前实现批次中")
+    runs = collect_batch_dependency_closure(db, batch, run)
+    blocked = unresolved_boundary_runs(runs)
+    if blocked:
+        raise HTTPException(
+            409,
+            "该层级或依赖子任务需要先处理边界方案：" + "、".join(run_scope_names(db, blocked)),
+        )
+    conflicts = batch_coordination_conflicts(batch)
+    if conflicts:
+        selected_file_paths = {
+            str(item.get("path") or "")
+            for item in runs
+            for item in ImplementationPlan.model_validate(item.plan).files
+        }
+        selected_provider_ids = {
+            provided.interface_id
+            for item in runs
+            for provided in ImplementationPlan.model_validate(item.plan).provides
+        }
+        affected = [
+            conflict
+            for conflict in conflicts
+            if conflict in selected_file_paths
+            or conflict.removeprefix("公共契约 ") in selected_provider_ids
+            or conflict.startswith("公共契约依赖循环 ")
+        ]
+        if affected:
+            raise HTTPException(
+                409,
+                "该层级或依赖子任务存在公共契约或依赖顺序冲突，请先协调："
+                + "、".join(affected),
+            )
+    queue_batch_runs(db, batch, runs)
+    if all_batch_runs_submitted(db, batch):
+        batch.status = "queued"
     db.commit()
     launch()
     await publish_workbench_update(batch.project_id)
@@ -1146,7 +1686,8 @@ async def apply_repair_solution(
                     "job": JobRead.model_validate(job).model_dump(mode="json"),
                 }
             )
-        launch(run.id)
+        if job:
+            launch(run.id)
         await publish_workbench_update(run.project_id)
         return serialize_workbench_task(db, run)
     if action in {"upgrade_project", "upgrade_contract"}:
@@ -1222,7 +1763,8 @@ async def apply_repair_solution(
                 "project_action_id": project_action.id,
                 "preflight": "task_upgraded",
             }
-        refresh_batch_status(db, run)
+        if job:
+            refresh_batch_status(db, run)
         refresh_dependent_jobs(db, run)
         db.commit()
         if job:

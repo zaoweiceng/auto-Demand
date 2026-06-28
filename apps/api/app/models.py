@@ -63,6 +63,8 @@ class ProviderConfig(TimestampMixin, Base):
     secret_ref: Mapped[str | None] = mapped_column(String(200))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     last_error: Mapped[str | None] = mapped_column(Text)
+    context_window_tokens: Mapped[int] = mapped_column(Integer, default=128000)
+    output_reserve_tokens: Mapped[int] = mapped_column(Integer, default=8000)
 
 
 class AppSetting(TimestampMixin, Base):
@@ -637,3 +639,64 @@ class ProjectContractRevision(TimestampMixin, Base):
     source_commit_sha: Mapped[str | None] = mapped_column(String(100))
     fingerprint: Mapped[str] = mapped_column(String(100))
     snapshot: Mapped[Any] = mapped_column(JSON, default=dict)
+
+
+class InterfaceContractRevision(TimestampMixin, Base):
+    __tablename__ = "interface_contract_revisions"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    source_commit_sha: Mapped[str | None] = mapped_column(String(100))
+    fingerprint: Mapped[str] = mapped_column(String(100))
+    document: Mapped[Any] = mapped_column(JSON, default=dict)
+
+
+class DeferredInterface(TimestampMixin, Base):
+    __tablename__ = "deferred_interfaces"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "interface_id",
+            "consumer_scope_id",
+            name="uq_deferred_interface_consumer",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    interface_id: Mapped[str] = mapped_column(String(300))
+    provider_scope_id: Mapped[str | None] = mapped_column(
+        ForeignKey("design_scopes.id", ondelete="SET NULL")
+    )
+    consumer_scope_id: Mapped[str | None] = mapped_column(
+        ForeignKey("design_scopes.id", ondelete="SET NULL")
+    )
+    signature: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(40), default="stubbed")
+    stub_paths: Mapped[Any] = mapped_column(JSON, default=list)
+    evidence_paths: Mapped[Any] = mapped_column(JSON, default=list)
+    source_run_id: Mapped[str | None] = mapped_column(String)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ContextSummaryCache(TimestampMixin, Base):
+    __tablename__ = "context_summary_cache"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "content_type",
+            "source_fingerprint",
+            "prompt_version",
+            name="uq_context_summary_source",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    content_type: Mapped[str] = mapped_column(String(50))
+    source_fingerprint: Mapped[str] = mapped_column(String(100))
+    prompt_version: Mapped[str] = mapped_column(String(50), default="v1")
+    source_refs: Mapped[Any] = mapped_column(JSON, default=list)
+    summary: Mapped[str] = mapped_column(Text)
+    token_estimate: Mapped[int] = mapped_column(Integer, default=0)

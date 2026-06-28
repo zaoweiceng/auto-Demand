@@ -19,6 +19,10 @@ class ModelResponseError(RuntimeError):
     pass
 
 
+def estimate_tokens(value: str) -> int:
+    return max(1, (len(value.encode("utf-8")) + 3) // 4)
+
+
 def extract_json(text: str) -> dict:
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -48,6 +52,8 @@ class OpenAICompatibleClient:
         self.base_url = provider.base_url.rstrip("/")
         self.model = provider.model_name
         self.api_key = api_key
+        self.context_window_tokens = provider.context_window_tokens
+        self.output_reserve_tokens = provider.output_reserve_tokens
 
     async def complete_json(
         self,
@@ -68,6 +74,14 @@ class OpenAICompatibleClient:
             },
             {"role": "user", "content": prompt},
         ]
+        input_tokens = sum(estimate_tokens(str(item["content"])) for item in messages)
+        input_budget = self.context_window_tokens - self.output_reserve_tokens
+        if input_tokens > input_budget:
+            raise ModelConfigurationError(
+                "模型输入上下文超过预算："
+                f"{input_tokens} > {input_budget} tokens；"
+                "请先通过任务上下文装配器压缩相关项目上下文"
+            )
         last_error = ""
         async with httpx.AsyncClient(timeout=120) as client:
             for attempt in range(retries + 1):
@@ -81,6 +95,15 @@ class OpenAICompatibleClient:
                                 f"Validation error: {last_error}"
                             ),
                         }
+                    )
+                current_tokens = sum(
+                    estimate_tokens(str(item["content"])) for item in messages
+                )
+                if current_tokens > input_budget:
+                    raise ModelConfigurationError(
+                        "模型重试上下文超过预算："
+                        f"{current_tokens} > {input_budget} tokens；"
+                        "已停止重试，避免静默丢失项目上下文"
                     )
                 response = await client.post(
                     f"{self.base_url}/chat/completions",

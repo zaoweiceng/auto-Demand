@@ -36,6 +36,7 @@ from app.services.capabilities import (
     consolidate_project_capabilities,
     find_capability,
 )
+from app.services.context import ContextSection, TaskContextAssembler
 from app.services.design import (
     active_provider,
     create_intake,
@@ -752,10 +753,30 @@ async def enrich_root_architecture(
         for node in root.nodes
     ]
     evidence = (run.evidence_snapshot or {}).get("evidence", {})
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
+    evidence_context = await TaskContextAssembler(
+        db,
+        project,
+        provider,
+        client=client,
+    ).assemble(
+        task="根据仓库证据整理顶层架构",
+        fixed_prompt_tokens=3000,
+        sections=[
+            ContextSection(
+                "repository",
+                "仓库证据索引",
+                evidence,
+                ["repository-analysis-evidence"],
+                100,
+            )
+        ],
+    )
     prompt = f"""请根据已有仓库证据整理顶层架构的中文名称、职责和分层。
 项目：{project.name}
 当前节点：{json.dumps(current_nodes, ensure_ascii=False)}
-证据索引：{json.dumps(evidence, ensure_ascii=False)[:30_000]}
+证据索引：{evidence_context}
 
 严格要求：
 1. nodes 必须保留当前全部 key，不能新增或删除 key。
@@ -763,7 +784,6 @@ async def enrich_root_architecture(
 3. 可以调整模块的 parent_node_id，但只能指向现有 layer 节点。
 4. 只优化 label、description、架构分层与职责，不得虚构组件、文件或依赖。
 5. 顶层 edges 必须为空数组；所有面向用户的说明使用{ui_language_name()}。"""
-    client = OpenAICompatibleClient(active_provider(db))
     architecture = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
         prompt=prompt,
@@ -855,6 +875,7 @@ def approve_imported_design(db: Session, project: Project) -> None:
                 "interface": "interface",
                 "type": "type",
                 "data": "type",
+                "variable": "variable",
             }.get(node.kind)
             if not category:
                 continue

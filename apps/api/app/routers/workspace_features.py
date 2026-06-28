@@ -392,15 +392,19 @@ def accept_capability_candidate(
         ).all()
     )
     instructions = candidate_payload.instructions.model_dump()
-    if find_capability(
+    duplicate = find_capability(
         capabilities,
         candidate_payload.category,
         candidate_payload.name,
         instructions,
         provider=candidate_payload.provider,
         summary=candidate_payload.summary,
-    ):
-        raise HTTPException(409, "能力目录中已存在相同条目")
+    )
+    if duplicate:
+        candidate.status = "accepted"
+        db.commit()
+        db.refresh(duplicate)
+        return duplicate
     values = candidate_payload.model_dump(exclude={"stable_key"})
     values["instructions"] = instructions
     item = SharedCapability(

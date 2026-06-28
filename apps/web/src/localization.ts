@@ -22,6 +22,7 @@ export const jobStatusLabels: Record<JobStatus, string> = {
 export const jobKindLabels: Record<string, string> = {
   intake: "需求细化",
   implementation: "组件实现",
+  implementation_preview: "递归实现计划",
   design: "架构设计",
   operation: "操作记录",
 };
@@ -57,6 +58,7 @@ export const nodeKindLabels: Record<NodeKind, string> = {
   external: "外部依赖",
   function: "函数",
   type: "类型",
+  variable: "变量",
 };
 
 export type ArchitectureLayer =

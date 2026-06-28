@@ -69,6 +69,8 @@ export function SettingsModal({ open, settings, provider, onClose }: Props) {
       name: provider?.name ?? "OpenAI Compatible",
       base_url: provider?.base_url ?? "https://api.openai.com/v1",
       model_name: provider?.model_name ?? "",
+      context_window_tokens: provider?.context_window_tokens ?? 128000,
+      output_reserve_tokens: provider?.output_reserve_tokens ?? 8000,
       api_key: "",
     });
   }, [open, provider, providerForm, settings, systemForm]);
@@ -117,6 +119,20 @@ export function SettingsModal({ open, settings, provider, onClose }: Props) {
                   rules={[{ required: true, message: "请输入模型名称" }]}
                 >
                   <Input placeholder="模型的实际 API 名称" />
+                </Form.Item>
+                <Form.Item
+                  name="context_window_tokens"
+                  label="上下文窗口（tokens）"
+                  rules={[{ required: true }]}
+                >
+                  <Input type="number" min={4096} />
+                </Form.Item>
+                <Form.Item
+                  name="output_reserve_tokens"
+                  label="输出预留（tokens）"
+                  rules={[{ required: true }]}
+                >
+                  <Input type="number" min={512} />
                 </Form.Item>
                 <Form.Item
                   name="api_key"

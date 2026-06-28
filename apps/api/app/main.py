@@ -15,6 +15,7 @@ from app.models import (
     DesignScope,
     DesignStatus,
     ImplementationBatch,
+    ImplementationDependency,
     ImplementationRun,
     Job,
     JobStatus,
@@ -35,6 +36,7 @@ from app.routers import (
     workspace_features,
 )
 from app.services.action_requests import recover_action_requests
+from app.services.design import repair_root_architecture_scopes
 from app.services.project_actions import resume_queued_project_actions
 from app.services.workspace import cleanup_managed_worktrees
 
@@ -78,6 +80,52 @@ def recover_interrupted_implementations(db) -> None:
                 batch.status = "blocked"
 
 
+def _job_batch_id(job: Job) -> str | None:
+    result = job.result if isinstance(job.result, dict) else {}
+    return result.get("batch_id")
+
+
+def recover_interrupted_implementation_previews(db) -> None:
+    jobs = list(
+        db.scalars(
+            select(Job).where(
+                Job.kind == "implementation_preview",
+                Job.status.in_([JobStatus.running, JobStatus.interrupted]),
+            )
+        ).all()
+    )
+    for job in jobs:
+        batch_id = _job_batch_id(job)
+        batch = db.get(ImplementationBatch, batch_id) if batch_id else None
+        if batch:
+            dependencies = list(
+                db.scalars(
+                    select(ImplementationDependency).where(
+                        ImplementationDependency.batch_id == batch.id
+                    )
+                ).all()
+            )
+            for dependency in dependencies:
+                db.delete(dependency)
+            runs = list(
+                db.scalars(
+                    select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)
+                ).all()
+            )
+            for run in runs:
+                db.delete(run)
+            batch.status = "failed"
+            batch.impact_analysis = {
+                "summary": "递归实现计划生成中断：应用重启导致任务中断，可输入修复意见后重试生成。",
+                "affected": [],
+                "error": "应用重启导致任务中断",
+            }
+        job.status = JobStatus.interrupted
+        job.progress = max(job.progress, 1)
+        job.message = "应用重启导致任务中断，可输入修复意见后重试生成"
+        job.error = "应用重启导致任务中断"
+
+
 def reconcile_legacy_implementation_state(db) -> None:
     scopes = list(db.scalars(select(DesignScope)).all())
     for scope in scopes:
@@ -99,6 +147,7 @@ async def lifespan(_: FastAPI):
         create_schema()
     with SessionLocal() as db:
         reconcile_legacy_implementation_state(db)
+        repair_root_architecture_scopes(db)
         recover_interrupted_implementations(db)
         db.execute(
             update(Job)
@@ -108,6 +157,7 @@ async def lifespan(_: FastAPI):
                 message="应用重启导致任务中断",
             )
         )
+        recover_interrupted_implementation_previews(db)
         db.execute(
             update(models.RuntimeSession)
             .where(models.RuntimeSession.status == JobStatus.running)

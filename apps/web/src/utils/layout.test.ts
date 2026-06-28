@@ -14,6 +14,7 @@ function node(
   parent?: string,
   x = 0,
   y = 0,
+  details: Record<string, unknown> = {},
 ): Node<{ designNode: DesignNode }> {
   return {
     id,
@@ -26,7 +27,7 @@ function node(
         kind: role === "layer" ? "system" : "component",
         label: id,
         description: "",
-        details: { architecture_role: role },
+        details: { architecture_role: role, ...details },
         position: { x, y },
         parent_node_id: parent,
         has_children: true,
@@ -55,5 +56,20 @@ describe("architecture layout", () => {
     expect(result.find((item) => item.id === "cli")?.position).toEqual({ x: 306, y: 122 });
     expect(result.find((item) => item.id === "service")?.position.y)
       .toBeGreaterThanOrEqual(80 + architectureLayerHeight(2));
+  });
+
+  it("uses architecture_layer when module parent is missing", () => {
+    const result = layoutArchitecture([
+      node("access", "layer", undefined, 0, 0, { architecture_layer: "client" }),
+      node("data", "layer", undefined, 0, 0, { architecture_layer: "data" }),
+      node("sqlite", "module", undefined, 0, 0, { architecture_layer: "data" }),
+    ]);
+
+    expect(result.find((item) => item.id === "sqlite")?.position).toEqual({
+      x: 48,
+      y: 122,
+    });
+    expect(result.find((item) => item.id === "data")?.position.y)
+      .toBeGreaterThanOrEqual(80 + architectureLayerHeight(0));
   });
 });

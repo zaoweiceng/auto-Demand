@@ -97,7 +97,14 @@ def test_queue_migration_recovers_partially_upgraded_database(monkeypatch, tmp_p
         with engine.connect() as connection:
             version = connection.scalar(text("SELECT version_num FROM alembic_version"))
         assert "action_requests" in inspector.get_table_names()
-        assert version == "a3b4c5d6e7f8"
+        assert version == "b4c5d6e7f8a9"
+        provider_columns = {
+            column["name"] for column in inspector.get_columns("provider_configs")
+        }
+        assert {"context_window_tokens", "output_reserve_tokens"} <= provider_columns
+        assert "interface_contract_revisions" in inspector.get_table_names()
+        assert "deferred_interfaces" in inspector.get_table_names()
+        assert "context_summary_cache" in inspector.get_table_names()
         assert "shared_resources" not in inspector.get_table_names()
         assert "shared_capabilities" in inspector.get_table_names()
         assert "capability_candidates" in inspector.get_table_names()

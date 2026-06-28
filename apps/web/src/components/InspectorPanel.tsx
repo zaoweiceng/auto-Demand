@@ -60,6 +60,7 @@ const nodeKinds: Array<{ value: NodeKind; label: string }> = [
   { value: "external", label: "外部依赖" },
   { value: "function", label: "函数" },
   { value: "type", label: "类型声明" },
+  { value: "variable", label: "变量定义" },
 ];
 
 const implementationStatusLabels: Record<string, string> = {
@@ -73,6 +74,7 @@ const implementationStatusLabels: Record<string, string> = {
 interface Props {
   project?: Project;
   scope?: DesignScope;
+  scopes?: DesignScope[];
   repositoryAnalysis?: RepositoryAnalysis;
   hasProvider: boolean;
   onImplementationStarted?: () => void;
@@ -82,6 +84,7 @@ interface Props {
 export function InspectorPanel({
   project,
   scope,
+  scopes = [],
   repositoryAnalysis,
   hasProvider,
   onImplementationStarted,
@@ -159,6 +162,39 @@ export function InspectorPanel({
   });
   const latestExpansion = expansionsQuery.data?.find(
     (item) => item.root_scope_id === scope?.id,
+  );
+  const relatedExpansionScopeIds = new Set<string>();
+  if (scope) {
+    relatedExpansionScopeIds.add(scope.id);
+    const scopesByParent = new Map<string, DesignScope[]>();
+    const scopesById = new Map(scopes.map((item) => [item.id, item]));
+    for (const item of scopes) {
+      if (!item.parent_scope_id) continue;
+      const siblings = scopesByParent.get(item.parent_scope_id) ?? [];
+      siblings.push(item);
+      scopesByParent.set(item.parent_scope_id, siblings);
+    }
+    let parentId = scope.parent_scope_id;
+    while (parentId) {
+      relatedExpansionScopeIds.add(parentId);
+      parentId = scopesById.get(parentId)?.parent_scope_id;
+    }
+    const pending = [scope.id];
+    while (pending.length) {
+      const current = pending.pop()!;
+      for (const child of scopesByParent.get(current) ?? []) {
+        relatedExpansionScopeIds.add(child.id);
+        pending.push(child.id);
+      }
+    }
+  }
+  const blockingExpansion = expansionsQuery.data?.find(
+    (item) =>
+      item.status !== "completed" &&
+      relatedExpansionScopeIds.has(item.root_scope_id),
+  );
+  const expansionBlocksImplementation = Boolean(
+    blockingExpansion,
   );
   const latestExpansionId = latestExpansion?.id;
   const latestExpansionMaxDepth = latestExpansion?.max_depth;
@@ -239,6 +275,9 @@ export function InspectorPanel({
       );
       void queryClient.invalidateQueries({ queryKey: ["scopes", project?.id] });
       void queryClient.invalidateQueries({ queryKey: ["graph", scope?.id] });
+      void queryClient.invalidateQueries({
+        queryKey: ["expansions", project?.id],
+      });
       recordOperation({
         projectId: project?.id,
         message: "当前设计已确认",
@@ -330,9 +369,57 @@ export function InspectorPanel({
         ["implementationBatch", batch.root_scope_id],
         batch,
       );
-      setImplementationModalOpen(true);
       setImplementationInstruction("");
-      message.success(`已生成 ${batch.tasks.length} 个递归实现计划`);
+      void queryClient.invalidateQueries({ queryKey: ["jobs", project?.id] });
+      if (batch.status === "planning") {
+        message.success("递归实现计划生成已加入任务队列");
+      } else {
+        setImplementationModalOpen(true);
+        message.success(`已生成 ${batch.tasks.length} 个递归实现计划`);
+      }
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const retryImplementationBatchPreview = useMutation({
+    mutationFn: () =>
+      api.retryImplementationBatchPreview(
+        implementationBatch!.id,
+        implementationInstruction,
+      ),
+    onSuccess: (batch) => {
+      queryClient.setQueryData(
+        ["implementationBatch", batch.root_scope_id],
+        batch,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["jobs", project?.id] });
+      message.success("递归实现计划已重新加入生成队列");
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const selectBatchBoundarySolution = useMutation({
+    mutationFn: ({
+      runId,
+      optionId,
+    }: {
+      runId: string;
+      optionId: string;
+    }) =>
+      api.selectImplementationRepairSolution(runId, {
+        option_id: optionId,
+      }),
+    onSuccess: () => {
+      onImplementationStarted?.();
+      void queryClient.invalidateQueries({
+        queryKey: ["implementationBatch"],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["jobs", project?.id] });
+      void queryClient.invalidateQueries({
+        queryKey: ["implementationWorkbench", project?.id],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["actionRequests", project?.id],
+      });
+      message.success("边界处理方案已受理");
     },
     onError: (error) => message.error(error.message),
   });
@@ -350,6 +437,23 @@ export function InspectorPanel({
         queryKey: ["implementationWorkbench", project?.id],
       });
       message.success("递归实现批次已提交执行队列");
+    },
+    onError: (error) => message.error(error.message),
+  });
+  const approveImplementationBatchScope = useMutation({
+    mutationFn: (scopeId: string) =>
+      api.approveImplementationBatchScope(implementationBatch!.id, scopeId),
+    onSuccess: (batch) => {
+      queryClient.setQueryData(
+        ["implementationBatch", batch.root_scope_id],
+        batch,
+      );
+      onImplementationStarted?.();
+      void queryClient.invalidateQueries({ queryKey: ["jobs", project?.id] });
+      void queryClient.invalidateQueries({
+        queryKey: ["implementationWorkbench", project?.id],
+      });
+      message.success("该层级及依赖子任务已提交执行队列");
     },
     onError: (error) => message.error(error.message),
   });
@@ -420,6 +524,22 @@ export function InspectorPanel({
   });
   const isRootScope = scope?.depth === 0;
   const batchDraft = implementationBatch?.status === "draft";
+  const batchPlanning = implementationBatch?.status === "planning";
+  const batchFailed = implementationBatch?.status === "failed";
+  const batchHasBoundaryBlocker = Boolean(
+    implementationBatch?.tasks.some((task) =>
+      ["waiting_solution", "solution_planning", "waiting_project_action"].includes(
+        task.run.stage,
+      ),
+    ),
+  );
+  const batchCoordinationConflicts = (
+    implementationBatch?.impact_analysis.coordination_conflicts ?? []
+  ).map(String);
+  const batchHasCoordinationConflicts = batchCoordinationConflicts.length > 0;
+  const batchSerializedWritePaths = (
+    implementationBatch?.impact_analysis.serialized_write_paths ?? []
+  ).map(String);
   const batchSubmitted = Boolean(
     implementationBatch &&
       ["queued", "running", "blocked"].includes(implementationBatch.status),
@@ -802,6 +922,10 @@ export function InspectorPanel({
               <strong>
                 {implementationBatch.status === "draft"
                   ? "已暂存递归实现批次"
+                  : implementationBatch.status === "planning"
+                    ? "正在生成递归实现计划"
+                    : implementationBatch.status === "failed"
+                      ? "递归实现计划生成失败"
                   : implementationBatch.status === "completed"
                     ? "递归实现已完成"
                     : implementationBatch.status === "blocked"
@@ -815,8 +939,18 @@ export function InspectorPanel({
             </Typography.Paragraph>
             <Space wrap>
               <Button size="small" onClick={() => setImplementationModalOpen(true)}>
-                查看任务树
+                {batchFailed ? "查看失败与修复" : "查看任务树"}
               </Button>
+              {batchFailed && (
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={retryImplementationBatchPreview.isPending}
+                  onClick={() => retryImplementationBatchPreview.mutate()}
+                >
+                  重新生成计划
+                </Button>
+              )}
               {batchDraft && (
                 <Button
                   size="small"
@@ -870,14 +1004,28 @@ export function InspectorPanel({
             !hasProvider ||
             !["approved", "implemented"].includes(scope.status) ||
             scope.status === "implementing" ||
+            approveMutation.isPending ||
+            expansionBlocksImplementation ||
+            batchPlanning ||
             batchSubmitted
+          }
+          title={
+            expansionBlocksImplementation
+              ? "递归细化完成后才能预览实现"
+              : undefined
           }
           onClick={() => generateImplementation()}
         >
           {batchSubmitted
             ? "递归实现已提交"
+            : batchPlanning
+              ? "正在生成递归实现计划"
+            : expansionBlocksImplementation
+              ? "等待递归细化完成"
             : implementationBatchMutation.isPending
               ? "正在生成递归实现计划"
+            : batchFailed
+              ? "重新预览递归实现"
               : effectiveImplementationStatus === "changes_pending"
                 ? "预览增量递归实现"
                 : "预览递归实现"}
@@ -943,10 +1091,25 @@ export function InspectorPanel({
                 <Button
                   key="approve-batch"
                   type="primary"
+                  disabled={batchHasBoundaryBlocker || batchHasCoordinationConflicts}
                   loading={approveImplementationBatch.isPending}
                   onClick={() => approveImplementationBatch.mutate()}
                 >
-                  确认整批实现
+                  {batchHasBoundaryBlocker || batchHasCoordinationConflicts
+                    ? "先协调计划"
+                    : "确认整批实现"}
+                </Button>,
+              ]
+            : []),
+          ...(implementationBatch && batchFailed
+            ? [
+                <Button
+                  key="retry-preview"
+                  type="primary"
+                  loading={retryImplementationBatchPreview.isPending}
+                  onClick={() => retryImplementationBatchPreview.mutate()}
+                >
+                  按修改意见重新生成
                 </Button>,
               ]
             : []),
@@ -956,9 +1119,21 @@ export function InspectorPanel({
         {implementationBatch ? (
           <div className="implementation-preview">
             <Alert
-              type="warning"
+              type={
+                batchFailed ? "error" : batchPlanning ? "info" : "warning"
+              }
               showIcon
-              message="批准后将按子层到父层执行；独立分支可继续，受失败子级影响的父级会等待。"
+              message={
+                batchFailed
+                  ? "递归实现计划生成失败；可输入修复意见后重新生成。"
+                  : batchPlanning
+                    ? "递归实现计划正在后台生成，完成后会显示所有层级任务。"
+                    : batchHasBoundaryBlocker
+                      ? "部分层级需要先选择边界处理方案；不受影响的独立分支可单独确认实施。"
+                    : batchHasCoordinationConflicts
+                      ? "计划中存在公共契约或依赖顺序冲突；可查看任务树后重生成相关计划或升级为项目级任务。"
+                    : "批准后将按子层到父层执行；独立分支可继续，受失败子级影响的父级会等待。"
+              }
             />
             {(planRevisionsQuery.data?.length ?? 0) > 0 && (
               <Collapse
@@ -1004,13 +1179,33 @@ export function InspectorPanel({
             <Typography.Paragraph>
               {implementationBatch.impact_analysis.summary}
             </Typography.Paragraph>
+            {batchHasCoordinationConflicts && (
+              <Alert
+                type="warning"
+                showIcon
+                message="实施前需要协调的公共契约或依赖冲突"
+                description={batchCoordinationConflicts.join("、")}
+              />
+            )}
+            {batchSerializedWritePaths.length > 0 && (
+              <Alert
+                type="info"
+                showIcon
+                message="共享文件写入已自动串行化"
+                description={batchSerializedWritePaths.join("、")}
+              />
+            )}
             <strong>批次修改意见</strong>
             <Input.TextArea
               rows={3}
               value={implementationInstruction}
-              disabled={batchSubmitted}
+              disabled={batchSubmitted || batchPlanning}
               onChange={(event) => setImplementationInstruction(event.target.value)}
-              placeholder="输入针对某个层级计划的修改意见，再点击该任务的重新生成"
+              placeholder={
+                batchFailed
+                  ? "输入失败修复意见，再点击重新生成计划"
+                  : "输入针对某个层级计划的修改意见，再点击该任务的重新生成"
+              }
             />
             <List
               dataSource={implementationBatch.tasks}
@@ -1024,14 +1219,96 @@ export function InspectorPanel({
                 const dependencies = implementationBatch.dependencies.filter(
                   (item) => item.implementation_id === task.run.id,
                 ).length;
+                const boundaryBlocked = [
+                  "waiting_solution",
+                  "solution_planning",
+                  "waiting_project_action",
+                ].includes(task.run.stage);
+                const boundaryReason = String(
+                  task.run.last_failure?.output ||
+                    task.run.last_failure?.message ||
+                    "",
+                );
                 return (
                   <List.Item
                     actions={
                       batchDraft
-                        ? [
+                        ? boundaryBlocked
+                          ? task.run.stage !== "waiting_solution"
+                            ? [
+                                <Button key="boundary-pending" size="small" disabled>
+                                  {task.run.stage === "waiting_project_action"
+                                    ? "已升级处理"
+                                    : "方案处理中"}
+                                </Button>,
+                              ]
+                            : task.run.solution_options.map((option) => (
+                                <Button
+                                  key={option.id}
+                                  size="small"
+                                  type={
+                                    option.action === "retry_scoped"
+                                      ? "default"
+                                      : "primary"
+                                  }
+                                  loading={
+                                    selectBatchBoundarySolution.isPending &&
+                                    selectBatchBoundarySolution.variables
+                                      ?.runId === task.run.id &&
+                                    selectBatchBoundarySolution.variables
+                                      ?.optionId === option.id
+                                  }
+                                  disabled={
+                                    selectBatchBoundarySolution.isPending &&
+                                    selectBatchBoundarySolution.variables
+                                      ?.runId === task.run.id &&
+                                    selectBatchBoundarySolution.variables
+                                      ?.optionId !== option.id
+                                  }
+                                  onClick={() =>
+                                    selectBatchBoundarySolution.mutate({
+                                      runId: task.run.id,
+                                      optionId: option.id,
+                                    })
+                                  }
+                                >
+                                  {option.action === "upgrade_project"
+                                    ? "升级项目任务"
+                                    : option.action === "upgrade_contract"
+                                      ? "升级契约任务"
+                                      : option.action === "retry_scoped"
+                                        ? "边界内重试"
+                                        : option.title}
+                                </Button>
+                              ))
+                          : [
+                            task.run.job_id ? (
+                              <Button key="approved" size="small" disabled>
+                                已提交
+                              </Button>
+                            ) : (
+                              <Button
+                                key="approve-scope"
+                                size="small"
+                                type="primary"
+                                loading={
+                                  approveImplementationBatchScope.isPending &&
+                                  approveImplementationBatchScope.variables ===
+                                    task.run.scope_id
+                                }
+                                onClick={() =>
+                                  approveImplementationBatchScope.mutate(
+                                    task.run.scope_id,
+                                  )
+                                }
+                              >
+                                确认实施
+                              </Button>
+                            ),
                             <Button
                               key="regenerate"
                               size="small"
+                              disabled={Boolean(task.run.job_id)}
                               loading={
                                 regenerateBatchScope.isPending &&
                                 regenerateBatchScope.variables === task.run.scope_id
@@ -1054,9 +1331,13 @@ export function InspectorPanel({
                           }计划`}</span>
                         </Tooltip>
                       }
-                      description={`${reason || task.run.summary}；${
-                        task.run.plan.files.length
-                      } 个文件，${task.run.plan.commands.length} 条命令，依赖 ${dependencies} 个子任务`}
+                      description={
+                        boundaryBlocked
+                          ? `需要处理任务边界：${boundaryReason || task.run.summary}`
+                          : `${reason || task.run.summary}；${
+                              task.run.plan.files.length
+                            } 个文件，${task.run.plan.validation.commands.length} 条命令，依赖 ${dependencies} 个子任务`
+                      }
                     />
                   </List.Item>
                 );

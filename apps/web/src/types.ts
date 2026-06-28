@@ -27,6 +27,8 @@ export interface Provider {
   base_url: string;
   model_name: string;
   is_active: boolean;
+  context_window_tokens: number;
+  output_reserve_tokens: number;
   has_api_key: boolean;
   last_error?: string;
 }
@@ -60,7 +62,8 @@ export type NodeKind =
   | "storage"
   | "external"
   | "function"
-  | "type";
+  | "type"
+  | "variable";
 
 export interface DesignScope {
   id: string;
@@ -132,6 +135,38 @@ export interface EdgePayload {
   kind: string;
 }
 
+export interface ProjectDesignExport {
+  schema_version: number;
+  project: {
+    name: string;
+    goal: string;
+    description: string;
+  };
+  brief?: Record<string, unknown>;
+  plan?: Record<string, unknown>;
+  technology?: {
+    summary: string;
+    items: TechnologyItem[];
+  };
+  technology_status: "draft" | "approved";
+  capabilities: Array<Omit<SharedCapability, "id" | "project_id" | "created_at" | "updated_at">>;
+  design: {
+    scopes: Array<{
+      export_id?: string;
+      parent_scope_export_id?: string;
+      source_node_export_id?: string;
+      name: string;
+      depth: number;
+      status: DesignStatus;
+      revision: number;
+      viewport?: Record<string, unknown>;
+      implementation_status?: string;
+      nodes: Array<NodePayload & { export_id?: string }>;
+      edges: EdgePayload[];
+    }>;
+  };
+}
+
 export interface ArchitecturePreview {
   name: string;
   summary: string;
@@ -199,12 +234,11 @@ export interface ImplementationRun {
     title?: string;
     summary: string;
     files: Array<{ path: string; action: string; content: string }>;
-    commands: string[];
-    tests: string[];
+    validation: ValidationSpec;
     owned_paths?: string[];
     contract_changes?: string[];
-    provides?: string[];
-    requires?: string[];
+    provides?: InterfaceContractRef[];
+    requires?: InterfaceContractRef[];
     capability_refs?: string[];
   };
   summary: string;
@@ -226,6 +260,59 @@ export interface ImplementationRun {
   contract_repair_attempts?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface ValidationSpec {
+  mode: "component" | "project_maintenance" | "project_integration";
+  commands: Array<{
+    command: string;
+    purpose: string;
+    paths: string[];
+    interface_ids: string[];
+  }>;
+  test_paths: string[];
+  owned_paths: string[];
+  interface_ids: string[];
+}
+
+export interface InterfaceContractRef {
+  interface_id: string;
+  owner_scope_id?: string;
+  signature: string;
+  status: "planned" | "stubbed" | "implemented" | "unknown";
+  evidence_paths: string[];
+  consumers: string[];
+}
+
+export interface InterfaceContractDocument {
+  schema_version: number;
+  project_id: string;
+  project_name: string;
+  fingerprint: string;
+  modules: Array<{
+    scope_id: string;
+    name: string;
+    implementation_status: string;
+    owned_paths: string[];
+    provides: string[];
+    requires: string[];
+  }>;
+  interfaces: Array<
+    InterfaceContractRef & {
+      direction: "provides" | "requires";
+      declared_by_scope_id: string;
+      fingerprint: string;
+    }
+  >;
+  deferred_interfaces: Array<{
+    interface_id: string;
+    provider_scope_id?: string;
+    consumer_scope_id?: string;
+    signature: string;
+    status: string;
+    stub_paths: string[];
+    evidence_paths: string[];
+  }>;
 }
 
 export type ImplementationStage =
@@ -322,7 +409,14 @@ export interface ImplementationBatch {
   id: string;
   project_id: string;
   root_scope_id: string;
-  status: "draft" | "queued" | "running" | "blocked" | "completed";
+  status:
+    | "planning"
+    | "draft"
+    | "queued"
+    | "running"
+    | "blocked"
+    | "completed"
+    | "failed";
   design_snapshot: {
     scopes?: Array<{
       scope_id: string;
@@ -334,6 +428,9 @@ export interface ImplementationBatch {
   impact_analysis: {
     summary?: string;
     affected?: Array<{ scope_id: string; reason: string }>;
+    boundary_failures?: Array<Record<string, unknown>>;
+    coordination_conflicts?: string[];
+    serialized_write_paths?: string[];
   };
   contract_fingerprint?: string;
   change_set_id?: string;
@@ -520,7 +617,7 @@ export interface ProjectActionRun {
       action: "create" | "update" | "delete";
       content: string;
     }>;
-    commands: string[];
+    validation: ValidationSpec;
     impact_analysis: {
       documentation_only?: boolean;
       summary?: string;
@@ -597,6 +694,14 @@ export interface ProjectActionCatalogItem {
   description: string;
   button_label: string;
   available: boolean;
+  blockers: string[];
+  readiness: {
+    ready?: boolean;
+    blockers?: string[];
+    warnings?: string[];
+    scope_count?: number;
+    unresolved_interface_count?: number;
+  };
   requires_license: boolean;
   targets_exist: boolean;
   latest_run?: ProjectActionRun;

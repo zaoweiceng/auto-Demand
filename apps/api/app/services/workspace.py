@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,18 @@ from app.config import get_settings
 
 IGNORED_NAMES = {
     ".git",
+    ".DS_Store",
+    ".AppleDouble",
+    ".LSOverride",
+    ".Spotlight-V100",
+    ".TemporaryItems",
+    ".Trashes",
+    ".fseventsd",
+    "Thumbs.db",
+    "ehthumbs.db",
+    "Desktop.ini",
+    "$RECYCLE.BIN",
+    ".directory",
     ".venv",
     "node_modules",
     "dist",
@@ -27,6 +40,7 @@ SENSITIVE_PATTERNS = (
 )
 TEXT_MANIFESTS = {
     "README.md",
+    ".gitignore",
     "package.json",
     "pyproject.toml",
     "Cargo.toml",
@@ -35,6 +49,82 @@ TEXT_MANIFESTS = {
     "build.gradle",
     "Makefile",
 }
+DEFAULT_GITIGNORE_ENTRIES = (
+    "# OS generated files",
+    ".DS_Store",
+    ".AppleDouble",
+    ".LSOverride",
+    "Icon?",
+    "._*",
+    ".DocumentRevisions-V100",
+    ".fseventsd",
+    ".Spotlight-V100",
+    ".TemporaryItems",
+    ".Trashes",
+    ".VolumeIcon.icns",
+    ".com.apple.timemachine.donotpresent",
+    "Thumbs.db",
+    "Thumbs.db:encryptable",
+    "ehthumbs.db",
+    "ehthumbs_vista.db",
+    "Desktop.ini",
+    "$RECYCLE.BIN/",
+    ".directory",
+    ".Trash-*",
+    ".nfs*",
+    "# Editor and tool temporary files",
+    "*~",
+    "#*#",
+    ".#*",
+    "*.swp",
+    "*.swo",
+    "*.swn",
+    "*.tmp",
+    "*.temp",
+    ".autodemand-runtime/",
+    ".autodemand/",
+    ".env",
+    ".venv/",
+    "__pycache__/",
+    "*.py[cod]",
+    ".pytest_cache/",
+    ".ruff_cache/",
+    ".mypy_cache/",
+    "node_modules/",
+    "dist/",
+    "coverage/",
+)
+TRANSIENT_SYSTEM_NAME_PATTERNS = (
+    ".DS_Store",
+    ".AppleDouble",
+    ".LSOverride",
+    "Icon\r",
+    "._*",
+    ".DocumentRevisions-V100",
+    ".fseventsd",
+    ".Spotlight-V100",
+    ".TemporaryItems",
+    ".Trashes",
+    ".VolumeIcon.icns",
+    ".com.apple.timemachine.donotpresent",
+    "Thumbs.db",
+    "Thumbs.db:encryptable",
+    "ehthumbs.db",
+    "ehthumbs_vista.db",
+    "Desktop.ini",
+    "$RECYCLE.BIN",
+    ".directory",
+    ".Trash-*",
+    ".nfs*",
+    "*~",
+    "#*#",
+    ".#*",
+    "*.swp",
+    "*.swo",
+    "*.swn",
+    "*.tmp",
+    "*.temp",
+)
 
 
 def is_sensitive(path: Path) -> bool:
@@ -111,6 +201,74 @@ def run_git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedP
     )
 
 
+def git_head_exists(root: Path) -> bool:
+    if not (root / ".git").exists():
+        return False
+    return run_git(root, "rev-parse", "--verify", "HEAD", check=False).returncode == 0
+
+
+def is_transient_system_path(path: Path) -> bool:
+    return any(fnmatch(path.name, pattern) for pattern in TRANSIENT_SYSTEM_NAME_PATTERNS)
+
+
+def iter_transient_candidates(root: Path) -> list[Path]:
+    candidates: dict[str, Path] = {}
+    if (root / ".git").exists():
+        for args in (
+            ("ls-files", "--others", "--exclude-standard", "-z"),
+            ("ls-files", "--others", "--ignored", "--exclude-standard", "-z"),
+        ):
+            output = run_git(root, *args, check=False).stdout
+            for relative in output.split("\0"):
+                if not relative:
+                    continue
+                path = ensure_within(root, root / relative)
+                if is_transient_system_path(path):
+                    candidates[path.as_posix()] = path
+    else:
+        for path in root.rglob("*"):
+            if ".git" in path.parts:
+                continue
+            if is_transient_system_path(path):
+                candidates[path.as_posix()] = path
+    return sorted(candidates.values(), key=lambda item: len(item.parts), reverse=True)
+
+
+def remove_transient_system_files(root: Path) -> list[str]:
+    root = root.expanduser().resolve()
+    if not root.exists():
+        return []
+    candidates = iter_transient_candidates(root)
+
+    removed: list[str] = []
+    for path in candidates:
+        try:
+            relative = path.relative_to(root).as_posix()
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+                removed.append(relative)
+            elif path.is_file() or path.is_symlink():
+                path.unlink()
+                removed.append(relative)
+        except OSError:
+            continue
+    return removed
+
+
+def ensure_default_gitignore(root: Path) -> bool:
+    root = root.expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    gitignore = root / ".gitignore"
+    content = gitignore.read_text() if gitignore.exists() else ""
+    existing = {line.strip() for line in content.splitlines() if line.strip()}
+    missing = [entry for entry in DEFAULT_GITIGNORE_ENTRIES if entry not in existing]
+    if not missing:
+        return False
+    separator = "" if not content or content.endswith("\n") else "\n"
+    gitignore.write_text(content + separator + "\n".join(missing) + "\n")
+    return True
+
+
 def git_status(root: Path) -> dict[str, Any]:
     if not (root / ".git").exists():
         return {"is_repository": False, "branch": None, "dirty": False, "changes": ""}
@@ -129,11 +287,13 @@ def configure_git_identity(root: Path) -> None:
 def ensure_git_branch(root: Path, slug: str) -> str:
     if not (root / ".git").exists():
         run_git(root, "init")
+    remove_transient_system_files(root)
     branch = f"autodemand/{slug}"
     configure_git_identity(root)
-    head = run_git(root, "rev-parse", "--verify", "HEAD", check=False)
-    if head.returncode != 0:
+    if not git_head_exists(root):
+        ensure_default_gitignore(root)
         run_git(root, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        run_git(root, "add", ".gitignore")
         run_git(root, "commit", "--allow-empty", "-m", "chore: initialize AutoDemand branch")
         return branch
     existing = run_git(root, "branch", "--list", branch, check=False).stdout.strip()
@@ -204,9 +364,12 @@ class GitWorktreeTransaction:
         self._prepared = False
 
     def prepare(self) -> Path:
-        status = git_status(self.root)
-        if status["is_repository"] and status["dirty"]:
-            raise ValueError("实现前必须保持项目 Git 工作区干净")
+        remove_transient_system_files(self.root)
+        has_initial_commit = git_head_exists(self.root)
+        if has_initial_commit:
+            status = git_status(self.root)
+            if status["is_repository"] and status["dirty"]:
+                raise ValueError("实现前必须保持项目 Git 工作区干净")
         run_git(
             self.root,
             "worktree",
@@ -220,6 +383,7 @@ class GitWorktreeTransaction:
         run_git(self.root, "branch", "-D", self.task_branch, check=False)
         run_git(self.root, "worktree", "prune", check=False)
         self.branch = ensure_git_branch(self.root, self.slug)
+        remove_transient_system_files(self.root)
         if git_status(self.root)["dirty"]:
             raise ValueError("准备 AutoDemand 分支后项目 Git 工作区不干净")
         run_git(
@@ -238,6 +402,7 @@ class GitWorktreeTransaction:
         if not self._prepared:
             raise RuntimeError("临时工作区尚未准备")
         sha = commit_changes(self.path, message)
+        remove_transient_system_files(self.root)
         status = git_status(self.root)
         if status["dirty"]:
             raise RuntimeError("integration_dirty_worktree\n" + str(status.get("changes") or ""))

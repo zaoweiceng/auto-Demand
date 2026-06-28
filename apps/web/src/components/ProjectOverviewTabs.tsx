@@ -1,6 +1,8 @@
 import {
+  BranchesOutlined,
   CheckOutlined,
   DeleteOutlined,
+  DownloadOutlined,
   EditOutlined,
   FileTextOutlined,
   PlusOutlined,
@@ -29,6 +31,7 @@ import { useEffect, useState } from "react";
 
 import { api } from "../api";
 import type {
+  CapabilityCandidate,
   ProjectActionCatalogItem,
   ProjectActionRun,
   SharedCapability,
@@ -107,6 +110,55 @@ const categoryOptions = [
 const categoryLabels = Object.fromEntries(
   categoryOptions.map((item) => [item.value, item.label]),
 );
+const categoryValues = new Set(categoryOptions.map((item) => item.value));
+
+function normalizeCapabilityCategory(
+  value: unknown,
+): SharedCapability["category"] {
+  const normalized = String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[-\s]+/g, "_");
+  const aliases: Record<string, SharedCapability["category"]> = {
+    project_api: "api",
+    api: "api",
+    grpc: "external_grpc",
+    graphql: "external_graphql",
+    websocket: "external_websocket",
+    webhook: "external_webhook",
+    message_queue: "external_message_queue",
+    database: "external_database",
+    cache: "external_cache",
+    object_storage: "external_object_storage",
+    file_transfer: "external_file_transfer",
+    sdk: "external_sdk",
+  };
+  const candidate = aliases[normalized] ?? normalized;
+  return categoryValues.has(candidate)
+    ? (candidate as SharedCapability["category"])
+    : "other";
+}
+
+function candidateContractIsComplete(
+  candidate: CapabilityCandidate,
+): boolean {
+  if (!candidate.category.startsWith("external_")) return true;
+  const instructions = candidate.instructions;
+  if (!instructions.location?.trim() || !instructions.call_instructions?.trim()) {
+    return false;
+  }
+  const extras = instructions.extras ?? {};
+  const required: Record<string, string[]> = {
+    external_grpc: ["grpc_service", "grpc_method", "proto_contract"],
+    external_graphql: ["graphql_operation"],
+    external_message_queue: ["destination"],
+    external_object_storage: ["container"],
+    external_sdk: ["package_name"],
+  };
+  return (required[candidate.category] ?? []).every((key) =>
+    String(extras[key] ?? "").trim(),
+  );
+}
 
 export function ProjectOverviewTabs({ projectId }: Props) {
   const { message, modal } = App.useApp();
@@ -132,6 +184,11 @@ export function ProjectOverviewTabs({ projectId }: Props) {
   const projectActionsQuery = useQuery({
     queryKey: ["projectActions", projectId],
     queryFn: () => api.projectActions(projectId),
+    refetchInterval: 5_000,
+  });
+  const interfaceContractsQuery = useQuery({
+    queryKey: ["interfaceContracts", projectId],
+    queryFn: () => api.interfaceContracts(projectId),
     refetchInterval: 5_000,
   });
   const [summary, setSummary] = useState("");
@@ -191,6 +248,19 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     },
     onError: (error) => message.error(`保存技术路线失败：${error.message}`),
   });
+  const rebuildInterfaceContracts = useMutation({
+    mutationFn: () => api.rebuildInterfaceContracts(projectId),
+    onSuccess: () => {
+      message.success("机器接口清单已重建");
+      void queryClient.invalidateQueries({
+        queryKey: ["interfaceContracts", projectId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["projectActionCatalog", projectId],
+      });
+    },
+    onError: (error) => message.error(`重建接口清单失败：${error.message}`),
+  });
   const approveTechnology = useMutation({
     mutationFn: () => api.approveTechnology(projectId),
     onSuccess: () => {
@@ -203,14 +273,33 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     mutationFn: async () => {
       const value = await form.validateFields();
       const details = value.details ?? {};
+      const extras = Object.fromEntries(
+        Object.entries(details).filter(([key, detailValue]) => {
+          if (
+            [
+              "location",
+              "authentication",
+              "credential_ref",
+              "call_instructions",
+              "input_example",
+              "output_schema",
+            ].includes(key)
+          ) {
+            return false;
+          }
+          return detailValue !== "" && detailValue !== undefined && detailValue !== null;
+        }),
+      );
+      const status: SharedCapability["status"] =
+        value.status === "ready" ? "ready" : "needs_review";
       const payload = {
         stable_key: value.stable_key || undefined,
-        category: value.category,
+        category: normalizeCapabilityCategory(value.category),
         name: value.name,
         summary: value.summary ?? "",
         provider: value.provider ?? "",
         source: value.source ?? "manual",
-        status: value.status ?? "ready",
+        status,
         implementation_status: value.implementation_status ?? "planned",
         instructions: {
           signature: value.signature ?? "",
@@ -220,19 +309,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
           call_instructions: details.call_instructions ?? "",
           input_example: details.input_example || undefined,
           output_schema: details.output_schema || undefined,
-          extras: Object.fromEntries(
-            Object.entries(details).filter(
-              ([key]) =>
-                ![
-                  "location",
-                  "authentication",
-                  "credential_ref",
-                  "call_instructions",
-                  "input_example",
-                  "output_schema",
-                ].includes(key),
-            ),
-          ),
+          extras,
         },
       };
       return acceptingCandidateId
@@ -388,15 +465,17 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     setSharedOpen(true);
   };
   const reviewCandidate = (candidate: NonNullable<typeof candidatesQuery.data>[number]) => {
+    const contractComplete = candidateContractIsComplete(candidate);
     setEditingShared(undefined);
     setAcceptingCandidateId(candidate.id);
     form.setFieldsValue({
       ...emptyShared,
-      category: candidate.category,
+      category: normalizeCapabilityCategory(candidate.category),
       name: candidate.name,
       summary: candidate.summary,
       provider: candidate.provider,
       source: "extracted",
+      status: contractComplete ? "ready" : "needs_review",
       signature: candidate.instructions.signature ?? "",
       details: {
         ...emptyShared.details,
@@ -412,6 +491,26 @@ export function ProjectOverviewTabs({ projectId }: Props) {
     setSharedOpen(true);
   };
 
+  const exportDesign = async () => {
+    try {
+      const snapshot = await api.exportProjectDesign(projectId);
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${snapshot.project.name || projectId}-design.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      message.success("项目设计 JSON 已导出");
+    } catch (error) {
+      message.error(
+        `导出项目设计失败：${error instanceof Error ? error.message : "未知错误"}`,
+      );
+    }
+  };
+
   return (
     <>
       <Tabs
@@ -419,11 +518,16 @@ export function ProjectOverviewTabs({ projectId }: Props) {
         items={[
           {
             key: "technology",
-            label: "技术路线",
-            children: (
-              <div className="overview-editor">
-                {technologyQuery.data?.status === "approved" ? (
-                  <Alert type="success" showIcon message="技术路线已确认" />
+	            label: "技术路线",
+	            children: (
+	              <div className="overview-editor">
+	                <Space>
+	                  <Button icon={<DownloadOutlined />} onClick={() => void exportDesign()}>
+	                    导出设计 JSON
+	                  </Button>
+	                </Space>
+	                {technologyQuery.data?.status === "approved" ? (
+	                  <Alert type="success" showIcon message="技术路线已确认" />
                 ) : (
                   <Alert type="warning" showIcon message="确认后才能递归细化和实现" />
                 )}
@@ -573,7 +677,12 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                 ) && (
                   <>
                     <Divider />
-                    <strong>待审核候选</strong>
+                    <Alert
+                      type="info"
+                      showIcon
+                      message="共享能力候选"
+                      description="这些条目由项目描述自动提取。接受后会进入共享能力目录；契约完整且状态为“可用”的能力，才会按当前设计或实现任务的需要渐进加入模型上下文。信息不完整的候选会保存为“待补全”，不会直接提供给模型。"
+                    />
                     <List
                       size="small"
                       dataSource={(candidatesQuery.data ?? []).filter(
@@ -588,7 +697,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                               type="primary"
                               onClick={() => reviewCandidate(candidate)}
                             >
-                              审核并接受
+                              检查并加入共享能力
                             </Button>,
                             <Button
                               key="reject"
@@ -606,7 +715,22 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                           ]}
                         >
                           <List.Item.Meta
-                            title={candidate.name}
+                            title={
+                              <Space>
+                                <span>{candidate.name}</span>
+                                <Tag
+                                  color={
+                                    candidateContractIsComplete(candidate)
+                                      ? "green"
+                                      : "warning"
+                                  }
+                                >
+                                  {candidateContractIsComplete(candidate)
+                                    ? "契约完整"
+                                    : "需要补全"}
+                                </Tag>
+                              </Space>
+                            }
                             description={candidate.summary || candidate.rationale}
                           />
                         </List.Item>
@@ -632,8 +756,10 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                   {(actionCatalogQuery.data ?? []).map((item) => (
                     <article className="project-action-card" key={item.action_type}>
                       <div>
-                        {item.action_type === "readme" ||
-                        item.action_type === "documentation" ? (
+                        {item.action_type === "git_workspace" ? (
+                          <BranchesOutlined />
+                        ) : item.action_type === "readme" ||
+                          item.action_type === "documentation" ? (
                           <FileTextOutlined />
                         ) : (
                           <ToolOutlined />
@@ -641,6 +767,18 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                         <strong>{item.title}</strong>
                       </div>
                       <p>{item.description}</p>
+                      {!item.available && item.blockers.length > 0 && (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          message="尚未满足执行条件"
+                          description={item.blockers.join("；")}
+                        />
+                      )}
+                      {item.readiness.warnings &&
+                        item.readiness.warnings.length > 0 && (
+                          <small>{item.readiness.warnings.join("；")}</small>
+                        )}
                       {item.latest_run && (
                         <small>
                           最近：{item.latest_run.stage} ·{" "}
@@ -653,6 +791,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                       <Button
                         size="small"
                         type="primary"
+                        disabled={!item.available}
                         onClick={() => {
                           setSelectedAction(item);
                           setActionInstruction("");
@@ -664,6 +803,44 @@ export function ProjectOverviewTabs({ projectId }: Props) {
                     </article>
                   ))}
                 </div>
+                <Divider />
+                <Space>
+                  <strong>机器接口清单</strong>
+                  <Button
+                    size="small"
+                    loading={rebuildInterfaceContracts.isPending}
+                    onClick={() => rebuildInterfaceContracts.mutate()}
+                  >
+                    重建
+                  </Button>
+                  <Tag>
+                    接口 {interfaceContractsQuery.data?.interfaces.length ?? 0}
+                  </Tag>
+                  <Tag color="warning">
+                    待联调{" "}
+                    {interfaceContractsQuery.data?.deferred_interfaces.length ?? 0}
+                  </Tag>
+                </Space>
+                <List
+                  size="small"
+                  dataSource={
+                    interfaceContractsQuery.data?.deferred_interfaces ?? []
+                  }
+                  locale={{ emptyText: "没有待联调接口桩" }}
+                  renderItem={(item) => (
+                    <List.Item>
+                      <List.Item.Meta
+                        title={
+                          <Space>
+                            <span>{item.interface_id}</span>
+                            <Tag>{item.status}</Tag>
+                          </Space>
+                        }
+                        description={`${item.signature} · ${item.stub_paths.join(", ")}`}
+                      />
+                    </List.Item>
+                  )}
+                />
                 <Divider />
                 <strong>任务历史</strong>
                 <List
@@ -889,11 +1066,15 @@ export function ProjectOverviewTabs({ projectId }: Props) {
             ),
           }))}
         />
-        {(actionDraft?.plan.commands.length ?? 0) > 0 && (
+        {(actionDraft?.plan.validation.commands.length ?? 0) > 0 && (
           <>
             <Divider />
             <strong>验证命令</strong>
-            <pre>{actionDraft?.plan.commands.join("\n")}</pre>
+            <pre>
+              {actionDraft?.plan.validation.commands
+                .map((item) => item.command)
+                .join("\n")}
+            </pre>
           </>
         )}
         {(actionDraft?.plan.capability_changes?.length ?? 0) > 0 && (
@@ -919,7 +1100,7 @@ export function ProjectOverviewTabs({ projectId }: Props) {
       <Modal
         title={
           acceptingCandidateId
-            ? "审核能力候选"
+            ? "检查并加入共享能力"
             : editingShared
               ? "编辑共享能力"
               : "添加共享能力"
@@ -933,12 +1114,32 @@ export function ProjectOverviewTabs({ projectId }: Props) {
           setAcceptingCandidateId(undefined);
         }}
       >
+        {acceptingCandidateId && (
+          <Alert
+            type="info"
+            showIcon
+            message="确认此能力的真实调用契约"
+            description="接受并不代表执行代码或批准命令；它只是把能力加入项目共享目录。缺少入口或调用方式时会先保存为“待补全”，后续不会注入实现任务上下文。"
+          />
+        )}
         <Form form={form} layout="vertical" initialValues={emptyShared}>
           <Form.Item name="name" label="名称" rules={[{ required: true }]}>
             <Input />
           </Form.Item>
           <Form.Item name="category" label="类别">
             <Select options={categoryOptions} />
+          </Form.Item>
+          <Form.Item
+            name="status"
+            label="上下文可用状态"
+            extra="只有“可用”能力会按当前任务需要加入后续设计和实现上下文；信息不完整时请选择“待补全”。"
+          >
+            <Select
+              options={[
+                { value: "ready", label: "可用" },
+                { value: "needs_review", label: "待补全" },
+              ]}
+            />
           </Form.Item>
           <Form.Item name="signature" label="签名 / 值">
             <Input />

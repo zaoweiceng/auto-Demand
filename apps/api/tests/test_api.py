@@ -4,16 +4,24 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.db import SessionLocal
-from app.main import app, recover_interrupted_implementations
+from app.main import (
+    app,
+    recover_interrupted_implementation_previews,
+    recover_interrupted_implementations,
+)
 from app.models import (
+    DesignEdge,
     DesignExpansionRun,
     DesignNode,
     DesignScope,
     DesignStatus,
+    ImplementationBatch,
     ImplementationRun,
     Job,
     JobStatus,
     Project,
+    ProjectBriefRevision,
+    ProjectPlanRevision,
     RuntimeSession,
     SharedCapability,
     StartupConfig,
@@ -63,6 +71,175 @@ def test_project_creation_and_listing(tmp_path: Path):
         projects = client.get("/api/v1/projects")
         assert projects.status_code == 200
         assert [item["id"] for item in projects.json()] == [project["id"]]
+
+
+def test_new_project_creation_ignores_system_temporary_files(tmp_path: Path):
+    target = tmp_path / "generated-project"
+    target.mkdir()
+    (target / ".DS_Store").write_text("finder metadata")
+    (target / "Thumbs.db").write_text("windows thumbnail cache")
+    (target / ".directory").write_text("linux folder metadata")
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/projects",
+            json={
+                "name": "Generated Project",
+                "goal": "Validate the local project workflow",
+                "path": str(target),
+                "kind": "new",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert not (target / ".DS_Store").exists()
+    assert not (target / "Thumbs.db").exists()
+    assert not (target / ".directory").exists()
+    assert ".DS_Store" in (target / ".gitignore").read_text()
+    assert "Thumbs.db" in (target / ".gitignore").read_text()
+    assert ".directory" in (target / ".gitignore").read_text()
+    assert git_status(target)["dirty"] is False
+
+
+def test_project_design_export_can_seed_new_project(db, tmp_path: Path):
+    project = Project(
+        name="日志平台",
+        slug="log-platform",
+        goal="集中查询日志",
+        description="只包含设计信息",
+        path=str(tmp_path / "source"),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        ProjectBriefRevision(
+            project_id=project.id,
+            revision=1,
+            content={"summary": "日志平台简报", "requirements": ["查询日志"]},
+        )
+    )
+    db.add(
+        ProjectPlanRevision(
+            project_id=project.id,
+            revision=1,
+            content={"summary": "先设计后实现", "phases": []},
+        )
+    )
+    db.add(
+        TechnologyRoute(
+            project_id=project.id,
+            revision=1,
+            status="approved",
+            content={
+                "summary": "使用 SQLite 保存日志",
+                "items": [
+                    {
+                        "category": "database",
+                        "name": "数据库",
+                        "choice": "SQLite",
+                        "purpose": "本地持久化",
+                    }
+                ],
+            },
+        )
+    )
+    db.add(
+        SharedCapability(
+            project_id=project.id,
+            stable_key="capability:api:rpc",
+            category="api",
+            name="RPC 日志服务",
+            summary="日志写入与查询",
+            provider="design",
+            status="ready",
+            implementation_status="planned",
+            instructions={"signature": "WriteLog(entry)"},
+        )
+    )
+    root = DesignScope(
+        project_id=project.id,
+        name="日志平台",
+        status=DesignStatus.approved,
+        revision=1,
+    )
+    db.add(root)
+    db.flush()
+    layer = DesignNode(
+        scope_id=root.id,
+        node_key="service_layer",
+        kind="system",
+        label="业务服务层",
+        description="承载日志业务能力",
+        details={"architecture_role": "layer", "architecture_layer": "backend"},
+        position={"x": 80, "y": 80},
+        has_children=True,
+    )
+    module = DesignNode(
+        scope_id=root.id,
+        node_key="log_query_service",
+        kind="service",
+        label="日志查询服务",
+        description="提供日志查询",
+        details={"architecture_role": "module", "architecture_layer": "backend"},
+        position={"x": 48, "y": 122},
+        parent_node_id="service_layer",
+        has_children=True,
+    )
+    root.nodes.extend([layer, module])
+    db.flush()
+    child = DesignScope(
+        project_id=project.id,
+        parent_scope_id=root.id,
+        source_node_id=layer.id,
+        name="业务服务层",
+        depth=1,
+        status=DesignStatus.awaiting_approval,
+    )
+    db.add(child)
+    db.flush()
+    child.nodes.append(
+        DesignNode(
+            node_key="log_query_service",
+            kind="service",
+            label="日志查询服务",
+            description="继承层内模块",
+            details={"architecture_role": "module"},
+            position={"x": 80, "y": 100},
+            has_children=True,
+        )
+    )
+    root.edges.append(
+        DesignEdge(source_node_key="service_layer", target_node_key="log_query_service")
+    )
+    db.commit()
+
+    with TestClient(app) as client:
+        exported = client.get(f"/api/v1/projects/{project.id}/design-export")
+        assert exported.status_code == 200, exported.text
+        payload = exported.json()
+        assert "files" not in payload
+        assert payload["technology"]["summary"] == "使用 SQLite 保存日志"
+        response = client.post(
+            "/api/v1/projects",
+            json={
+                "name": "导入的日志平台",
+                "goal": "复用设计",
+                "description": "从 JSON 导入",
+                "path": str(tmp_path / "imported"),
+                "kind": "new",
+                "design_import": payload,
+            },
+        )
+        assert response.status_code == 200, response.text
+        imported = response.json()
+        scopes = client.get(f"/api/v1/projects/{imported['id']}/scopes")
+        technology = client.get(f"/api/v1/projects/{imported['id']}/technology")
+        capabilities = client.get(f"/api/v1/projects/{imported['id']}/capabilities")
+
+    assert [scope["name"] for scope in scopes.json()] == ["日志平台", "业务服务层"]
+    assert technology.json()["content"]["items"][0]["choice"] == "SQLite"
+    assert capabilities.json()[0]["name"] == "RPC 日志服务"
 
 
 def test_restart_interruption_becomes_retryable_and_unlocks_scope(
@@ -133,6 +310,67 @@ def test_restart_interruption_becomes_retryable_and_unlocks_scope(
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "queued"
     assert response.json()["attempts"] == 0
+
+
+def test_restart_interrupted_preview_becomes_retryable_batch(monkeypatch, db, tmp_path: Path):
+    monkeypatch.setattr(
+        "app.routers.implementations.asyncio.create_task",
+        lambda coro: coro.close(),
+    )
+    project = Project(
+        name="Preview Restart Recovery",
+        slug="preview-restart-recovery",
+        goal="Recover interrupted preview generation",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="展示层",
+        status=DesignStatus.approved,
+    )
+    db.add(scope)
+    db.flush()
+    batch = ImplementationBatch(
+        project_id=project.id,
+        root_scope_id=scope.id,
+        status="planning",
+        design_snapshot={"scopes": [{"scope_id": scope.id, "name": scope.name}]},
+        impact_analysis={"summary": "正在生成递归实现计划", "affected": []},
+    )
+    db.add(batch)
+    db.flush()
+    job = Job(
+        project_id=project.id,
+        kind="implementation_preview",
+        status=JobStatus.running,
+        progress=40,
+        message="正在生成计划",
+        result={"batch_id": batch.id, "scope_id": scope.id},
+    )
+    db.add(job)
+    db.commit()
+
+    recover_interrupted_implementation_previews(db)
+    db.commit()
+    db.refresh(batch)
+    db.refresh(job)
+
+    assert batch.status == "failed"
+    assert "应用重启导致任务中断" in batch.impact_analysis["summary"]
+    assert job.status == JobStatus.interrupted
+    assert "重试生成" in job.message
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/implementation-batches/{batch.id}/retry-preview",
+            json={"instruction": "按中断前上下文重新生成"},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "planning"
 
 
 def test_implemented_scope_edit_becomes_incremental_change(db, tmp_path: Path):
@@ -814,8 +1052,10 @@ def test_failed_validation_records_command_details(db, tmp_path: Path):
         plan={
             "summary": "validation",
             "files": [{"path": "src/app.js", "action": "create", "content": "console.log('ok')"}],
-            "commands": ["test -f missing.txt"],
-            "tests": [],
+            "validation": {
+                "mode": "component",
+                "commands": [{"command": "test -f missing.txt"}],
+            },
         },
         summary="validation",
     )
@@ -884,6 +1124,10 @@ def test_dirty_git_workspace_does_not_lock_design(db, tmp_path: Path):
 
 
 def test_project_initialization_is_idempotent_and_committed(db, tmp_path: Path):
+    run_git(tmp_path, "init")
+    (tmp_path / ".DS_Store").write_text("finder metadata")
+    (tmp_path / "Desktop.ini").write_text("windows folder metadata")
+    (tmp_path / "notes.txt~").write_text("editor backup")
     project = Project(
         name="Initialized Project",
         slug="initialized-project",
@@ -932,6 +1176,12 @@ def test_project_initialization_is_idempotent_and_committed(db, tmp_path: Path):
 
     assert run.status == JobStatus.completed
     assert run.commit_sha
+    assert not (tmp_path / ".DS_Store").exists()
+    assert not (tmp_path / "Desktop.ini").exists()
+    assert not (tmp_path / "notes.txt~").exists()
+    assert ".DS_Store" in (tmp_path / ".gitignore").read_text()
+    assert "Desktop.ini" in (tmp_path / ".gitignore").read_text()
+    assert "*~" in (tmp_path / ".gitignore").read_text()
     assert (tmp_path / "README.md").read_text() == "# Initialized Project\n"
     assert (tmp_path / "src" / ".gitkeep").is_file()
     assert git_status(tmp_path)["dirty"] is False
@@ -1001,8 +1251,10 @@ def test_first_implementation_initializes_and_failure_does_not_dirty_main(
                     "content": "VALUE = 1\n",
                 }
             ],
-            "commands": ["test -f missing.txt"],
-            "tests": [],
+            "validation": {
+                "mode": "component",
+                "commands": [{"command": "test -f missing.txt"}],
+            },
         },
         summary="Fail validation",
     )

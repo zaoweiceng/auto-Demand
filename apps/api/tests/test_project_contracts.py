@@ -114,6 +114,42 @@ def test_contract_paths_require_explicit_contract_changes(db, tmp_path: Path):
         validate_plan_contract_boundaries(db, project, scope, plan)
 
 
+def test_typescript_config_is_project_contract_path(db, tmp_path: Path):
+    project = Project(
+        name="Config ownership",
+        slug="config-ownership",
+        goal="Protect shared config",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="Log badge",
+        status=DesignStatus.approved,
+    )
+    db.add(scope)
+    db.flush()
+    plan = ImplementationPlan(
+        summary="修改 TypeScript 配置",
+        files=[
+            {
+                "path": "frontend/tsconfig.json",
+                "action": "update",
+                "content": '{"compilerOptions":{"strict":true}}\n',
+            }
+        ],
+        commands=[],
+        tests=[],
+        owned_paths=["frontend/src/logs"],
+    )
+
+    assert is_contract_path("frontend/tsconfig.json")
+    with pytest.raises(ValueError, match="contract_changes"):
+        validate_plan_contract_boundaries(db, project, scope, plan)
+
+
 def test_stale_plan_is_regenerated_against_current_contract(
     monkeypatch,
     db,

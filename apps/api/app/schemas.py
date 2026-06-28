@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 from app.models import DesignStatus, JobStatus
 
@@ -25,6 +25,8 @@ class ProviderWrite(BaseModel):
     base_url: HttpUrl
     model_name: str = Field(min_length=1, max_length=200)
     api_key: str | None = Field(default=None, min_length=1)
+    context_window_tokens: int = Field(default=128000, ge=4096, le=2_000_000)
+    output_reserve_tokens: int = Field(default=8000, ge=512, le=200_000)
 
 
 class ProviderRead(ORMModel):
@@ -33,6 +35,8 @@ class ProviderRead(ORMModel):
     base_url: str
     model_name: str
     is_active: bool
+    context_window_tokens: int
+    output_reserve_tokens: int
     has_api_key: bool = False
     last_error: str | None = None
 
@@ -46,6 +50,51 @@ class CapabilityInstructions(BaseModel):
     input_example: Any | None = None
     output_schema: Any | None = None
     extras: dict[str, Any] = Field(default_factory=dict)
+
+
+CAPABILITY_CATEGORIES = {
+    "function",
+    "interface",
+    "api",
+    "type",
+    "variable",
+    "external_api",
+    "external_grpc",
+    "external_graphql",
+    "external_websocket",
+    "external_webhook",
+    "external_message_queue",
+    "external_database",
+    "external_cache",
+    "external_object_storage",
+    "external_file_transfer",
+    "external_function",
+    "external_sdk",
+    "other",
+}
+
+
+def normalize_capability_category(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    normalized = value.strip().casefold().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "project_api": "api",
+        "api": "api",
+        "grpc": "external_grpc",
+        "graphql": "external_graphql",
+        "websocket": "external_websocket",
+        "webhook": "external_webhook",
+        "message_queue": "external_message_queue",
+        "database": "external_database",
+        "cache": "external_cache",
+        "object_storage": "external_object_storage",
+        "file_transfer": "external_file_transfer",
+        "sdk": "external_sdk",
+        "项目_api": "api",
+        "外部_api": "external_api",
+    }
+    return aliases.get(normalized, normalized)
 
 
 class SharedCapabilityWrite(BaseModel):
@@ -78,9 +127,14 @@ class SharedCapabilityWrite(BaseModel):
     implementation_status: Literal["planned", "implemented"] = "planned"
     instructions: CapabilityInstructions = Field(default_factory=CapabilityInstructions)
 
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value: Any) -> Any:
+        return normalize_capability_category(value)
+
     @model_validator(mode="after")
     def validate_capability(self) -> "SharedCapabilityWrite":
-        if self.category.startswith("external_"):
+        if self.category.startswith("external_") and self.status == "ready":
             if not self.instructions.location.strip():
                 raise ValueError("外部能力必须提供入口地址、连接引用或模块位置")
             if not self.instructions.call_instructions.strip():
@@ -101,7 +155,7 @@ class SharedCapabilityWrite(BaseModel):
             for key, label in required_extras.get(self.category, {}).items()
             if not str(self.instructions.extras.get(key, "")).strip()
         ]
-        if missing:
+        if missing and self.status == "ready":
             raise ValueError(f"该外部能力还需要提供：{'、'.join(missing)}")
         forbidden = {"password", "api_key", "access_token", "secret", "credential"}
         exposed = [
@@ -122,6 +176,7 @@ class ProjectCreate(BaseModel):
     kind: Literal["new", "existing"] = "new"
     share_repository_context: bool = False
     capabilities: list[SharedCapabilityWrite] = Field(default_factory=list)
+    design_import: "ProjectDesignExport | None" = None
 
 
 class ProjectUpdate(BaseModel):
@@ -196,6 +251,60 @@ class TechnologyRouteUpdate(BaseModel):
     content: TechnologyContent
 
 
+class DesignExportNode(BaseModel):
+    export_id: str | None = None
+    key: str
+    kind: str
+    label: str
+    description: str = ""
+    details: dict[str, Any] = Field(default_factory=dict)
+    position: dict[str, Any] = Field(default_factory=dict)
+    parent_node_id: str | None = None
+    has_children: bool = False
+
+
+class DesignExportEdge(BaseModel):
+    source: str
+    target: str
+    label: str = ""
+    kind: str = "dependency"
+
+
+class DesignExportScope(BaseModel):
+    export_id: str | None = None
+    parent_scope_export_id: str | None = None
+    source_node_export_id: str | None = None
+    name: str
+    depth: int = 0
+    status: str = "awaiting_approval"
+    revision: int = 1
+    viewport: dict[str, Any] | None = None
+    implementation_status: str = "not_started"
+    nodes: list[DesignExportNode] = Field(default_factory=list)
+    edges: list[DesignExportEdge] = Field(default_factory=list)
+
+
+class ProjectDesignMetadata(BaseModel):
+    name: str
+    goal: str = ""
+    description: str = ""
+
+
+class ProjectDesignGraphExport(BaseModel):
+    scopes: list[DesignExportScope] = Field(default_factory=list)
+
+
+class ProjectDesignExport(BaseModel):
+    schema_version: int = 1
+    project: ProjectDesignMetadata
+    brief: dict[str, Any] | None = None
+    plan: dict[str, Any] | None = None
+    technology: TechnologyContent | None = None
+    technology_status: Literal["draft", "approved"] = "draft"
+    capabilities: list[SharedCapabilityWrite] = Field(default_factory=list)
+    design: ProjectDesignGraphExport = Field(default_factory=ProjectDesignGraphExport)
+
+
 class NodePayload(BaseModel):
     key: str
     kind: Literal[
@@ -208,6 +317,7 @@ class NodePayload(BaseModel):
         "external",
         "function",
         "type",
+        "variable",
     ]
     label: str
     description: str = ""
@@ -343,16 +453,41 @@ class OperationLogWrite(BaseModel):
     result: Any | None = None
 
 
+class ValidationCommand(BaseModel):
+    command: str
+    purpose: str = ""
+    paths: list[str] = Field(default_factory=list)
+    interface_ids: list[str] = Field(default_factory=list)
+
+
+class ValidationSpec(BaseModel):
+    mode: Literal["component", "project_maintenance", "project_integration"]
+    commands: list[ValidationCommand] = Field(default_factory=list)
+    test_paths: list[str] = Field(default_factory=list)
+    owned_paths: list[str] = Field(default_factory=list)
+    interface_ids: list[str] = Field(default_factory=list)
+
+
+class InterfaceContractRef(BaseModel):
+    interface_id: str = Field(min_length=1, max_length=300)
+    owner_scope_id: str | None = None
+    signature: str = ""
+    status: Literal["planned", "stubbed", "implemented", "unknown"] = "planned"
+    evidence_paths: list[str] = Field(default_factory=list)
+    consumers: list[str] = Field(default_factory=list)
+
+
 class ImplementationPlan(BaseModel):
     title: str = Field(default="", max_length=200)
     summary: str
     files: list[dict[str, Any]]
-    commands: list[str]
-    tests: list[str]
+    validation: ValidationSpec = Field(
+        default_factory=lambda: ValidationSpec(mode="component")
+    )
     owned_paths: list[str] = Field(default_factory=list)
     contract_changes: list[str] = Field(default_factory=list)
-    provides: list[str] = Field(default_factory=list)
-    requires: list[str] = Field(default_factory=list)
+    provides: list[InterfaceContractRef] = Field(default_factory=list)
+    requires: list[InterfaceContractRef] = Field(default_factory=list)
     capability_refs: list[str] = Field(default_factory=list)
 
 
@@ -371,6 +506,23 @@ class CommandRiskDecision(BaseModel):
 
 class CommandRiskAssessment(BaseModel):
     decisions: list[CommandRiskDecision]
+
+
+class ValidationContextPathDecision(BaseModel):
+    path: str
+    allow: bool
+    reason: str
+    classification: Literal[
+        "task_area",
+        "project_context",
+        "shared_contract",
+        "other_module",
+        "unsafe",
+    ] = "project_context"
+
+
+class ValidationContextPathAssessment(BaseModel):
+    decisions: list[ValidationContextPathDecision]
 
 
 class ImplementationRepairPlan(BaseModel):
@@ -475,7 +627,9 @@ class ProjectActionPlan(BaseModel):
     title: str = Field(max_length=200)
     summary: str
     files: list[dict[str, Any]]
-    commands: list[str] = Field(default_factory=list)
+    validation: ValidationSpec = Field(
+        default_factory=lambda: ValidationSpec(mode="project_maintenance")
+    )
     impact_analysis: dict[str, Any] = Field(default_factory=dict)
     capability_changes: list[CapabilityChange] = Field(default_factory=list)
     diagnosis: dict[str, Any] = Field(default_factory=dict)
@@ -551,6 +705,8 @@ class ProjectActionCatalogItem(BaseModel):
     description: str
     button_label: str
     available: bool = True
+    blockers: list[str] = Field(default_factory=list)
+    readiness: dict[str, Any] = Field(default_factory=dict)
     requires_license: bool = False
     targets_exist: bool = False
     latest_run: ProjectActionRead | None = None
@@ -739,6 +895,12 @@ class ExtractedCapability(BaseModel):
     provider: str = ""
     instructions: dict[str, Any] = Field(default_factory=dict)
     rationale: str = ""
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value: Any) -> Any:
+        normalized = normalize_capability_category(value)
+        return normalized if normalized in CAPABILITY_CATEGORIES else "other"
 
 
 class CapabilityExtraction(BaseModel):

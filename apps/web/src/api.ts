@@ -8,11 +8,13 @@ import type {
   ImplementationRun,
   ImplementationBatch,
   ImplementationTask,
+  InterfaceContractDocument,
   Job,
-  Project,
-  ProjectActionCatalogItem,
-  ProjectActionRun,
-  ProjectInitializationRun,
+	  Project,
+	  ProjectActionCatalogItem,
+	  ProjectActionRun,
+	  ProjectDesignExport,
+	  ProjectInitializationRun,
   Provider,
   RepositoryAnalysis,
   ScopeGraph,
@@ -42,6 +44,44 @@ export class ApiError extends Error {
   }
 }
 
+function formatLocation(value: unknown): string {
+  if (!Array.isArray(value)) return "";
+  return value
+    .filter((item) => item !== "body" && item !== "query" && item !== "path")
+    .map((item) => String(item))
+    .join(".");
+}
+
+export function formatApiErrorDetail(detail: unknown, fallback: string): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const items = detail
+      .map((item) => formatApiErrorDetail(item, ""))
+      .filter(Boolean);
+    return items.length ? items.join("；") : fallback;
+  }
+  if (detail && typeof detail === "object") {
+    const record = detail as Record<string, unknown>;
+    const message =
+      typeof record.msg === "string"
+        ? record.msg
+        : typeof record.message === "string"
+          ? record.message
+          : undefined;
+    if (message) {
+      const location = formatLocation(record.loc);
+      return location ? `${location}: ${message}` : message;
+    }
+    if ("detail" in record) return formatApiErrorDetail(record.detail, fallback);
+    try {
+      return JSON.stringify(record);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
 async function request<T>(
   path: string,
   options?: RequestInit,
@@ -65,7 +105,7 @@ async function request<T>(
       let message = response.statusText;
       try {
         const body = await response.json();
-        message = body.detail ?? message;
+        message = formatApiErrorDetail(body.detail ?? body.message ?? body, message);
       } catch {
         // Keep the HTTP status text when the response is not JSON.
       }
@@ -105,6 +145,8 @@ export const api = {
         base_url: provider.base_url,
         model_name: provider.model_name,
         api_key: provider.api_key || undefined,
+        context_window_tokens: provider.context_window_tokens ?? 128000,
+        output_reserve_tokens: provider.output_reserve_tokens ?? 8000,
       }),
     }),
   projects: () => request<Project[]>("/projects"),
@@ -113,9 +155,10 @@ export const api = {
     goal: string;
     description: string;
     path?: string;
-    kind: "new" | "existing";
-    share_repository_context?: boolean;
-    capabilities?: Array<{
+	    kind: "new" | "existing";
+	    share_repository_context?: boolean;
+	    design_import?: ProjectDesignExport;
+	    capabilities?: Array<{
       category: SharedCapability["category"];
       name: string;
       summary?: string;
@@ -130,8 +173,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  deleteProject: (projectId: string) =>
-    request<void>(`/projects/${projectId}`, { method: "DELETE" }),
+	  deleteProject: (projectId: string) =>
+	    request<void>(`/projects/${projectId}`, { method: "DELETE" }),
+	  exportProjectDesign: (projectId: string) =>
+	    request<ProjectDesignExport>(`/projects/${projectId}/design-export`),
   projectInitialization: (projectId: string) =>
     request<ProjectInitializationRun>(
       `/projects/${projectId}/initialization`,
@@ -144,6 +189,15 @@ export const api = {
   projectActionCatalog: (projectId: string) =>
     request<ProjectActionCatalogItem[]>(
       `/projects/${projectId}/actions/catalog`,
+    ),
+  interfaceContracts: (projectId: string) =>
+    request<InterfaceContractDocument>(
+      `/projects/${projectId}/interface-contracts`,
+    ),
+  rebuildInterfaceContracts: (projectId: string) =>
+    request<InterfaceContractDocument>(
+      `/projects/${projectId}/interface-contracts/rebuild`,
+      { method: "POST" },
     ),
   projectActions: (projectId: string) =>
     request<ProjectActionRun[]>(`/projects/${projectId}/project-actions`),
@@ -288,9 +342,22 @@ export const api = {
     ),
   implementationBatch: (batchId: string) =>
     request<ImplementationBatch>(`/implementation-batches/${batchId}`),
+  retryImplementationBatchPreview: (batchId: string, instruction = "") =>
+    request<ImplementationBatch>(
+      `/implementation-batches/${batchId}/retry-preview`,
+      {
+        method: "POST",
+        body: JSON.stringify({ instruction }),
+      },
+    ),
   approveImplementationBatch: (batchId: string) =>
     request<ImplementationBatch>(
       `/implementation-batches/${batchId}/approve`,
+      { method: "POST" },
+    ),
+  approveImplementationBatchScope: (batchId: string, scopeId: string) =>
+    request<ImplementationBatch>(
+      `/implementation-batches/${batchId}/scopes/${scopeId}/approve`,
       { method: "POST" },
     ),
   regenerateImplementationBatchScope: (

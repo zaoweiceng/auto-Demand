@@ -40,28 +40,37 @@ from app.schemas import (
     ImplementationRepairPlan,
     ImplementationSolutionOptions,
     RepairCommand,
+    ValidationCommand,
+    ValidationContextPathAssessment,
 )
 from app.services.capabilities import (
+    capability_details,
     consolidate_project_capabilities,
     reconcile_capabilities_from_repository,
     select_capabilities,
 )
+from app.services.context import ContextSection, TaskContextAssembler
 from app.services.design import (
     active_provider,
     can_implement,
     graph_snapshot,
     latest_technology,
+    sync_shared_resources_from_scope,
 )
 from app.services.initialization import ensure_project_initialized
+from app.services.interface_contracts import (
+    latest_interface_document,
+    rebuild_interface_document,
+    resolve_deferred_interfaces_for_provider,
+    synchronize_deferred_interfaces,
+)
 from app.services.llm import OpenAICompatibleClient
 from app.services.project_contracts import (
-    build_contract_snapshot,
     current_commit,
     ensure_project_contract,
     is_contract_path,
-    project_validation_commands,
-    validate_contract_snapshot,
     validate_local_references,
+    validate_scoped_contract_files,
 )
 from app.services.prompts import (
     COMMAND_AUTO_REVIEW_PROMPT,
@@ -74,6 +83,7 @@ from app.services.prompts import (
     IMPLEMENTATION_REPAIR_PROMPT,
     IMPLEMENTATION_SOLUTION_OPTIONS_PROMPT,
     PRODUCT_DESIGNER,
+    VALIDATION_CONTEXT_PATH_PROMPT,
 )
 from app.services.repository_diagnostics import (
     build_repository_diagnostic_bundle,
@@ -86,6 +96,7 @@ from app.services.workspace import (
     GitWorktreeTransaction,
     ensure_within,
     git_status,
+    remove_transient_system_files,
     scan_repository,
 )
 
@@ -187,6 +198,100 @@ def plan_fingerprint(plan: ImplementationPlan | dict[str, Any]) -> str:
     ).hexdigest()
 
 
+def design_capability_refs(scope: DesignScope) -> list[str]:
+    refs: list[str] = []
+    for node in scope.nodes:
+        details = node.details or {}
+        for key in details.get("capability_refs", []) or []:
+            stable_key = str(key or "").strip()
+            if stable_key:
+                refs.append(stable_key)
+    return list(dict.fromkeys(refs))
+
+
+def materialize_design_capability_refs(db: Session, scope: DesignScope) -> None:
+    refs = design_capability_refs(scope)
+    if not refs:
+        return
+    existing = set(
+        db.scalars(
+            select(SharedCapability.stable_key).where(
+                SharedCapability.project_id == scope.project_id,
+                SharedCapability.stable_key.in_(refs),
+            )
+        ).all()
+    )
+    for stable_key in refs:
+        if stable_key in existing:
+            continue
+        parts = stable_key.split(":")
+        category = (
+            parts[1]
+            if len(parts) >= 3
+            and parts[0] == "capability"
+            and parts[1]
+            in {
+                "function",
+                "interface",
+                "api",
+                "type",
+                "variable",
+                "external_api",
+                "external_grpc",
+                "external_graphql",
+                "external_websocket",
+                "external_webhook",
+                "external_message_queue",
+                "external_database",
+                "external_cache",
+                "external_object_storage",
+                "external_file_transfer",
+                "external_function",
+                "external_sdk",
+                "other",
+            }
+            else "other"
+        )
+        db.add(
+            SharedCapability(
+                project_id=scope.project_id,
+                stable_key=stable_key,
+                category=category,
+                name=f"设计引用共享能力 {stable_key}",
+                summary="由已确认设计中的 capability_refs 自动补全的共享契约占位。",
+                provider=scope.name,
+                source="design",
+                status="needs_review",
+                implementation_status="planned",
+                instructions={
+                    "contract_role": "design_constraint",
+                    "usage_semantics": (
+                        "该共享能力来自设计引用，是调用者和实现者需要遵循的契约；"
+                        "待确认状态不代表禁止引用，只表示契约细节仍需补充。"
+                    ),
+                    "implementation_requirement": (
+                        "implementation_status 表示代码落地进度，不影响契约可见性。"
+                    ),
+                },
+            )
+        )
+
+
+def merge_capability_contexts(
+    selected: list[dict[str, Any]],
+    design_referenced: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in [*selected, *design_referenced]:
+        stable_key = str(item.get("stable_key") or "").strip()
+        if not stable_key or stable_key in seen:
+            continue
+        seen.add(stable_key)
+        merged.append(item)
+    return merged
+
+
 def infer_owned_paths(plan: ImplementationPlan) -> list[str]:
     paths: set[str] = set()
     contract_changes = set(plan.contract_changes)
@@ -197,6 +302,188 @@ def infer_owned_paths(plan: ImplementationPlan) -> list[str]:
         path = Path(raw_path)
         paths.add(path.parts[0] if len(path.parts) == 1 else "/".join(path.parts[:2]))
     return sorted(paths)
+
+
+def normalize_contract_changes(plan: ImplementationPlan) -> ImplementationPlan:
+    contract_changes = set(plan.contract_changes)
+    for item in plan.files:
+        path = str(item.get("path") or "")
+        if path and is_contract_path(path):
+            contract_changes.add(path)
+    if contract_changes != set(plan.contract_changes):
+        plan.contract_changes = sorted(contract_changes)
+    return plan
+
+
+def strip_captured_output_redirection(command: str) -> str:
+    return re.sub(
+        r"\s*(?:[12]?>>?\s*/dev/null|[12]?>&\d+|&>\s*/dev/null)\b",
+        "",
+        command,
+    ).strip()
+
+
+def strip_success_fallback(command: str) -> str:
+    return re.sub(r"\s*\|\|\s*(?:true|:|exit\s+0)\s*$", "", command).strip()
+
+
+def split_shell_sequence(command: str) -> list[str]:
+    segments: list[str] = []
+    current: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            current.append(char)
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            current.append(char)
+            index += 1
+            continue
+        if char == ";":
+            segment = "".join(current).strip()
+            if segment:
+                segments.append(segment)
+            current = []
+            index += 1
+            continue
+        if char == "&" and index + 1 < len(command) and command[index + 1] == "&":
+            segment = "".join(current).strip()
+            if segment:
+                segments.append(segment)
+            current = []
+            index += 2
+            continue
+        current.append(char)
+        index += 1
+    segment = "".join(current).strip()
+    if segment:
+        segments.append(segment)
+    return segments
+
+
+def split_validation_command(command: str) -> list[str]:
+    command = strip_captured_output_redirection(command)
+    command = strip_success_fallback(command)
+    segments = split_shell_sequence(command)
+    if len(segments) <= 1:
+        return [command]
+    commands: list[str] = []
+    cwd_segment: str | None = None
+    for segment in segments:
+        if not segment:
+            continue
+        try:
+            argv = shlex.split(segment)
+        except ValueError:
+            return [command]
+        if argv[:1] == ["cd"]:
+            cwd_segment = segment
+            continue
+        commands.append(f"{cwd_segment} && {segment}" if cwd_segment else segment)
+    return commands or ([cwd_segment] if cwd_segment else [command])
+
+
+def normalize_validation_commands(plan: ImplementationPlan) -> ImplementationPlan:
+    normalized: list[ValidationCommand] = []
+    changed = False
+    for item in plan.validation.commands:
+        commands = split_validation_command(item.command)
+        if commands != [item.command]:
+            changed = True
+        for command in commands:
+            normalized.append(item.model_copy(update={"command": command}))
+    if changed:
+        plan.validation.commands = normalized
+    return plan
+
+
+def is_validation_context_path(path: str) -> bool:
+    candidate = Path(path)
+    return is_contract_path(path) or candidate.name in ROOT_ORGANIZATION_FILES
+
+
+def normalize_project_relative_path(path: str, project_root: Path | None = None) -> str:
+    raw_path = str(path or "").strip()
+    if not raw_path:
+        raise ValueError("验证命令包含空路径")
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        if project_root is None:
+            raise ValueError(f"验证命令引用了无法确认归属的绝对路径：{raw_path}")
+        root = project_root.resolve()
+        try:
+            within = ensure_within(root, candidate)
+        except ValueError as exc:
+            raise ValueError(f"验证命令引用了项目目录外路径：{raw_path}") from exc
+        return within.relative_to(root).as_posix() or "."
+    normalized = Path(raw_path).as_posix().rstrip("/")
+    if ".." in Path(normalized).parts:
+        raise ValueError(f"验证命令引用了项目目录外相对路径：{raw_path}")
+    return normalized or "."
+
+
+def external_validation_paths(
+    plan: ImplementationPlan,
+    project_root: Path | None,
+) -> list[str]:
+    declared_boundaries = set([*plan.owned_paths, *plan.validation.owned_paths])
+    paths: list[str] = []
+    for item in plan.validation.commands:
+        for raw_path in item.paths:
+            path = normalize_project_relative_path(raw_path, project_root)
+            if any(path_is_within_boundary(path, boundary) for boundary in declared_boundaries):
+                continue
+            paths.append(path)
+    return list(dict.fromkeys(paths))
+
+
+async def assess_validation_context_paths(
+    project: Project,
+    scope: DesignScope,
+    plan: ImplementationPlan,
+    client: OpenAICompatibleClient,
+    repository_context: str,
+) -> set[str]:
+    paths = external_validation_paths(plan, Path(project.path))
+    if not paths:
+        return set()
+    result = await client.complete_json(
+        system=PRODUCT_DESIGNER.format(language=ui_language_name()),
+        prompt=VALIDATION_CONTEXT_PATH_PROMPT.format(
+            project=json.dumps(
+                {
+                    "name": project.name,
+                    "goal": project.goal,
+                    "description": project.description,
+                    "path": project.path,
+                },
+                ensure_ascii=False,
+            ),
+            scope=json.dumps(graph_snapshot(scope), ensure_ascii=False),
+            plan=json.dumps(plan.model_dump(), ensure_ascii=False)[:30_000],
+            paths=json.dumps(paths, ensure_ascii=False),
+            repository=repository_context,
+            language=ui_language_name(),
+        ),
+        schema=ValidationContextPathAssessment,
+    )
+    decisions = {item.path: item for item in result.decisions}
+    allowed: set[str] = set()
+    for path in paths:
+        decision = decisions.get(path)
+        if (
+            decision
+            and decision.allow
+            and decision.classification not in {"other_module", "unsafe"}
+        ):
+            allowed.add(path)
+    return allowed
 
 
 def refresh_batch_status(db: Session, run: ImplementationRun) -> None:
@@ -267,10 +554,30 @@ async def analyze_implementation_impact(
         or scope.revision != scope.implemented_revision
     }
     try:
-        result = await OpenAICompatibleClient(active_provider(db)).complete_json(
+        provider = active_provider(db)
+        client = OpenAICompatibleClient(provider)
+        context = await TaskContextAssembler(
+            db,
+            project,
+            provider,
+            client=client,
+        ).assemble(
+            task="分析实现批次影响范围",
+            fixed_prompt_tokens=2000,
+            sections=[
+                ContextSection(
+                    "design",
+                    "候选设计层级",
+                    candidates,
+                    [f"scope:{item['scope_id']}" for item in candidates],
+                    100,
+                )
+            ],
+        )
+        result = await client.complete_json(
             system=PRODUCT_DESIGNER.format(language=ui_language_name()),
             prompt=IMPLEMENTATION_IMPACT_PROMPT.format(
-                scopes=json.dumps(candidates, ensure_ascii=False)[:60_000],
+                scopes=context,
                 language=ui_language_name(),
             ),
             schema=ImplementationImpactAnalysis,
@@ -308,14 +615,15 @@ async def auto_review_pending_commands(
     approvals = pending_approvals(db, run.id)
     if not approvals:
         return []
-    repository = scan_repository(Path(project.path), max_files=300)
     contract = ensure_project_contract(db, project)
     source_commit_sha = current_commit(Path(project.path))
     current_plan_fingerprint = plan_fingerprint(run.plan)
     client = None
+    provider = None
     client_error = ""
     try:
-        client = OpenAICompatibleClient(active_provider(db))
+        provider = active_provider(db)
+        client = OpenAICompatibleClient(provider)
     except Exception as exc:
         client_error = str(exc)
     reviewed: list[ImplementationCommandApproval] = []
@@ -354,34 +662,26 @@ async def auto_review_pending_commands(
             )
         else:
             try:
+                context = await assemble_implementation_recovery_context(
+                    db,
+                    project,
+                    provider,
+                    client,
+                    task="审核组件命令风险",
+                    run=run,
+                    repository_root=Path(project.path),
+                )
                 decision = await client.complete_json(
                     system=PRODUCT_DESIGNER.format(language=ui_language_name()),
                     prompt=COMMAND_AUTO_REVIEW_PROMPT.format(
                         command=approval.command,
                         reason=approval.reason,
                         impact=approval.impact,
-                        plan=json.dumps(run.plan, ensure_ascii=False)[:30_000],
-                        failure=json.dumps(run.last_failure or {}, ensure_ascii=False)[:15_000],
-                        history=json.dumps(
-                            {
-                                "repairs": repair_history(db, run.id),
-                                "commands": [
-                                    {
-                                        "command": item.command,
-                                        "exit_code": item.exit_code,
-                                        "output": (item.output or "")[-4_000:],
-                                    }
-                                    for item in db.scalars(
-                                        select(CommandRun)
-                                        .where(CommandRun.implementation_id == run.id)
-                                        .order_by(CommandRun.created_at)
-                                    ).all()
-                                ],
-                            },
-                            ensure_ascii=False,
-                        )[:20_000],
-                        repository=json.dumps(repository, ensure_ascii=False)[:30_000],
-                        contract=json.dumps(contract.snapshot, ensure_ascii=False)[:20_000],
+                        plan=context,
+                        failure="已包含在任务上下文中。",
+                        history="已包含在任务上下文中。",
+                        repository="已包含在任务上下文中。",
+                        contract="已包含在任务上下文的机器接口清单中。",
                         source_commit_sha=source_commit_sha or "无提交",
                         plan_fingerprint=current_plan_fingerprint,
                         language=ui_language_name(),
@@ -417,9 +717,13 @@ async def generate_implementation_plan(
     allowed, reason = can_implement(db, scope)
     if not allowed:
         raise ValueError(reason)
+    sync_shared_resources_from_scope(db, scope)
+    materialize_design_capability_refs(db, scope)
+    db.flush()
     repository = scan_repository(Path(project.path), max_files=300)
     contract = ensure_project_contract(db, project)
-    client = OpenAICompatibleClient(active_provider(db))
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
     language = ui_language_name()
     capabilities = await select_capabilities(
         db,
@@ -434,6 +738,66 @@ async def generate_implementation_plan(
         ),
         client=client,
     )
+    design_capabilities = capability_details(
+        db,
+        project.id,
+        design_capability_refs(scope),
+        limit=None,
+    )
+    capabilities = merge_capability_contexts(capabilities, design_capabilities)
+    task_context = await TaskContextAssembler(
+        db,
+        project,
+        provider,
+        client=client,
+    ).assemble(
+        task=f"实现组件：{scope.name}",
+        fixed_prompt_tokens=5000,
+        sections=[
+            ContextSection(
+                "repository",
+                "相关仓库结构",
+                repository,
+                ["repository"],
+                90,
+            ),
+            ContextSection(
+                "design",
+                "当前组件设计",
+                graph_snapshot(scope),
+                [f"scope:{scope.id}"],
+                100,
+            ),
+            ContextSection(
+                "design",
+                "技术路线",
+                latest_technology(db, project.id, require_approved=True),
+                ["technology-route"],
+                80,
+            ),
+            ContextSection(
+                "interface_document",
+                "机器接口清单",
+                latest_interface_document(db, project),
+                ["doc/ai-interface-contracts.json"],
+                100,
+            ),
+            ContextSection(
+                "interface_document",
+                "项目契约",
+                contract.snapshot,
+                ["project-contract"],
+                95,
+            ),
+            ContextSection(
+                "design",
+                "共享能力",
+                capabilities,
+                ["shared-capabilities"],
+                70,
+            ),
+        ],
+    )
     plan = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=IMPLEMENTATION_PROMPT.format(
@@ -445,14 +809,11 @@ async def generate_implementation_plan(
                 },
                 ensure_ascii=False,
             ),
-            repository=json.dumps(repository, ensure_ascii=False)[:40_000],
-            design=json.dumps(graph_snapshot(scope), ensure_ascii=False),
-            technology=json.dumps(
-                latest_technology(db, project.id, require_approved=True),
-                ensure_ascii=False,
-            ),
-            shared=json.dumps(capabilities, ensure_ascii=False)[:20_000],
-            contract=json.dumps(contract.snapshot, ensure_ascii=False)[:30_000],
+            repository=task_context,
+            design="已包含在仓库上下文的当前组件设计 section 中。",
+            technology="已包含在仓库上下文的技术路线 section 中。",
+            shared="已包含在仓库上下文的共享能力 section 中。",
+            contract="已包含在仓库上下文的项目契约与机器接口清单 section 中。",
             instruction=(
                 (
                     "这是已实现模块的增量修改。必须保留现有实现，只生成完成当前"
@@ -466,13 +827,48 @@ async def generate_implementation_plan(
         ),
         schema=ImplementationPlan,
     )
+    normalize_contract_changes(plan)
+    normalize_validation_commands(plan)
     if not plan.owned_paths:
         plan.owned_paths = infer_owned_paths(plan)
-    selected_keys = {str(item.get("stable_key")) for item in capabilities if item.get("stable_key")}
-    invalid_refs = sorted(set(plan.capability_refs) - selected_keys)
-    if invalid_refs:
-        raise ValueError("实现计划引用了未选择或不可用的共享能力：" + "、".join(invalid_refs))
-    validate_plan(plan)
+    referenced_capabilities = {
+        stable_key
+        for key in plan.capability_refs
+        if (stable_key := str(key or "").strip())
+    }
+    if referenced_capabilities:
+        existing_capabilities = set(
+            db.scalars(
+                select(SharedCapability.stable_key).where(
+                    SharedCapability.project_id == project.id,
+                    SharedCapability.stable_key.in_(referenced_capabilities),
+                )
+            ).all()
+        )
+        invalid_refs = sorted(referenced_capabilities - existing_capabilities)
+        if invalid_refs:
+            raise ValueError(
+                "实现计划引用了不存在的共享能力"
+                "（共享能力即使尚未实现，也可以作为接口、类型或变量契约引用）："
+                + "、".join(invalid_refs)
+            )
+    allowed_validation_context_paths = await assess_validation_context_paths(
+        project,
+        scope,
+        plan,
+        client,
+        task_context,
+    )
+    if allowed_validation_context_paths:
+        plan.validation.owned_paths = sorted(
+            set(plan.validation.owned_paths) | allowed_validation_context_paths
+        )
+    validate_plan(
+        plan,
+        project_root=Path(project.path),
+        allowed_validation_context_paths=allowed_validation_context_paths,
+        enforce_command_safety=False,
+    )
     validate_plan_contract_boundaries(db, project, scope, plan)
     return plan, contract.fingerprint, current_commit(Path(project.path))
 
@@ -557,7 +953,16 @@ async def preview_implementation(
     return run
 
 
-def validate_plan(plan: ImplementationPlan) -> None:
+def validate_plan(
+    plan: ImplementationPlan,
+    *,
+    project_root: Path | None = None,
+    allowed_validation_context_paths: set[str] | None = None,
+    enforce_command_safety: bool = True,
+) -> None:
+    normalize_validation_commands(plan)
+    if plan.validation.mode != "component":
+        raise ValueError("组件实现计划的 validation.mode 必须是 component")
     paths: list[Path] = []
     for operation in plan.files:
         if operation.get("action") not in {"create", "update"}:
@@ -571,10 +976,31 @@ def validate_plan(plan: ImplementationPlan) -> None:
             raise ValueError(f"文件操作必须包含完整内容：{path}")
         paths.append(normalized_path)
     validate_project_structure(paths)
-    for command in plan.commands:
-        risk, reason = classify_command(command)
-        if risk == "forbidden":
-            raise ValueError(reason)
+    declared_boundaries = set([*plan.owned_paths, *plan.validation.owned_paths])
+    for item in plan.validation.commands:
+        if enforce_command_safety:
+            risk, reason = classify_command(item.command)
+            if risk == "forbidden":
+                raise ValueError(reason)
+        for path in item.paths:
+            normalized_path = normalize_project_relative_path(path, project_root)
+            if any(
+                path_is_within_boundary(normalized_path, boundary)
+                for boundary in declared_boundaries
+            ):
+                continue
+            if (
+                allowed_validation_context_paths is not None
+                and normalized_path in allowed_validation_context_paths
+            ):
+                continue
+            if allowed_validation_context_paths is None and is_validation_context_path(normalized_path):
+                continue
+            raise ValueError(
+                "组件验证命令引用了非本任务拥有的普通文件路径："
+                f"{normalized_path}。验证可引用必要的项目配置或契约文件；"
+                "若确实需要修改其他模块实现，应升级为项目级任务或契约任务。"
+            )
 
 
 def path_is_within_boundary(path: str, boundary: str) -> bool:
@@ -1171,8 +1597,7 @@ def merge_repair_into_plan(
         title=plan.title,
         summary=plan.summary,
         files=list(files_by_path.values()),
-        commands=list(plan.commands),
-        tests=list(plan.tests),
+        validation=plan.validation,
         owned_paths=list(plan.owned_paths),
         contract_changes=sorted(
             set(plan.contract_changes)
@@ -1212,6 +1637,73 @@ def rejected_commands(db: Session, run_id: str) -> list[str]:
                 ImplementationCommandApproval.status == "rejected",
             )
         ).all()
+    )
+
+
+async def assemble_implementation_recovery_context(
+    db: Session,
+    project: Project,
+    provider: Any,
+    client: OpenAICompatibleClient,
+    *,
+    task: str,
+    run: ImplementationRun,
+    repository_root: Path,
+    failure: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
+) -> str:
+    return await TaskContextAssembler(
+        db,
+        project,
+        provider,
+        client=client,
+    ).assemble(
+        task=task,
+        fixed_prompt_tokens=5000,
+        sections=[
+            ContextSection(
+                "repository",
+                "相关仓库结构",
+                scan_repository(repository_root, max_files=700),
+                [str(repository_root)],
+                90,
+            ),
+            ContextSection(
+                "interface_document",
+                "机器接口清单",
+                latest_interface_document(db, project),
+                ["doc/ai-interface-contracts.json"],
+                100,
+            ),
+            ContextSection(
+                "code",
+                "当前实现计划",
+                run.plan,
+                [f"implementation:{run.id}"],
+                100,
+            ),
+            ContextSection(
+                "test_output",
+                "当前失败",
+                failure or run.last_failure or {},
+                [f"implementation:{run.id}:failure"],
+                100,
+            ),
+            ContextSection(
+                "repair_history",
+                "历史修复",
+                repair_history(db, run.id),
+                [f"implementation:{run.id}:repairs"],
+                80,
+            ),
+            ContextSection(
+                "code",
+                "结构化诊断证据",
+                evidence or {},
+                [f"implementation:{run.id}:evidence"],
+                95,
+            ),
+        ],
     )
 
 
@@ -1288,17 +1780,30 @@ async def generate_revised_command(
     approval: ImplementationCommandApproval,
     suggestion: str,
 ) -> RepairCommand:
-    client = OpenAICompatibleClient(active_provider(db))
+    project = db.get(Project, run.project_id)
+    if not project:
+        raise ValueError("未找到实现任务所属项目")
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
     language = ui_language_name()
+    context = await assemble_implementation_recovery_context(
+        db,
+        project,
+        provider,
+        client,
+        task="修订组件命令",
+        run=run,
+        repository_root=Path(project.path),
+    )
     return await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=COMMAND_REVISION_PROMPT.format(
             command=approval.command,
             reason=approval.reason,
             impact=approval.impact,
-            failure=json.dumps(run.last_failure or {}, ensure_ascii=False)[:20_000],
-            plan=json.dumps(run.plan, ensure_ascii=False)[:40_000],
-            history=json.dumps(repair_history(db, run.id), ensure_ascii=False)[:30_000],
+            failure=context,
+            plan="已包含在任务上下文中。",
+            history="已包含在任务上下文中。",
             suggestion=suggestion,
             language=language,
         ),
@@ -1312,12 +1817,24 @@ async def generate_repair_plan(
     run: ImplementationRun,
     failure: dict[str, Any],
 ) -> ImplementationRepairPlan:
-    client = OpenAICompatibleClient(active_provider(db))
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
     language = ui_language_name()
     repository_root = Path(str(failure.get("_repository_root") or project.path))
     evidence = failure.get("_evidence") or {}
     strategy = str(failure.get("_strategy") or "trace_symbol_reference_closure")
     forbidden_fingerprints = failure.get("_forbidden_fingerprints") or []
+    context = await assemble_implementation_recovery_context(
+        db,
+        project,
+        provider,
+        client,
+        task="诊断并修复组件失败",
+        run=run,
+        repository_root=repository_root,
+        failure=failure,
+        evidence=evidence,
+    )
     return await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=IMPLEMENTATION_REPAIR_PROMPT.format(
@@ -1329,18 +1846,15 @@ async def generate_repair_plan(
                 },
                 ensure_ascii=False,
             ),
-            plan=json.dumps(run.plan, ensure_ascii=False)[:50_000],
-            repository=json.dumps(
-                scan_repository(repository_root, max_files=500),
-                ensure_ascii=False,
-            )[:40_000],
-            failure=json.dumps(failure, ensure_ascii=False)[:20_000],
-            history=json.dumps(repair_history(db, run.id), ensure_ascii=False)[:30_000],
+            plan=context,
+            repository="已包含在任务上下文中。",
+            failure="已包含在任务上下文中。",
+            history="已包含在任务上下文中。",
             rejected_commands=json.dumps(
                 rejected_commands(db, run.id),
                 ensure_ascii=False,
             ),
-            evidence=json.dumps(evidence, ensure_ascii=False)[:80_000],
+            evidence="已包含在任务上下文中。",
             strategy=strategy,
             forbidden_fingerprints=json.dumps(forbidden_fingerprints),
             language=language,
@@ -1415,8 +1929,19 @@ async def generate_solution_options(
     failure: dict[str, Any],
     repository_root: Path,
 ) -> ImplementationSolutionOptions:
-    client = OpenAICompatibleClient(active_provider(db))
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
     language = ui_language_name()
+    context = await assemble_implementation_recovery_context(
+        db,
+        project,
+        provider,
+        client,
+        task="生成组件失败后续方案",
+        run=run,
+        repository_root=repository_root,
+        failure=failure,
+    )
     result = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=IMPLEMENTATION_SOLUTION_OPTIONS_PROMPT.format(
@@ -1429,13 +1954,10 @@ async def generate_solution_options(
                 },
                 ensure_ascii=False,
             ),
-            plan=json.dumps(run.plan, ensure_ascii=False)[:50_000],
-            repository=json.dumps(
-                scan_repository(repository_root, max_files=700),
-                ensure_ascii=False,
-            )[:50_000],
-            failure=json.dumps(failure, ensure_ascii=False)[:25_000],
-            history=json.dumps(repair_history(db, run.id), ensure_ascii=False)[:40_000],
+            plan=context,
+            repository="已包含在任务上下文中。",
+            failure="已包含在任务上下文中。",
+            history="已包含在任务上下文中。",
             rejected_commands=json.dumps(
                 rejected_commands(db, run.id),
                 ensure_ascii=False,
@@ -1495,8 +2017,19 @@ async def generate_boundary_solution_options(
     run: ImplementationRun,
     failure: dict[str, Any],
 ) -> ImplementationSolutionOptions:
-    contract = ensure_project_contract(db, project)
-    result = await OpenAICompatibleClient(active_provider(db)).complete_json(
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
+    context = await assemble_implementation_recovery_context(
+        db,
+        project,
+        provider,
+        client,
+        task="处理组件任务边界冲突",
+        run=run,
+        repository_root=Path(project.path),
+        failure=failure,
+    )
+    result = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=ui_language_name()),
         prompt=IMPLEMENTATION_BOUNDARY_OPTIONS_PROMPT.format(
             project=json.dumps(
@@ -1507,21 +2040,11 @@ async def generate_boundary_solution_options(
                 },
                 ensure_ascii=False,
             ),
-            scope=json.dumps(
-                {
-                    "id": scope.id,
-                    "name": scope.name,
-                    "design": graph_snapshot(scope),
-                },
-                ensure_ascii=False,
-            )[:20_000],
-            plan=json.dumps(run.plan, ensure_ascii=False)[:50_000],
-            failure=json.dumps(failure, ensure_ascii=False)[:20_000],
-            contract=json.dumps(contract.snapshot, ensure_ascii=False)[:30_000],
-            repository=json.dumps(
-                scan_repository(Path(project.path), max_files=700),
-                ensure_ascii=False,
-            )[:50_000],
+            scope=json.dumps({"id": scope.id, "name": scope.name}, ensure_ascii=False),
+            plan=context,
+            failure="已包含在任务上下文中。",
+            contract="已包含在任务上下文的机器接口清单中。",
+            repository="已包含在任务上下文中。",
             language=ui_language_name(),
         ),
         schema=ImplementationSolutionOptions,
@@ -1666,8 +2189,18 @@ async def generate_directed_repair_plan(
     run: ImplementationRun,
     solution: dict[str, Any],
 ) -> ImplementationRepairPlan:
-    client = OpenAICompatibleClient(active_provider(db))
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
     language = ui_language_name()
+    context = await assemble_implementation_recovery_context(
+        db,
+        project,
+        provider,
+        client,
+        task="按用户方案定向修复组件",
+        run=run,
+        repository_root=Path(project.path),
+    )
     return await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=IMPLEMENTATION_DIRECTED_REPAIR_PROMPT.format(
@@ -1679,13 +2212,10 @@ async def generate_directed_repair_plan(
                 },
                 ensure_ascii=False,
             ),
-            plan=json.dumps(run.plan, ensure_ascii=False)[:50_000],
-            repository=json.dumps(
-                scan_repository(Path(project.path), max_files=700),
-                ensure_ascii=False,
-            )[:50_000],
-            failure=json.dumps(run.last_failure or {}, ensure_ascii=False)[:25_000],
-            history=json.dumps(repair_history(db, run.id), ensure_ascii=False)[:40_000],
+            plan=context,
+            repository="已包含在任务上下文中。",
+            failure="已包含在任务上下文中。",
+            history="已包含在任务上下文中。",
             solution=json.dumps(solution, ensure_ascii=False),
             language=language,
         ),
@@ -1698,8 +2228,6 @@ def validate_repair_plan(repair: ImplementationRepairPlan) -> None:
         ImplementationPlan(
             summary=repair.diagnosis,
             files=repair.files,
-            commands=[],
-            tests=[],
         )
     )
     for item in repair.commands:
@@ -1820,7 +2348,8 @@ async def prepare_plan_command_approvals(
             )
         ).all()
     )
-    decisions = await assess_command_risks(db, project, plan.commands)
+    commands = [item.command for item in plan.validation.commands]
+    decisions = await assess_command_risks(db, project, commands)
     for decision in decisions:
         command = decision.command
         if decision.risk == "forbidden":
@@ -1846,8 +2375,10 @@ async def prepare_plan_command_approvals(
                 )
             )
             existing_hashes.add(digest)
-    if len(safe_commands) != len(plan.commands):
-        plan.commands = safe_commands
+    if len(safe_commands) != len(commands):
+        plan.validation.commands = [
+            item for item in plan.validation.commands if item.command in safe_commands
+        ]
         run.plan = plan.model_dump()
     run.plan_fingerprint = plan_fingerprint(run.plan)
     for approval in db.scalars(
@@ -1967,6 +2498,7 @@ def ensure_workspace_ready(
     scope: DesignScope,
     job: Job,
 ) -> None:
+    remove_transient_system_files(root)
     status = git_status(root)
     if status["is_repository"] and status["dirty"]:
         changes = str(status.get("changes") or "")
@@ -1994,35 +2526,6 @@ def is_last_batch_run(db: Session, run: ImplementationRun) -> bool:
     return not remaining
 
 
-async def execute_project_validation_commands(
-    db: Session,
-    worktree: Path,
-    run: ImplementationRun,
-) -> dict[str, Any] | None:
-    for command in project_validation_commands(worktree):
-        try:
-            result = await run_command(worktree, command)
-        except CommandExecutionError as exc:
-            result = exc.failure
-        db.add(
-            CommandRun(
-                implementation_id=run.id,
-                command=command,
-                exit_code=result.get("exit_code"),
-                output=str(result.get("output") or result.get("message") or ""),
-            )
-        )
-        if result.get("exit_code") != 0:
-            return result | {
-                "stage": "project_validation",
-                "failed_command": command,
-                "command_output": str(result.get("output") or ""),
-                "exception_type": result.get("exception_type") or "ProjectValidationFailure",
-                "message": result.get("message") or "模块验证通过，但项目级集成验证失败",
-            }
-    return None
-
-
 async def _execute(
     db: Session,
     project: Project,
@@ -2032,7 +2535,7 @@ async def _execute(
 ) -> None:
     root = Path(project.path).resolve()
     plan = ImplementationPlan.model_validate(run.plan)
-    validate_plan(plan)
+    validate_plan(plan, project_root=root)
     await prepare_plan_command_approvals(db, project, run)
     db.commit()
     transaction = GitWorktreeTransaction(root, project.slug, f"implement-{run.id}")
@@ -2047,6 +2550,14 @@ async def _execute(
                 target = ensure_within(worktree, worktree / operation["path"])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(operation["content"])
+            rebuild_interface_document(
+                db,
+                project,
+                root=worktree,
+                pending_scope=scope,
+                pending_plan=plan,
+                persist_revision=False,
+            )
             run.stage = "writing"
             job.progress = 40
             job.message = "文件已写入隔离工作区"
@@ -2054,10 +2565,10 @@ async def _execute(
             await publish_job(job)
 
             repair_command_failure: dict[str, Any] | None = None
-            contract_snapshot = build_contract_snapshot(worktree)
+            changed_paths = {str(item["path"]) for item in plan.files}
             contract_problems = [
-                *validate_contract_snapshot(worktree, contract_snapshot),
-                *validate_local_references(worktree),
+                *validate_scoped_contract_files(worktree, changed_paths),
+                *validate_local_references(worktree, changed_paths),
             ]
             if contract_problems:
                 repair_command_failure = {
@@ -2102,16 +2613,10 @@ async def _execute(
             if not failure:
                 run.stage = "validating"
                 job.progress = 60
-                job.message = "正在执行完整验证"
+                job.message = "正在验证当前组件范围"
                 db.commit()
                 await publish_job(job)
                 failure = await execute_validation_commands(db, worktree, run, plan)
-            if not failure and is_last_batch_run(db, run):
-                failure = await execute_project_validation_commands(
-                    db,
-                    worktree,
-                    run,
-                )
             if not failure:
                 break
             repeated_failure = bool(
@@ -2226,8 +2731,26 @@ async def _execute(
             job.message = "验证通过，正在集成提交"
             db.commit()
             await publish_job(job)
+            synchronize_deferred_interfaces(
+                db,
+                project,
+                scope,
+                plan,
+                source_run_id=run.id,
+            )
+            resolve_deferred_interfaces_for_provider(db, scope)
+            rebuild_interface_document(
+                db,
+                project,
+                root=worktree,
+                pending_scope=scope,
+                pending_plan=plan,
+                persist_revision=False,
+            )
+            db.flush()
             sha, branch = transaction.commit_and_integrate(f"feat: implement {scope.name}")
         except RuntimeError as exc:
+            db.rollback()
             if str(exc).startswith("integration_dirty_worktree"):
                 job.result = {
                     "run_id": run.id,
@@ -2251,6 +2774,7 @@ async def _execute(
     scope.status = DesignStatus.implemented
     scope.implementation_status = "up_to_date"
     scope.implemented_revision = run.design_revision
+    resolve_deferred_interfaces_for_provider(db, scope)
     job.status = JobStatus.completed
     job.progress = 100
     job.message = "组件实现与验证已完成"
@@ -2276,6 +2800,7 @@ async def _execute(
         implemented_keys,
     )
     consolidate_project_capabilities(db, project.id)
+    rebuild_interface_document(db, project)
     refresh_batch_status(db, run)
     refresh_dependent_jobs(db, run)
     db.commit()
@@ -2384,7 +2909,8 @@ async def execute_validation_commands(
         if isinstance(run.last_failure, dict) and run.last_failure.get("failed_command")
         else None
     )
-    for index, command in enumerate(plan.commands):
+    for index, validation_command in enumerate(plan.validation.commands):
+        command = validation_command.command
         try:
             result = await run_command(worktree, command)
         except CommandExecutionError as exc:

@@ -31,6 +31,7 @@ interface Props {
   retryingRunId?: string;
   completingRunId?: string;
   cancellingJobId?: string;
+  retryingPreviewBatchId?: string;
   onUpdate: (
     task: ImplementationTask,
     patch: { priority?: number; max_attempts?: number },
@@ -38,6 +39,7 @@ interface Props {
   onRetry: (task: ImplementationTask) => void;
   onComplete: (task: ImplementationTask) => void;
   onCancel: (task: ImplementationTask) => void;
+  onRetryPreview: (job: Job) => void;
 }
 
 function statusIcon(task: ImplementationTask) {
@@ -57,10 +59,12 @@ export function QueuePanel({
   retryingRunId,
   completingRunId,
   cancellingJobId,
+  retryingPreviewBatchId,
   onUpdate,
   onRetry,
   onComplete,
   onCancel,
+  onRetryPreview,
 }: Props) {
   const { modal } = App.useApp();
   const [filter, setFilter] = useState<"all" | "active" | "completed">("all");
@@ -83,8 +87,15 @@ export function QueuePanel({
         createdAt: projectAction.created_at,
         projectAction,
       })),
+      ...jobs
+        .filter((job) => job.kind === "implementation_preview")
+        .map((job) => ({
+          kind: "implementation_preview" as const,
+          createdAt: job.created_at,
+          job,
+        })),
     ],
-    (entry) => entry.createdAt,
+    (entry) => entry.createdAt ?? "",
   );
   const queueEntries = allEntries.filter((entry) => {
     const status =
@@ -92,7 +103,9 @@ export function QueuePanel({
         ? entry.task.run.status
         : entry.kind === "expansion"
           ? entry.expansion.status
-          : entry.projectAction.status;
+          : entry.kind === "project_action"
+            ? entry.projectAction.status
+            : entry.job.status;
     const completed = ["completed", "cancelled"].includes(status);
     if (filter === "completed") return completed;
     if (filter === "active") return !completed;
@@ -167,7 +180,7 @@ export function QueuePanel({
                     <span>类型：{projectAction.action_type}</span>
                     <span>
                       {projectAction.plan.files.length} 个文件 ·{" "}
-                      {projectAction.plan.commands.length} 条命令
+                      {projectAction.plan.validation.commands.length} 条命令
                     </span>
                     <span>
                       已完成 {projectAction.repair_attempts} 次有效修复
@@ -227,6 +240,63 @@ export function QueuePanel({
                             JSON.stringify(projectAction.last_failure),
                         )}
                       </pre>
+                    </div>
+                  )}
+                </article>
+              );
+            }
+            if (entry.kind === "implementation_preview") {
+              const { job } = entry;
+              const result = job.result as { batch_id?: string; tasks?: number } | null;
+              const historical = ["completed", "cancelled"].includes(job.status);
+              return (
+                <article
+                  className={`queue-item${historical ? " is-history" : ""}`}
+                  key={`implementation-preview-${job.id}`}
+                >
+                  <div className="queue-item__header">
+                    <span
+                      className={`queue-item__status queue-item__status--${job.status}`}
+                    >
+                      {job.status === "running" ? (
+                        <LoadingOutlined />
+                      ) : job.status === "completed" ? (
+                        <CheckCircleOutlined />
+                      ) : job.status === "failed" ? (
+                        <CloseCircleOutlined />
+                      ) : (
+                        <PauseCircleOutlined />
+                      )}
+                    </span>
+                    <div>
+                      <strong>递归实现计划生成</strong>
+                      <Tooltip title={localizeTaskMessage(job.message, job.kind)}>
+                        <small>{localizeTaskMessage(job.message, job.kind)}</small>
+                      </Tooltip>
+                    </div>
+                    <Tag>{jobStatusLabels[job.status]}</Tag>
+                  </div>
+                  <div className="queue-item__meta">
+                    <span>进度 {job.progress}%</span>
+                    {result?.tasks !== undefined && (
+                      <span>生成 {result.tasks} 个层级任务</span>
+                    )}
+                  </div>
+                  {(job.error || job.status === "interrupted") && (
+                    <div className="queue-item__error">
+                      <strong>{job.status === "interrupted" ? "中断原因" : "失败原因"}</strong>
+                      <pre>{job.error || job.message}</pre>
+                    </div>
+                  )}
+                  {(job.status === "failed" || job.status === "interrupted") && (
+                    <div className="queue-item__actions">
+                      <Button
+                        size="small"
+                        loading={retryingPreviewBatchId === result?.batch_id}
+                        onClick={() => onRetryPreview(job)}
+                      >
+                        重试生成
+                      </Button>
                     </div>
                   )}
                 </article>
@@ -394,7 +464,7 @@ export function QueuePanel({
                   <span>已尝试 {run.attempts}/{run.max_attempts}</span>
                   <span>已完成 {run.repair_attempts} 次有效修复</span>
                   <span>
-                    {run.plan.files.length} 个文件 · {run.plan.commands.length} 条验证命令
+                    {run.plan.files.length} 个文件 · {run.plan.validation.commands.length} 条验证命令
                   </span>
                 </div>
 
@@ -406,7 +476,45 @@ export function QueuePanel({
                       <span key={file.path}>{file.action} · {file.path}</span>
                     ))}
                     <strong>验证命令</strong>
-                    <pre>{run.plan.commands.join("\n") || "无"}</pre>
+                    <pre>
+                      {run.plan.validation.commands
+                        .map((item) => item.command)
+                        .join("\n") || "无"}
+                    </pre>
+                    <strong>命令审批</strong>
+                    {task.approvals.length > 0 ? (
+                      task.approvals.map((approval) => (
+                        <div key={approval.id} className="queue-item__command-run">
+                          <span>
+                            {approval.status}
+                            {approval.exit_code !== undefined
+                              ? ` · exit ${approval.exit_code}`
+                              : ""}
+                          </span>
+                          <pre>{approval.command}</pre>
+                          {approval.execution_output && (
+                            <pre>{approval.execution_output}</pre>
+                          )}
+                        </div>
+                      ))
+                    ) : (
+                      <span>无待审批命令</span>
+                    )}
+                    <strong>执行记录</strong>
+                    {task.commands.length > 0 ? (
+                      task.commands.map((command) => (
+                        <div key={command.id} className="queue-item__command-run">
+                          <span>
+                            exit {command.exit_code ?? "-"} ·{" "}
+                            {new Date(command.created_at).toLocaleString()}
+                          </span>
+                          <pre>{command.command}</pre>
+                          {command.output && <pre>{command.output}</pre>}
+                        </div>
+                      ))
+                    ) : (
+                      <span>尚未执行命令</span>
+                    )}
                   </div>
                 </details>
 

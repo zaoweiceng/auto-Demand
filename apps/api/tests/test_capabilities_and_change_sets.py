@@ -519,6 +519,136 @@ def test_capability_extraction_action_creates_review_candidates(
     assert candidate.status == "pending"
 
 
+def test_incomplete_candidate_can_be_accepted_for_later_review(db, tmp_path):
+    project = Project(
+        name="Candidate Review",
+        slug="candidate-review",
+        goal="Review shared capabilities",
+        path=str(tmp_path),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    candidate = CapabilityCandidate(
+        project_id=project.id,
+        category="external_grpc",
+        name="日志 RPC",
+        summary="日志写入与查询 RPC",
+        provider="external",
+        instructions={},
+        status="pending",
+    )
+    db.add(candidate)
+    db.commit()
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/capability-candidates/{candidate.id}/accept",
+            json={
+                "category": "external_grpc",
+                "name": "日志 RPC",
+                "summary": "日志写入与查询 RPC",
+                "provider": "external",
+                "source": "extracted",
+                "status": "needs_review",
+                "implementation_status": "planned",
+                "instructions": {},
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "needs_review"
+    db.refresh(candidate)
+    assert candidate.status == "accepted"
+
+
+def test_candidate_accept_normalizes_display_category_label(db, tmp_path):
+    project = Project(
+        name="Candidate Category",
+        slug="candidate-category",
+        goal="Review shared capabilities",
+        path=str(tmp_path),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    candidate = CapabilityCandidate(
+        project_id=project.id,
+        category="API",
+        name="RPC 日志服务",
+        summary="日志写入与查询 RPC",
+        provider="external",
+        instructions={},
+        status="pending",
+    )
+    db.add(candidate)
+    db.commit()
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/capability-candidates/{candidate.id}/accept",
+            json={
+                "category": "API",
+                "name": "RPC 日志服务",
+                "summary": "日志写入与查询 RPC",
+                "provider": "external",
+                "source": "extracted",
+                "status": "ready",
+                "implementation_status": "planned",
+                "instructions": {},
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["category"] == "api"
+    db.refresh(candidate)
+    assert candidate.status == "accepted"
+
+
+def test_accepting_duplicate_candidate_returns_existing_capability(db, tmp_path):
+    project = Project(
+        name="Candidate Duplicate",
+        slug="candidate-duplicate",
+        goal="Reuse shared capabilities",
+        path=str(tmp_path),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    existing = SharedCapability(
+        project_id=project.id,
+        stable_key="capability:interface:existing",
+        category="interface",
+        name="日志接口",
+        summary="日志接口",
+        provider="design",
+        status="ready",
+        implementation_status="planned",
+        instructions={"signature": "write(message: str) -> None"},
+    )
+    candidate = CapabilityCandidate(
+        project_id=project.id,
+        category="interface",
+        name="日志接口",
+        summary="日志接口",
+        provider="design",
+        instructions={"signature": "write(message: str) -> None"},
+        status="pending",
+    )
+    db.add_all([existing, candidate])
+    db.commit()
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/capability-candidates/{candidate.id}/accept",
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["id"] == existing.id
+    db.refresh(candidate)
+    assert candidate.status == "accepted"
+
+
 def test_implementation_plan_versions_branch_after_checkout(db, tmp_path):
     project, scope = make_project(db, tmp_path)
     change_set = ProjectChangeSet(

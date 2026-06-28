@@ -8,9 +8,14 @@ from sqlalchemy import select
 from app.events import EventBus
 from app.main import app
 from app.models import (
+    CommandRun,
+    DeferredInterface,
+    DesignExpansionRun,
+    DesignNode,
     DesignScope,
     DesignStatus,
     ImplementationCommandApproval,
+    ImplementationBatch,
     ImplementationDependency,
     ImplementationRepairRound,
     ImplementationRun,
@@ -18,8 +23,9 @@ from app.models import (
     JobStatus,
     Project,
     ProjectActionRun,
+    SharedCapability,
 )
-from app.routers.implementations import next_queued_run_id
+from app.routers.implementations import build_implementation_batch_preview, next_queued_run_id
 from app.schemas import (
     CommandAutoReviewDecision,
     CommandRiskAssessment,
@@ -31,6 +37,7 @@ from app.schemas import (
     ImplementationSolutionOptions,
     ProjectActionPlan,
     RepairCommand,
+    ValidationContextPathAssessment,
 )
 from app.services.action_requests import execute_action_request
 from app.services.implementation import (
@@ -43,10 +50,13 @@ from app.services.implementation import (
     auto_review_pending_commands,
     classify_command,
     concise_implementation_title,
+    generate_implementation_plan,
+    normalize_contract_changes,
     prepare_plan_command_approvals,
     run_command,
     validate_plan_contract_boundaries,
 )
+from app.services.workspace import git_status, run_git
 
 
 def implementation_fixture(db, tmp_path: Path, *, max_repairs: int = 3):
@@ -75,8 +85,10 @@ def implementation_fixture(db, tmp_path: Path, *, max_repairs: int = 3):
         plan={
             "summary": "Validate repair",
             "files": [],
-            "commands": ["test -f fixed.txt"],
-            "tests": [],
+            "validation": {
+                "mode": "component",
+                "commands": [{"command": "test -f fixed.txt"}],
+            },
         },
         summary="Validate repair",
     )
@@ -95,6 +107,128 @@ def implementation_fixture(db, tmp_path: Path, *, max_repairs: int = 3):
     run.job_id = job.id
     db.commit()
     return project, scope, run, job
+
+
+def disable_preview_background_task(monkeypatch):
+    def close_task(coro):
+        coro.close()
+
+    monkeypatch.setattr("app.routers.implementations.asyncio.create_task", close_task)
+
+
+def test_component_validation_does_not_run_unrelated_project_tests(db, tmp_path: Path):
+    project, scope, run, job = implementation_fixture(db, tmp_path)
+    (tmp_path / "package.json").write_text(
+        '{"scripts":{"test":"node -e \\"process.exit(9)\\""}}'
+    )
+    run_git(tmp_path, "init")
+    run_git(tmp_path, "config", "user.name", "AutoDemand Test")
+    run_git(tmp_path, "config", "user.email", "test@autodemand.local")
+    run_git(tmp_path, "add", "--all")
+    run_git(tmp_path, "commit", "-m", "failing unrelated project test")
+    run.plan = {
+        "summary": "只验证当前组件",
+        "files": [
+            {
+                "path": "src/component.js",
+                "action": "create",
+                "content": "export const value = 1;\n",
+            }
+        ],
+        "owned_paths": ["src/component.js"],
+        "validation": {
+            "mode": "component",
+            "commands": [
+                {
+                    "command": "test -f src/component.js",
+                    "purpose": "验证当前组件文件",
+                    "paths": ["src/component.js"],
+                }
+            ],
+        },
+    }
+    db.commit()
+
+    asyncio.run(_execute(db, project, scope, run, job))
+    db.refresh(run)
+
+    assert run.status == JobStatus.completed
+    commands = list(
+        db.scalars(
+            select(CommandRun.command).where(CommandRun.implementation_id == run.id)
+        ).all()
+    )
+    assert commands == ["test -f src/component.js"]
+    assert "npm run test" not in commands
+    assert git_status(tmp_path)["dirty"] is False
+
+
+def test_unimplemented_dependency_creates_deferred_contract_stub(db, tmp_path: Path):
+    project, consumer, run, job = implementation_fixture(db, tmp_path)
+    provider = DesignScope(
+        project_id=project.id,
+        name="Provider",
+        status=DesignStatus.approved,
+    )
+    db.add(provider)
+    db.flush()
+    run.plan = {
+        "summary": "通过契约桩实现消费者",
+        "files": [
+            {
+                "path": "contracts/provider.py",
+                "action": "create",
+                "content": (
+                    "class ProviderPort:\n"
+                    "    def fetch(self, key: str) -> str:\n"
+                    "        raise NotImplementedError('provider not implemented')\n"
+                ),
+            }
+        ],
+        "owned_paths": ["contracts"],
+        "contract_changes": ["contracts/provider.py"],
+        "requires": [
+            {
+                "interface_id": "provider.fetch",
+                "owner_scope_id": provider.id,
+                "signature": "fetch(key: str) -> str",
+                "status": "stubbed",
+                "evidence_paths": ["contracts/provider.py"],
+            }
+        ],
+        "validation": {
+            "mode": "component",
+            "commands": [
+                {
+                    "command": "python -m py_compile contracts/provider.py",
+                    "purpose": "验证契约桩可编译",
+                    "paths": ["contracts/provider.py"],
+                    "interface_ids": ["provider.fetch"],
+                }
+            ],
+            "owned_paths": ["contracts"],
+            "interface_ids": ["provider.fetch"],
+        },
+    }
+    db.commit()
+
+    asyncio.run(_execute(db, project, consumer, run, job))
+    deferred = db.scalar(
+        select(DeferredInterface).where(
+            DeferredInterface.interface_id == "provider.fetch"
+        )
+    )
+
+    assert run.status == JobStatus.completed
+    assert provider.implemented_revision is None
+    assert deferred is not None
+    assert deferred.status == "stubbed"
+    assert deferred.stub_paths == ["contracts/provider.py"]
+    document = (
+        tmp_path / "doc" / "ai-interface-contracts.json"
+    ).read_text()
+    assert '"provider.fetch"' in document
+    assert git_status(tmp_path)["dirty"] is False
 
 
 def test_implementation_title_is_short_and_has_scope_fallback(db, tmp_path: Path):
@@ -202,6 +336,7 @@ def test_recursive_batch_creates_leaf_first_dependencies(
         fake_preview,
     )
     monkeypatch.setattr("app.routers.implementations.launch", lambda run_id=None: None)
+    disable_preview_background_task(monkeypatch)
 
     with TestClient(app) as client:
         preview = client.post(
@@ -210,6 +345,9 @@ def test_recursive_batch_creates_leaf_first_dependencies(
         )
         assert preview.status_code == 200, preview.text
         batch = preview.json()
+        assert batch["status"] == "planning"
+        asyncio.run(build_implementation_batch_preview(batch["id"], ""))
+        batch = client.get(f"/api/v1/implementation-batches/{batch['id']}").json()
         assert len(batch["tasks"]) == 2
         assert len(batch["dependencies"]) == 1
 
@@ -221,6 +359,620 @@ def test_recursive_batch_creates_leaf_first_dependencies(
     )
     assert dependency is not None
     assert next_queued_run_id() == dependency.depends_on_id
+
+
+def test_generated_plan_auto_declares_frontend_shared_type_contract_change():
+    plan = ImplementationPlan(
+        summary="新增展示层公共日志类型",
+        files=[
+            {
+                "path": "frontend/src/types/logEntry.ts",
+                "action": "create",
+                "content": "export interface LogEntry { id: string }\n",
+            }
+        ],
+        validation={"mode": "component", "commands": []},
+    )
+
+    normalize_contract_changes(plan)
+
+    assert plan.contract_changes == ["frontend/src/types/logEntry.ts"]
+
+
+def test_recursive_batch_preview_failure_cleans_partial_runs(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Recursive Failure",
+        slug="recursive-failure",
+        goal="Do not keep partial batches",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    root = DesignScope(
+        project_id=project.id,
+        name="Root",
+        depth=0,
+        status=DesignStatus.approved,
+    )
+    db.add(root)
+    db.flush()
+    child = DesignScope(
+        project_id=project.id,
+        parent_scope_id=root.id,
+        name="Child",
+        depth=1,
+        status=DesignStatus.approved,
+    )
+    db.add(child)
+    db.commit()
+
+    async def fake_impact(db, project, scopes):
+        return ImplementationImpactAnalysis(
+            summary="Both scopes require implementation",
+            affected=[{"scope_id": item.id, "reason": "not implemented"} for item in scopes],
+        )
+
+    async def fake_preview(
+        db,
+        project,
+        scope,
+        instruction="",
+        *,
+        batch_id=None,
+        force_new=False,
+    ):
+        del instruction, force_new
+        if scope.id == root.id:
+            raise RuntimeError("model stopped mid-batch")
+        run = ImplementationRun(
+            project_id=project.id,
+            scope_id=scope.id,
+            batch_id=batch_id,
+            status=JobStatus.queued,
+            design_revision=scope.revision,
+            plan_type="full",
+            plan={
+                "summary": scope.name,
+                "files": [],
+                "commands": [],
+                "tests": [],
+            },
+            summary=scope.name,
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
+    monkeypatch.setattr(
+        "app.routers.implementations.analyze_implementation_impact",
+        fake_impact,
+    )
+    monkeypatch.setattr(
+        "app.routers.implementations.preview_implementation",
+        fake_preview,
+    )
+    disable_preview_background_task(monkeypatch)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/scopes/{root.id}/implementation-batches/preview",
+            json={"instruction": ""},
+        )
+        assert response.status_code == 200, response.text
+        batch = response.json()
+
+    asyncio.run(build_implementation_batch_preview(batch["id"], ""))
+    db.expire_all()
+    stored = db.get(ImplementationBatch, batch["id"])
+    assert stored is not None
+    assert stored.status == "failed"
+    assert "递归实现计划生成失败" in stored.impact_analysis["summary"]
+    assert db.scalar(select(ImplementationRun).where(ImplementationRun.scope_id == child.id)) is None
+
+    async def repaired_preview(
+        db,
+        project,
+        scope,
+        instruction="",
+        *,
+        batch_id=None,
+        force_new=False,
+    ):
+        del instruction, force_new
+        run = ImplementationRun(
+            project_id=project.id,
+            scope_id=scope.id,
+            batch_id=batch_id,
+            status=JobStatus.queued,
+            design_revision=scope.revision,
+            plan_type="full",
+            plan={
+                "summary": scope.name,
+                "files": [],
+                "commands": [],
+                "tests": [],
+            },
+            summary=scope.name,
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
+    monkeypatch.setattr(
+        "app.routers.implementations.preview_implementation",
+        repaired_preview,
+    )
+    with TestClient(app) as client:
+        retry = client.post(
+            f"/api/v1/implementation-batches/{batch['id']}/retry-preview",
+            json={"instruction": "补充共享能力约束后重试"},
+        )
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["status"] == "planning"
+    asyncio.run(build_implementation_batch_preview(batch["id"], "补充共享能力约束后重试"))
+    db.expire_all()
+    db.refresh(stored)
+    assert stored.status == "draft"
+
+
+def test_recursive_batch_preview_serializes_same_file_writers_without_failing(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Recursive Coordination",
+        slug="recursive-coordination",
+        goal="Preview conflicting plans",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    root = DesignScope(
+        project_id=project.id,
+        name="展示层",
+        depth=0,
+        status=DesignStatus.approved,
+    )
+    db.add(root)
+    db.flush()
+    first = DesignScope(
+        project_id=project.id,
+        parent_scope_id=root.id,
+        name="日志列表",
+        depth=1,
+        status=DesignStatus.approved,
+    )
+    second = DesignScope(
+        project_id=project.id,
+        parent_scope_id=root.id,
+        name="实时流",
+        depth=1,
+        status=DesignStatus.approved,
+    )
+    db.add_all([first, second])
+    db.commit()
+
+    async def fake_impact(db, project, scopes):
+        return ImplementationImpactAnalysis(
+            summary="All scopes require implementation",
+            affected=[{"scope_id": item.id, "reason": "not implemented"} for item in scopes],
+        )
+
+    async def fake_preview(
+        db,
+        project,
+        scope,
+        instruction="",
+        *,
+        batch_id=None,
+        force_new=False,
+    ):
+        del instruction, force_new
+        path = "frontend/src/components/shared/TimestampDisplay.tsx"
+        run = ImplementationRun(
+            project_id=project.id,
+            scope_id=scope.id,
+            batch_id=batch_id,
+            status=JobStatus.queued,
+            design_revision=scope.revision,
+            plan_type="full",
+            plan={
+                "summary": scope.name,
+                "files": [
+                    {
+                        "path": path,
+                        "action": "create",
+                        "content": "export function TimestampDisplay() { return null }\n",
+                    }
+                ],
+                "validation": {"mode": "component", "commands": []},
+            },
+            summary=scope.name,
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
+    monkeypatch.setattr(
+        "app.routers.implementations.analyze_implementation_impact",
+        fake_impact,
+    )
+    monkeypatch.setattr(
+        "app.routers.implementations.preview_implementation",
+        fake_preview,
+    )
+    disable_preview_background_task(monkeypatch)
+
+    with TestClient(app) as client:
+        preview = client.post(
+            f"/api/v1/scopes/{root.id}/implementation-batches/preview",
+            json={"instruction": ""},
+        )
+        assert preview.status_code == 200, preview.text
+        batch = preview.json()
+        asyncio.run(build_implementation_batch_preview(batch["id"], ""))
+        batch = client.get(f"/api/v1/implementation-batches/{batch['id']}").json()
+
+        assert batch["status"] == "draft"
+        assert len(batch["tasks"]) == 3
+        assert batch["impact_analysis"]["serialized_write_paths"] == [
+            "frontend/src/components/shared/TimestampDisplay.tsx"
+        ]
+        assert batch["impact_analysis"].get("coordination_conflicts") is None
+        assert len(batch["dependencies"]) >= 1
+
+        approved = client.post(f"/api/v1/implementation-batches/{batch['id']}/approve")
+        assert approved.status_code == 200, approved.text
+
+
+def test_recursive_batch_boundary_violation_creates_retryable_preview_task(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Recursive Boundary",
+        slug="recursive-boundary",
+        goal="Keep partial preview tasks",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    root = DesignScope(
+        project_id=project.id,
+        name="展示层",
+        depth=0,
+        status=DesignStatus.approved,
+    )
+    db.add(root)
+    db.flush()
+    child = DesignScope(
+        project_id=project.id,
+        parent_scope_id=root.id,
+        name="日志条目组件",
+        depth=1,
+        status=DesignStatus.approved,
+    )
+    db.add(child)
+    db.commit()
+
+    async def fake_impact(db, project, scopes):
+        return ImplementationImpactAnalysis(
+            summary="Both scopes require implementation",
+            affected=[{"scope_id": item.id, "reason": "not implemented"} for item in scopes],
+        )
+
+    async def fake_preview(
+        db,
+        project,
+        scope,
+        instruction="",
+        *,
+        batch_id=None,
+        force_new=False,
+    ):
+        del instruction, force_new
+        if scope.id == root.id:
+            raise TaskBoundaryViolation(
+                {
+                    "exception_type": "TaskBoundaryViolation",
+                    "message": "实现计划违反任务边界",
+                    "output": "共享契约文件未声明 contract_changes：frontend/src/types/logEntry.ts",
+                    "recommended_escalation": "upgrade_contract",
+                }
+            )
+        run = ImplementationRun(
+            project_id=project.id,
+            scope_id=scope.id,
+            batch_id=batch_id,
+            status=JobStatus.queued,
+            design_revision=scope.revision,
+            plan_type="full",
+            plan={
+                "summary": scope.name,
+                "files": [],
+                "validation": {"mode": "component", "commands": []},
+            },
+            summary=scope.name,
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
+    monkeypatch.setattr(
+        "app.routers.implementations.analyze_implementation_impact",
+        fake_impact,
+    )
+    monkeypatch.setattr(
+        "app.routers.implementations.preview_implementation",
+        fake_preview,
+    )
+    monkeypatch.setattr("app.routers.implementations.launch", lambda run_id=None: None)
+    disable_preview_background_task(monkeypatch)
+
+    with TestClient(app) as client:
+        preview = client.post(
+            f"/api/v1/scopes/{root.id}/implementation-batches/preview",
+            json={"instruction": ""},
+        )
+        assert preview.status_code == 200, preview.text
+        batch = preview.json()
+        asyncio.run(build_implementation_batch_preview(batch["id"], ""))
+        batch = client.get(f"/api/v1/implementation-batches/{batch['id']}").json()
+
+        assert batch["status"] == "draft"
+        assert len(batch["tasks"]) == 2
+        blocked = next(task for task in batch["tasks"] if task["run"]["scope_id"] == root.id)
+        assert blocked["run"]["stage"] == "waiting_solution"
+        assert blocked["run"]["status"] == "interrupted"
+        assert blocked["run"]["solution_options"]
+        assert "boundary_failures" in batch["impact_analysis"]
+
+        approve_all = client.post(f"/api/v1/implementation-batches/{batch['id']}/approve")
+        assert approve_all.status_code == 409
+        approve_child = client.post(
+            f"/api/v1/implementation-batches/{batch['id']}/scopes/{child.id}/approve"
+        )
+        assert approve_child.status_code == 200, approve_child.text
+
+
+def test_recursive_batch_scope_approval_queues_dependency_subtree(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Recursive Scope Approval",
+        slug="recursive-scope-approval",
+        goal="Confirm implementation per subtree",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    root = DesignScope(
+        project_id=project.id,
+        name="Root",
+        depth=0,
+        status=DesignStatus.approved,
+    )
+    db.add(root)
+    db.flush()
+    child = DesignScope(
+        project_id=project.id,
+        parent_scope_id=root.id,
+        name="Child",
+        depth=1,
+        status=DesignStatus.approved,
+    )
+    db.add(child)
+    db.flush()
+    grandchild = DesignScope(
+        project_id=project.id,
+        parent_scope_id=child.id,
+        name="Grandchild",
+        depth=2,
+        status=DesignStatus.approved,
+    )
+    db.add(grandchild)
+    db.commit()
+
+    async def fake_impact(db, project, scopes):
+        return ImplementationImpactAnalysis(
+            summary="All scopes require implementation",
+            affected=[{"scope_id": item.id, "reason": "not implemented"} for item in scopes],
+        )
+
+    async def fake_preview(
+        db,
+        project,
+        scope,
+        instruction="",
+        *,
+        batch_id=None,
+        force_new=False,
+    ):
+        del instruction, force_new
+        run = ImplementationRun(
+            project_id=project.id,
+            scope_id=scope.id,
+            batch_id=batch_id,
+            status=JobStatus.queued,
+            design_revision=scope.revision,
+            plan_type="full",
+            plan={
+                "summary": scope.name,
+                "files": [],
+                "commands": [],
+                "tests": [],
+            },
+            summary=scope.name,
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
+    monkeypatch.setattr(
+        "app.routers.implementations.analyze_implementation_impact",
+        fake_impact,
+    )
+    monkeypatch.setattr(
+        "app.routers.implementations.preview_implementation",
+        fake_preview,
+    )
+    monkeypatch.setattr("app.routers.implementations.launch", lambda run_id=None: None)
+    disable_preview_background_task(monkeypatch)
+
+    with TestClient(app) as client:
+        preview = client.post(
+            f"/api/v1/scopes/{root.id}/implementation-batches/preview",
+            json={"instruction": ""},
+        )
+        assert preview.status_code == 200, preview.text
+        batch = preview.json()
+        asyncio.run(build_implementation_batch_preview(batch["id"], ""))
+
+        child_approval = client.post(
+            f"/api/v1/implementation-batches/{batch['id']}/scopes/{child.id}/approve"
+        )
+        assert child_approval.status_code == 200, child_approval.text
+        assert child_approval.json()["status"] == "draft"
+
+        root_approval = client.post(
+            f"/api/v1/implementation-batches/{batch['id']}/scopes/{root.id}/approve"
+        )
+        assert root_approval.status_code == 200, root_approval.text
+        assert root_approval.json()["status"] == "queued"
+
+    runs = {
+        run.scope_id: run
+        for run in db.scalars(
+            select(ImplementationRun).where(ImplementationRun.batch_id == batch["id"])
+        ).all()
+    }
+    assert runs[child.id].job_id is not None
+    assert runs[grandchild.id].job_id is not None
+    assert runs[root.id].job_id is not None
+    assert next_queued_run_id() == runs[grandchild.id].id
+
+
+def test_recursive_implementation_preview_is_blocked_until_expansion_completes(
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Expanding",
+        slug="expanding",
+        goal="Wait for detailed design",
+        path=str(tmp_path),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    root = DesignScope(
+        project_id=project.id,
+        name="Root",
+        status=DesignStatus.approved,
+    )
+    db.add(root)
+    db.flush()
+    expansion = DesignExpansionRun(
+        project_id=project.id,
+        root_scope_id=root.id,
+        status=JobStatus.running,
+    )
+    db.add(expansion)
+    db.commit()
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/scopes/{root.id}/implementation-batches/preview",
+            json={"instruction": ""},
+        )
+
+    assert response.status_code == 409
+    assert "细化完成后才能预览实现" in response.json()["detail"]
+
+
+def test_recursive_implementation_preview_ignores_sibling_expansion(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Sibling Expanding",
+        slug="sibling-expanding",
+        goal="Only related branches block implementation",
+        path=str(tmp_path),
+        kind="new",
+    )
+    db.add(project)
+    db.flush()
+    parent = DesignScope(
+        project_id=project.id,
+        name="Parent",
+        status=DesignStatus.approved,
+    )
+    db.add(parent)
+    db.flush()
+    current = DesignScope(
+        project_id=project.id,
+        parent_scope_id=parent.id,
+        name="Current",
+        status=DesignStatus.approved,
+    )
+    sibling = DesignScope(
+        project_id=project.id,
+        parent_scope_id=parent.id,
+        name="Sibling",
+        status=DesignStatus.approved,
+    )
+    db.add_all([current, sibling])
+    db.flush()
+    db.add(
+        DesignExpansionRun(
+            project_id=project.id,
+            root_scope_id=sibling.id,
+            status=JobStatus.running,
+        )
+    )
+    db.commit()
+
+    async def fake_impact(db, project, scopes):
+        return ImplementationImpactAnalysis(summary="No current changes", affected=[])
+
+    monkeypatch.setattr(
+        "app.routers.implementations.analyze_implementation_impact",
+        fake_impact,
+    )
+    disable_preview_background_task(monkeypatch)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/scopes/{current.id}/implementation-batches/preview",
+            json={"instruction": ""},
+        )
+        assert response.status_code == 200, response.text
+        batch = response.json()
+
+    asyncio.run(build_implementation_batch_preview(batch["id"], ""))
+    db.expire_all()
+    stored = db.get(ImplementationBatch, batch["id"])
+    assert stored is not None
+    assert stored.status == "completed"
 
 
 def test_workbench_uses_only_linked_implementation_job(db, tmp_path: Path):
@@ -292,8 +1044,13 @@ def test_high_risk_command_in_existing_plan_becomes_approval(
     run.plan = {
         "summary": "Install Flutter dependency",
         "files": [],
-        "commands": ["flutter pub add provider", "test -f pubspec.yaml"],
-        "tests": [],
+        "validation": {
+            "mode": "component",
+            "commands": [
+                {"command": "flutter pub add provider"},
+                {"command": "test -f pubspec.yaml"},
+            ],
+        },
     }
     db.commit()
 
@@ -304,7 +1061,9 @@ def test_high_risk_command_in_existing_plan_becomes_approval(
 
     assert run.stage == "waiting_approval"
     assert approval.command == "flutter pub add provider"
-    assert run.plan["commands"] == ["test -f pubspec.yaml"]
+    assert [item["command"] for item in run.plan["validation"]["commands"]] == [
+        "test -f pubspec.yaml"
+    ]
 
 
 def test_missing_executable_records_structured_failure(tmp_path: Path):
@@ -541,8 +1300,13 @@ def test_successful_repair_resets_rounds_before_next_failure(
     run.plan = {
         "summary": "Repair two independent failures",
         "files": [],
-        "commands": ["test -f first.txt", "test -f second.txt"],
-        "tests": [],
+        "validation": {
+            "mode": "component",
+            "commands": [
+                {"command": "test -f first.txt"},
+                {"command": "test -f second.txt"},
+            ],
+        },
     }
     seen_attempts: list[int] = []
 
@@ -858,6 +1622,354 @@ def test_command_risk_policy_keeps_permanent_dangers_forbidden():
     assert classify_command("ssh host command")[0] == "forbidden"
 
 
+def test_implementation_plan_allows_design_referenced_planned_capability(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Capability Implementation",
+        slug="capability-implementation",
+        goal="Use planned design contracts",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="展示层",
+        status=DesignStatus.approved,
+    )
+    scope.nodes.append(
+        DesignNode(
+            node_key="stream_client",
+            kind="function",
+            label="订阅日志实时流",
+            description="订阅日志事件并更新展示状态。",
+            details={"capability_refs": ["capability:interface:log-stream"]},
+            position={"x": 0, "y": 0},
+        )
+    )
+    db.add(scope)
+    db.add(
+        SharedCapability(
+            project_id=project.id,
+            stable_key="capability:interface:log-stream",
+            category="interface",
+            name="日志实时流接口",
+            summary="约束日志实时流的订阅签名与事件载荷。",
+            provider="业务服务层",
+            source="design",
+            status="needs_review",
+            implementation_status="planned",
+            instructions={
+                "signature": "subscribeLogStream(filter) -> AsyncIterator<LogEvent>",
+                "contract_role": "design_constraint",
+                "usage_semantics": "planned 状态仍可作为接口设计规范引用。",
+                "interface_contract": {
+                    "inputs": [{"name": "filter", "type": "LogFilter"}],
+                    "outputs": [{"name": "event", "type": "LogEvent"}],
+                },
+            },
+        )
+    )
+    db.commit()
+
+    async def empty_selection(*args, **kwargs):
+        return []
+
+    class FakeClient:
+        context_window_tokens = 128000
+        output_reserve_tokens = 8000
+
+        def __init__(self, provider):
+            del provider
+
+        async def complete_json(self, **kwargs):
+            assert kwargs["schema"] is ImplementationPlan
+            assert "capability:interface:log-stream" in kwargs["prompt"]
+            return ImplementationPlan(
+                summary="按日志实时流接口约束实现展示层订阅。",
+                files=[],
+                validation={"mode": "component", "commands": []},
+                capability_refs=["capability:interface:log-stream"],
+            )
+
+    provider = type(
+        "Provider",
+        (),
+        {"context_window_tokens": 128000, "output_reserve_tokens": 8000},
+    )()
+    monkeypatch.setattr("app.services.implementation.active_provider", lambda db: provider)
+    monkeypatch.setattr("app.services.implementation.OpenAICompatibleClient", FakeClient)
+    monkeypatch.setattr("app.services.implementation.select_capabilities", empty_selection)
+    monkeypatch.setattr("app.services.implementation.current_commit", lambda path: "abc123")
+    monkeypatch.setattr(
+        "app.services.implementation.latest_technology",
+        lambda db, project_id, require_approved=False: {"summary": "已确认技术路线"},
+    )
+
+    plan, _, _ = asyncio.run(generate_implementation_plan(db, project, scope))
+
+    assert plan.capability_refs == ["capability:interface:log-stream"]
+
+
+def test_implementation_plan_materializes_missing_design_capability_ref(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Materialize Capability Ref",
+        slug="materialize-capability-ref",
+        goal="Use design capability refs",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="展示层",
+        status=DesignStatus.approved,
+    )
+    scope.nodes.append(
+        DesignNode(
+            node_key="stream_client",
+            kind="function",
+            label="订阅日志实时流",
+            description="订阅日志事件并更新展示状态。",
+            details={"capability_refs": ["capability:function:stream-client"]},
+            position={"x": 0, "y": 0},
+        )
+    )
+    db.add(scope)
+    db.commit()
+
+    async def empty_selection(*args, **kwargs):
+        return []
+
+    class FakeClient:
+        context_window_tokens = 128000
+        output_reserve_tokens = 8000
+
+        def __init__(self, provider):
+            del provider
+
+        async def complete_json(self, **kwargs):
+            assert kwargs["schema"] is ImplementationPlan
+            return ImplementationPlan(
+                summary="按设计共享契约实现展示层订阅。",
+                files=[],
+                validation={"mode": "component", "commands": []},
+                capability_refs=["capability:function:stream-client"],
+            )
+
+    provider = type(
+        "Provider",
+        (),
+        {"context_window_tokens": 128000, "output_reserve_tokens": 8000},
+    )()
+    monkeypatch.setattr("app.services.implementation.active_provider", lambda db: provider)
+    monkeypatch.setattr("app.services.implementation.OpenAICompatibleClient", FakeClient)
+    monkeypatch.setattr("app.services.implementation.select_capabilities", empty_selection)
+    monkeypatch.setattr("app.services.implementation.current_commit", lambda path: "abc123")
+    monkeypatch.setattr(
+        "app.services.implementation.latest_technology",
+        lambda db, project_id, require_approved=False: {"summary": "已确认技术路线"},
+    )
+
+    plan, _, _ = asyncio.run(generate_implementation_plan(db, project, scope))
+
+    stored = db.scalar(
+        select(SharedCapability).where(
+            SharedCapability.project_id == project.id,
+            SharedCapability.stable_key == "capability:function:stream-client",
+        )
+    )
+    assert plan.capability_refs == ["capability:function:stream-client"]
+    assert stored is not None
+    assert stored.status == "needs_review"
+    assert stored.implementation_status == "planned"
+
+
+def test_implementation_plan_asks_model_to_allow_frontend_root_validation_context(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Frontend Context",
+        slug="frontend-context",
+        goal="Implement frontend display layer",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="展示层",
+        status=DesignStatus.approved,
+        nodes=[
+            DesignNode(
+                node_key="log_view",
+                kind="component",
+                label="日志视图",
+                description="展示日志列表。",
+                position={"x": 0, "y": 0},
+            )
+        ],
+    )
+    db.add(scope)
+    db.commit()
+
+    async def empty_selection(*args, **kwargs):
+        return []
+
+    class FakeClient:
+        context_window_tokens = 128000
+        output_reserve_tokens = 8000
+
+        def __init__(self, provider):
+            del provider
+
+        async def complete_json(self, **kwargs):
+            if kwargs["schema"] is ImplementationPlan:
+                return ImplementationPlan(
+                    summary="实现展示层日志视图。",
+                    files=[
+                        {
+                            "path": "frontend/src/logs/LogView.tsx",
+                            "action": "create",
+                            "content": "export function LogView() { return null }\n",
+                        }
+                    ],
+                    owned_paths=["frontend/src/logs"],
+                    validation={
+                        "mode": "component",
+                        "commands": [
+                            {
+                                "command": "cd frontend && npx tsc --noEmit",
+                                "purpose": "验证前端类型",
+                                "paths": ["frontend/."],
+                                "interface_ids": [],
+                            }
+                        ],
+                    },
+                )
+            assert kwargs["schema"] is ValidationContextPathAssessment
+            assert '"frontend"' in kwargs["prompt"]
+            return ValidationContextPathAssessment(
+                decisions=[
+                    {
+                        "path": "frontend",
+                        "allow": True,
+                        "classification": "project_context",
+                        "reason": "当前任务是展示层实现，frontend 是前端应用根目录。",
+                    }
+                ]
+            )
+
+    provider = type(
+        "Provider",
+        (),
+        {"context_window_tokens": 128000, "output_reserve_tokens": 8000},
+    )()
+    monkeypatch.setattr("app.services.implementation.active_provider", lambda db: provider)
+    monkeypatch.setattr("app.services.implementation.OpenAICompatibleClient", FakeClient)
+    monkeypatch.setattr("app.services.implementation.select_capabilities", empty_selection)
+    monkeypatch.setattr("app.services.implementation.current_commit", lambda path: "abc123")
+    monkeypatch.setattr(
+        "app.services.implementation.latest_technology",
+        lambda db, project_id, require_approved=False: {"summary": "前端使用现有 TypeScript"},
+    )
+
+    plan, _, _ = asyncio.run(generate_implementation_plan(db, project, scope))
+
+    assert plan.validation.owned_paths == ["frontend"]
+    assert plan.validation.commands[0].paths == ["frontend/."]
+
+
+def test_implementation_plan_allows_ready_planned_capability_without_selection(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Unselected Capability",
+        slug="unselected-capability",
+        goal="Use ready planned contracts",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="业务服务层",
+        status=DesignStatus.approved,
+    )
+    db.add(scope)
+    db.add(
+        SharedCapability(
+            project_id=project.id,
+            stable_key="capability:type:log-event",
+            category="type",
+            name="LogEvent",
+            summary="日志事件的数据结构约定。",
+            provider="展示层",
+            source="design",
+            status="ready",
+            implementation_status="planned",
+            instructions={
+                "contract_role": "design_constraint",
+                "usage_semantics": "planned 状态仍可作为类型契约引用。",
+                "interface_contract": {"type": "LogEvent"},
+            },
+        )
+    )
+    db.commit()
+
+    async def empty_selection(*args, **kwargs):
+        return []
+
+    class FakeClient:
+        context_window_tokens = 128000
+        output_reserve_tokens = 8000
+
+        def __init__(self, provider):
+            del provider
+
+        async def complete_json(self, **kwargs):
+            assert kwargs["schema"] is ImplementationPlan
+            return ImplementationPlan(
+                summary="按 LogEvent 类型契约实现日志服务。",
+                files=[],
+                validation={"mode": "component", "commands": []},
+                capability_refs=["capability:type:log-event"],
+            )
+
+    provider = type(
+        "Provider",
+        (),
+        {"context_window_tokens": 128000, "output_reserve_tokens": 8000},
+    )()
+    monkeypatch.setattr("app.services.implementation.active_provider", lambda db: provider)
+    monkeypatch.setattr("app.services.implementation.OpenAICompatibleClient", FakeClient)
+    monkeypatch.setattr("app.services.implementation.select_capabilities", empty_selection)
+    monkeypatch.setattr("app.services.implementation.current_commit", lambda path: "abc123")
+    monkeypatch.setattr(
+        "app.services.implementation.latest_technology",
+        lambda db, project_id, require_approved=False: {"summary": "已确认技术路线"},
+    )
+
+    plan, _, _ = asyncio.run(generate_implementation_plan(db, project, scope))
+
+    assert plan.capability_refs == ["capability:type:log-event"]
+
+
 def test_unknown_command_risk_is_decided_by_model(monkeypatch, db, tmp_path: Path):
     project, _, run, _ = implementation_fixture(db, tmp_path)
     run.plan = {
@@ -1153,6 +2265,115 @@ def test_boundary_solution_can_upgrade_to_project_task(
     assert project_action.action_type == "custom"
     assert project_action.status == JobStatus.queued
     assert job.result["project_action_id"] == project_action.id
+
+
+def test_preview_boundary_solution_retry_scoped_replaces_plan_without_launching(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Preview Boundary Retry",
+        slug="preview-boundary-retry",
+        goal="Retry preview plan inside boundary",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="日志条目组件",
+        status=DesignStatus.approved,
+    )
+    db.add(scope)
+    db.flush()
+    batch = ImplementationBatch(
+        project_id=project.id,
+        root_scope_id=scope.id,
+        status="draft",
+        design_snapshot={"scopes": [{"scope_id": scope.id, "name": scope.name}]},
+        impact_analysis={"summary": "含边界阻塞", "affected": []},
+    )
+    db.add(batch)
+    db.flush()
+    run = ImplementationRun(
+        project_id=project.id,
+        scope_id=scope.id,
+        batch_id=batch.id,
+        status=JobStatus.interrupted,
+        stage="waiting_solution",
+        plan={
+            "summary": "边界阻塞",
+            "files": [],
+            "validation": {"mode": "component", "commands": []},
+        },
+        summary="边界阻塞",
+        last_failure={
+            "exception_type": "TaskBoundaryViolation",
+            "recommended_escalation": "upgrade_contract",
+        },
+        solution_options=[
+            {
+                "id": "retry",
+                "title": "在当前组件边界内重试",
+                "description": "不修改共享契约",
+                "rationale": "可收敛到组件私有实现",
+                "tradeoffs": [],
+                "action": "retry_scoped",
+                "instruction": "仅修改组件私有文件",
+            }
+        ],
+    )
+    db.add(run)
+    db.commit()
+
+    async def fake_generate_plan(*args, **kwargs):
+        return (
+            ImplementationPlan(
+                summary="已收敛到组件边界",
+                files=[
+                    {
+                        "path": "frontend/src/logs/LogEntry.tsx",
+                        "action": "create",
+                        "content": "export function LogEntry() { return null }\n",
+                    }
+                ],
+                validation={"mode": "component", "commands": []},
+                owned_paths=["frontend/src/logs"],
+            ),
+            "contract-fp",
+            "head-sha",
+        )
+
+    launched: list[str | None] = []
+    monkeypatch.setattr(
+        "app.routers.implementations.generate_implementation_plan",
+        fake_generate_plan,
+    )
+    monkeypatch.setattr("app.routers.implementations.launch", lambda run_id=None: launched.append(run_id))
+    monkeypatch.setattr(
+        "app.routers.implementations.launch_action_request",
+        lambda action_id: None,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/implementations/{run.id}/select-repair-solution",
+            json={"option_id": "retry"},
+        )
+        assert response.status_code == 202, response.text
+
+    asyncio.run(execute_action_request(response.json()["id"]))
+    db.refresh(run)
+    db.refresh(batch)
+
+    assert run.status == JobStatus.queued
+    assert run.stage == "queued"
+    assert run.job_id is None
+    assert run.plan["summary"] == "已收敛到组件边界"
+    assert batch.status == "draft"
+    assert launched == []
 
 
 def test_boundary_solution_can_upgrade_to_contract_task(

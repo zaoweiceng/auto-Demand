@@ -26,6 +26,7 @@ from app.services.design import (
     canonical_child_source,
     generate_scope,
     latest_technology,
+    normalize_root_scope_graph,
     redesign_scope,
     update_scope,
 )
@@ -133,6 +134,21 @@ def save_scope(
         raise HTTPException(409, "当前层级正在实现，暂时不能修改设计")
     try:
         update_scope(db, scope, payload)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return read_scope(scope.id, db)
+
+
+@router.post("/scopes/{scope_id}/normalize-root-architecture", response_model=ScopeGraph)
+def normalize_root_architecture_endpoint(
+    scope_id: str,
+    db: Session = Depends(get_db),
+) -> ScopeGraph:
+    scope = get_scope_or_404(db, scope_id)
+    if scope.status == DesignStatus.implementing:
+        raise HTTPException(409, "当前层级正在实现，暂时不能修复架构层级")
+    try:
+        normalize_root_scope_graph(db, scope)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return read_scope(scope.id, db)

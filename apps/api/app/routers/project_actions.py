@@ -33,6 +33,11 @@ from app.services.action_requests import (
     publish_action_request,
 )
 from app.services.implementation import assess_command_risks
+from app.services.interface_contracts import (
+    integration_readiness,
+    latest_interface_document,
+    rebuild_interface_document,
+)
 from app.services.project_actions import (
     ACTION_CATALOG,
     base_project_action_instruction,
@@ -42,6 +47,7 @@ from app.services.project_actions import (
     source_fingerprint,
 )
 from app.services.project_contracts import ensure_project_contract
+from app.services.workspace import git_status
 
 router = APIRouter(tags=["project-actions"])
 
@@ -115,16 +121,28 @@ def project_action_catalog(
             if action_type == "readme"
             else (root / "doc").is_dir()
             if action_type in {"documentation", "health_check"}
+            else git_status(root).get("dirty", False)
+            if action_type == "git_workspace"
             else bool(latest and latest.status == JobStatus.completed)
+        )
+        readiness = (
+            integration_readiness(db, project)
+            if action_type == "integration_test"
+            else {"ready": True, "blockers": [], "warnings": []}
         )
         result.append(
             ProjectActionCatalogItem(
                 action_type=action_type,
                 title=title,
                 description=description,
+                available=bool(readiness["ready"]),
+                blockers=list(readiness.get("blockers", [])),
+                readiness=readiness,
                 button_label=(
                     "自定义任务"
                     if action_type == "custom"
+                    else "清理/提交工作区"
+                    if action_type == "git_workspace"
                     else f"{'更新' if exists else '生成'}{title}"
                 ),
                 requires_license=action_type == "license_security"
@@ -134,6 +152,30 @@ def project_action_catalog(
             )
         )
     return result
+
+
+@router.get("/projects/{project_id}/interface-contracts")
+def read_interface_contracts(
+    project_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    return latest_interface_document(db, project)
+
+
+@router.post("/projects/{project_id}/interface-contracts/rebuild")
+def rebuild_interface_contracts(
+    project_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, "未找到项目")
+    document = rebuild_interface_document(db, project)
+    db.commit()
+    return document
 
 
 @router.get(

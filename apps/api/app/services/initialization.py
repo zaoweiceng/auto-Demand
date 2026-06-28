@@ -17,11 +17,13 @@ from app.models import (
     ProjectInitializationRun,
 )
 from app.schemas import JobRead, ProjectInitializationPlan
+from app.services.context import ContextSection, TaskContextAssembler
 from app.services.design import (
     active_provider,
     graph_snapshot,
     latest_technology,
 )
+from app.services.interface_contracts import rebuild_interface_document
 from app.services.llm import OpenAICompatibleClient
 from app.services.project_contracts import (
     build_contract_snapshot,
@@ -227,6 +229,12 @@ async def execute_initialization(run_id: str) -> None:
                     target = ensure_within(worktree, worktree / operation["path"])
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(operation["content"])
+                rebuild_interface_document(
+                    db,
+                    project,
+                    root=worktree,
+                    persist_revision=False,
+                )
                 contract_problems = [
                     *validate_contract_snapshot(worktree, build_contract_snapshot(worktree)),
                     *validate_local_references(worktree),
@@ -238,6 +246,7 @@ async def execute_initialization(run_id: str) -> None:
                 )
                 project.git_branch = branch
                 ensure_project_contract(db, project)
+                rebuild_interface_document(db, project)
                 run.status = JobStatus.completed
                 run.branch = branch
                 run.commit_sha = sha
@@ -284,8 +293,34 @@ async def generate_initialization_plan(
     db: Session,
     project: Project,
 ) -> ProjectInitializationPlan:
-    client = OpenAICompatibleClient(active_provider(db))
+    provider = active_provider(db)
+    client = OpenAICompatibleClient(provider)
     language = ui_language_name()
+    context = await TaskContextAssembler(
+        db,
+        project,
+        provider,
+        client=client,
+    ).assemble(
+        task="生成项目初始化骨架",
+        fixed_prompt_tokens=4000,
+        sections=[
+            ContextSection(
+                "design",
+                "已确认设计",
+                initialization_design_snapshot(db, project.id),
+                ["design-scopes"],
+                100,
+            ),
+            ContextSection(
+                "design",
+                "已确认技术路线",
+                latest_technology(db, project.id, require_approved=True),
+                ["technology-route"],
+                90,
+            ),
+        ],
+    )
     return await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=PROJECT_INITIALIZATION_PROMPT.format(
@@ -297,14 +332,8 @@ async def generate_initialization_plan(
                 },
                 ensure_ascii=False,
             ),
-            design=json.dumps(
-                initialization_design_snapshot(db, project.id),
-                ensure_ascii=False,
-            )[:50_000],
-            technology=json.dumps(
-                latest_technology(db, project.id, require_approved=True),
-                ensure_ascii=False,
-            ),
+            design=context,
+            technology="已包含在设计上下文中。",
             language=language,
         ),
         schema=ProjectInitializationPlan,

@@ -37,7 +37,17 @@ function task(
       priority: 0,
       attempts: 0,
       max_attempts: 3,
-      plan: { summary: id, files: [], commands: [], tests: [] },
+      plan: {
+        summary: id,
+        files: [],
+        validation: {
+          mode: "component",
+          commands: [],
+          test_paths: [],
+          owned_paths: [],
+          interface_ids: [],
+        },
+      },
       summary: id,
       stage,
       repair_attempts: 0,
@@ -58,7 +68,20 @@ describe("execution helpers", () => {
     const item = task("query", "running", "validating");
     item.run.summary = "查询服务";
     item.run.plan.summary = "实现参数转换、标准化查询条件和查询结果类型";
-    item.run.plan.commands = ["go test ./..."];
+    item.run.plan.validation = {
+      mode: "component",
+      commands: [
+        {
+          command: "go test ./...",
+          purpose: "验证当前组件",
+          paths: [],
+          interface_ids: [],
+        },
+      ],
+      test_paths: [],
+      owned_paths: [],
+      interface_ids: [],
+    };
     item.job = {
       id: "job",
       kind: "implementation",

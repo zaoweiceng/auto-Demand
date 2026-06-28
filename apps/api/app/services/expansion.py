@@ -20,6 +20,17 @@ from app.services.initialization import create_initialization, launch_initializa
 running_expansions: dict[str, asyncio.Task] = {}
 
 
+def expansion_nodes_for_scope(nodes: list[DesignNode], parent: DesignScope) -> list[DesignNode]:
+    if parent.depth != 0:
+        return nodes
+    layers = [
+        node
+        for node in nodes
+        if (node.details or {}).get("architecture_role") == "layer" and not node.parent_node_id
+    ]
+    return layers or nodes
+
+
 def launch_expansion(run_id: str) -> None:
     task = running_expansions.get(run_id)
     if task and not task.done():
@@ -76,7 +87,7 @@ async def execute_expansion(run_id: str) -> None:
                         )
                     ).all()
                 )
-                for node in nodes:
+                for node in expansion_nodes_for_scope(nodes, parent):
                     visited_nodes += 1
                     run.processed_nodes = visited_nodes
                     if visited_nodes > run.node_limit:

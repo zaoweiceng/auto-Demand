@@ -63,6 +63,8 @@ export function useEventStream() {
         void queryClient.invalidateQueries({
           queryKey: ["implementationWorkbench", event.project_id],
         });
+        void queryClient.invalidateQueries({ queryKey: ["implementationBatch"] });
+        void queryClient.invalidateQueries({ queryKey: ["jobs", event.project_id] });
       }
       if (event.type === "project-actions.updated") {
         void queryClient.invalidateQueries({

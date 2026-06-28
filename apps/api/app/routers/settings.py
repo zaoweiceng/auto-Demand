@@ -29,6 +29,8 @@ def provider_read(provider: ProviderConfig) -> ProviderRead:
         base_url=provider.base_url,
         model_name=provider.model_name,
         is_active=provider.is_active,
+        context_window_tokens=provider.context_window_tokens,
+        output_reserve_tokens=provider.output_reserve_tokens,
         has_api_key=bool(get_api_key(provider.secret_ref)),
         last_error=provider.last_error,
     )
@@ -73,6 +75,8 @@ async def create_provider(payload: ProviderWrite, db: Session = Depends(get_db))
         base_url=str(payload.base_url).rstrip("/"),
         model_name=payload.model_name,
         is_active=True,
+        context_window_tokens=payload.context_window_tokens,
+        output_reserve_tokens=payload.output_reserve_tokens,
     )
     db.add(provider)
     db.flush()
@@ -97,6 +101,8 @@ async def update_provider(
     provider.name = payload.name
     provider.base_url = str(payload.base_url).rstrip("/")
     provider.model_name = payload.model_name
+    provider.context_window_tokens = payload.context_window_tokens
+    provider.output_reserve_tokens = payload.output_reserve_tokens
     provider.is_active = True
     db.query(ProviderConfig).filter(ProviderConfig.id != provider.id).update(
         {ProviderConfig.is_active: False}

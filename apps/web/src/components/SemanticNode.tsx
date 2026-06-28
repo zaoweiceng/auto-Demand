@@ -39,6 +39,7 @@ const icons: Record<NodeKind, ReactNode> = {
   external: <GlobalOutlined />,
   function: <FunctionOutlined />,
   type: <TagsOutlined />,
+  variable: <CodeOutlined />,
 };
 
 export function SemanticNode({ data, selected }: NodeProps<SemanticFlowNode>) {

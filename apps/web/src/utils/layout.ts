@@ -48,6 +48,7 @@ export function getArchitectureLayer(node: DesignNode): ArchitectureLayer {
     external: "external",
     function: "backend",
     type: "data",
+    variable: "data",
   }[node.kind] as ArchitectureLayer;
 }
 
@@ -81,11 +82,19 @@ export function layoutArchitecture<T extends Node>(nodes: T[]): T[] {
     isArchitectureLayerNode((node.data as { designNode: DesignNode }).designNode),
   );
   const fallbackLayer = layers[0];
+  const layerByArchitecture = new Map<ArchitectureLayer, string>();
+  layers.forEach((layer) => {
+    const designNode = (layer.data as { designNode: DesignNode }).designNode;
+    layerByArchitecture.set(getArchitectureLayer(designNode), layer.id);
+  });
   const modulesByLayer = new Map<string, T[]>();
   nodes.forEach((node) => {
     const designNode = (node.data as { designNode: DesignNode }).designNode;
     if (!designNode || isArchitectureLayerNode(designNode)) return;
-    const layerKey = designNode.parent_node_id ?? fallbackLayer?.id;
+    const layerKey =
+      designNode.parent_node_id ??
+      layerByArchitecture.get(getArchitectureLayer(designNode)) ??
+      fallbackLayer?.id;
     if (!layerKey) return;
     modulesByLayer.set(layerKey, [...(modulesByLayer.get(layerKey) ?? []), node]);
   });

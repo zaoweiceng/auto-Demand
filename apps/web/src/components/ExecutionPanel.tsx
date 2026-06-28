@@ -678,6 +678,49 @@ export function ExecutionPanel({
         ))}
       </div>
 
+      <div className="execution-command-history">
+        <div className="execution-command-history__header">
+          <strong>命令执行情况</strong>
+          <Tag>{task.commands.length + task.approvals.length} 条记录</Tag>
+        </div>
+        {task.approvals.length > 0 && (
+          <div className="execution-command-history__group">
+            <strong>审批命令</strong>
+            {task.approvals.map((approval) => (
+              <article className="execution-command-record" key={approval.id}>
+                <span>
+                  {approval.status}
+                  {approval.exit_code !== undefined
+                    ? ` · exit ${approval.exit_code}`
+                    : ""}
+                </span>
+                <pre>{approval.command}</pre>
+                {approval.execution_output && (
+                  <pre>{approval.execution_output}</pre>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+        {task.commands.length > 0 ? (
+          <div className="execution-command-history__group">
+            <strong>已执行命令</strong>
+            {task.commands.map((command) => (
+              <article className="execution-command-record" key={command.id}>
+                <span>
+                  exit {command.exit_code ?? "-"} ·{" "}
+                  {new Date(command.created_at).toLocaleString()}
+                </span>
+                <pre>{command.command}</pre>
+                {command.output && <pre>{command.output}</pre>}
+              </article>
+            ))}
+          </div>
+        ) : (
+          <small>当前任务尚未执行命令；开始实现或审批后会在这里显示结果。</small>
+        )}
+      </div>
+
       {isWaitingSolution && (
         <div className="solution-choice-panel">
           <div>
