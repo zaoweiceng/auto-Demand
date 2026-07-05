@@ -175,7 +175,10 @@ export function InspectorPanel({
       scopesByParent.set(item.parent_scope_id, siblings);
     }
     let parentId = scope.parent_scope_id;
-    while (parentId) {
+    // 防御父链环形数据，避免 while 遍历死循环。
+    const visitedParents = new Set<string>();
+    while (parentId && !visitedParents.has(parentId)) {
+      visitedParents.add(parentId);
       relatedExpansionScopeIds.add(parentId);
       parentId = scopesById.get(parentId)?.parent_scope_id;
     }
@@ -183,6 +186,7 @@ export function InspectorPanel({
     while (pending.length) {
       const current = pending.pop()!;
       for (const child of scopesByParent.get(current) ?? []) {
+        if (relatedExpansionScopeIds.has(child.id)) continue;
         relatedExpansionScopeIds.add(child.id);
         pending.push(child.id);
       }
@@ -396,6 +400,19 @@ export function InspectorPanel({
     },
     onError: (error) => message.error(error.message),
   });
+  const retryImplementationBatchTasks = useMutation({
+    mutationFn: () =>
+      api.retryImplementationBatchTasks(implementationBatch!.id),
+    onSuccess: (batch) => {
+      queryClient.setQueryData(
+        ["implementationBatch", batch.root_scope_id],
+        batch,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["jobs", project?.id] });
+      message.success("失败任务已重新加入队列");
+    },
+    onError: (error) => message.error(error.message),
+  });
   const selectBatchBoundarySolution = useMutation({
     mutationFn: ({
       runId,
@@ -525,7 +542,7 @@ export function InspectorPanel({
   const isRootScope = scope?.depth === 0;
   const batchDraft = implementationBatch?.status === "draft";
   const batchPlanning = implementationBatch?.status === "planning";
-  const batchFailed = implementationBatch?.status === "failed";
+  const batchFailed = implementationBatch?.status === "failed" || implementationBatch?.status === "blocked";
   const batchHasBoundaryBlocker = Boolean(
     implementationBatch?.tasks.some((task) =>
       ["waiting_solution", "solution_planning", "waiting_project_action"].includes(
@@ -942,14 +959,23 @@ export function InspectorPanel({
                 {batchFailed ? "查看失败与修复" : "查看任务树"}
               </Button>
               {batchFailed && (
-                <Button
-                  size="small"
-                  type="primary"
-                  loading={retryImplementationBatchPreview.isPending}
-                  onClick={() => retryImplementationBatchPreview.mutate()}
-                >
-                  重新生成计划
-                </Button>
+                <>
+                  <Button
+                    size="small"
+                    loading={retryImplementationBatchTasks.isPending}
+                    onClick={() => retryImplementationBatchTasks.mutate()}
+                  >
+                    重试失败任务
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={retryImplementationBatchPreview.isPending}
+                    onClick={() => retryImplementationBatchPreview.mutate()}
+                  >
+                    重新生成计划
+                  </Button>
+                </>
               )}
               {batchDraft && (
                 <Button
@@ -1007,12 +1033,19 @@ export function InspectorPanel({
             approveMutation.isPending ||
             expansionBlocksImplementation ||
             batchPlanning ||
-            batchSubmitted
+            batchSubmitted ||
+            (scope.status === "implemented" &&
+              effectiveImplementationStatus === "up_to_date" &&
+              !batchFailed)
           }
           title={
             expansionBlocksImplementation
               ? "递归细化完成后才能预览实现"
-              : undefined
+              : scope.status === "implemented" &&
+                  effectiveImplementationStatus === "up_to_date" &&
+                  !batchFailed
+                ? "当前设计已全部实现，无需再次预览"
+                : undefined
           }
           onClick={() => generateImplementation()}
         >
@@ -1026,9 +1059,12 @@ export function InspectorPanel({
               ? "正在生成递归实现计划"
             : batchFailed
               ? "重新预览递归实现"
-              : effectiveImplementationStatus === "changes_pending"
-                ? "预览增量递归实现"
-                : "预览递归实现"}
+              : scope.status === "implemented" &&
+                  effectiveImplementationStatus === "up_to_date"
+                ? "当前设计已全部实现"
+                : effectiveImplementationStatus === "changes_pending"
+                  ? "预览增量递归实现"
+                  : "预览递归实现"}
         </Button>
       </div>
 
@@ -1276,9 +1312,11 @@ export function InspectorPanel({
                                     ? "升级项目任务"
                                     : option.action === "upgrade_contract"
                                       ? "升级契约任务"
-                                      : option.action === "retry_scoped"
-                                        ? "边界内重试"
-                                        : option.title}
+                                      : option.action === "provision_environment"
+                                        ? "全局环境准备"
+                                        : option.action === "retry_scoped"
+                                          ? "边界内重试"
+                                          : option.title}
                                 </Button>
                               ))
                           : [

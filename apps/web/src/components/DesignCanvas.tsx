@@ -596,7 +596,20 @@ export function DesignCanvas({ scopeId, scopes, readOnly = false }: Props) {
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
       onConnect={onConnect}
-      onNodeClick={(_, node) => setNode(node.data.designNode)}
+      onNodeClick={(_, node) => {
+        const designNode = node.data.designNode;
+        setNode(designNode);
+        // 单击有子层级的模块时，主视图直接切换到该子层级；
+        // 叶子节点（无子层级）仅选中，供编辑/删除。
+        const child = findChild(designNode);
+        if (child && child.id !== scopeId) {
+          setScope(child.id);
+          recordOperation({
+            message: `已切换到设计层级：${designNode.label}`,
+            result: { scope_id: child.id, source_node_key: designNode.node_key },
+          });
+        }
+      }}
       onNodeDoubleClick={openChild}
       onNodeDragStart={remember}
       onMoveEnd={(_, nextViewport) => setViewport(nextViewport)}

@@ -81,9 +81,24 @@ SHARED_PARTS = {
     "interfaces",
 }
 PLACEHOLDER_PATTERN = re.compile(
-    r"(?i)(?:github|gitlab|bitbucket)\.com[/:]"
+    r"(?i)"
+    # URL-based placeholders (Go modules, git repos, etc.)
+    r"(?:github|gitlab|bitbucket)\.com[/:]"
     r"(?:your[-_](?:org|organization|username|company|account)|example|changeme)"
-    r"|@(?:your[-_](?:org|scope|company)|example)/|example\.com"
+    r"|@(?:your[-_](?:org|scope|company)|example)/"
+    r"|example\.com"
+    # Generic package name placeholders in manifests
+    r"|(?:^|(?<=\s))name\s*=\s*[\"'](?:your[-_]|example[-_]|changeme)\w+[\"']"
+    r"|(?:^|(?<=\s))name:\s*(?:your[-_]|example[-_]|changeme)\w+"
+    # PHP composer vendor/package: "your-vendor/your-package" or your-vendor/your-package
+    r"|[\"']?(?:your[-_]vendor|your[-_]org|example)[\"']?\s*/\s*[\"']?(?:your[-_]|example[-_]|changeme)[\w-]+[\"']?"
+    # Ruby gemspec / Gemfile: spec.name = "your-gem" or gem "your-gem"
+    r"|(?:(?:spec|s)\.name|gem)\s*=\s*[\"'](?:your[-_]|example[-_]|changeme)[\w-]+[\"']"
+    # Also handle Gemfile: gem "your-gem" (no =)
+    r"|gem\s+[\"'](?:your[-_]|example[-_]|changeme)[\w-]+[\"']"
+    # .NET project root namespace placeholder
+    r"|<RootNamespace>\s*(?:Your|Example|ChangeMe)\w*\s*</RootNamespace>"
+    r"|<AssemblyName>\s*(?:Your|Example|ChangeMe)\w*\s*</AssemblyName>"
 )
 
 
@@ -437,3 +452,194 @@ def project_validation_commands(root: Path) -> list[str]:
     for solution in sorted(root.glob("*.sln")):
         commands.append(f"dotnet test {solution.name}")
     return list(dict.fromkeys(commands))
+
+
+# ── Contract Violation Repair ──
+
+
+def _extract_placeholder_files(root: Path, problems: list[str]) -> set[str]:
+    """从问题描述中提取存在占位标识的文件路径。"""
+    placeholder_files: set[str] = set()
+    for problem in problems:
+        if "占位" not in problem:
+            continue
+        for sep in (" 包含", "："):
+            if sep in problem:
+                candidate = problem.split(sep)[0].strip()
+                if candidate:
+                    test = root / candidate
+                    if test.is_file():
+                        placeholder_files.add(candidate)
+                        break
+    return placeholder_files
+
+
+async def auto_fix_placeholder_identities(
+    root: Path,
+    problems: list[str],
+    client: "OpenAICompatibleClient",
+) -> list[dict[str, Any]]:
+    """LLM 驱动的占位标识修复。将文件内容交给大模型判定如何替换占位标识。
+    返回修复文件列表。"""
+    from app.services.prompts import PRODUCT_DESIGNER
+
+    placeholder_files = _extract_placeholder_files(root, problems)
+    if not placeholder_files:
+        return []
+
+    files: list[dict[str, Any]] = []
+    for rel_path in sorted(placeholder_files):
+        target = root / rel_path
+        content = target.read_text(errors="replace")
+        prompt = f"""以下文件包含占位模块标识、包名或仓库标识，请识别并替换为合理的项目名。
+
+文件路径：{rel_path}
+文件内容：
+```
+{content}
+```
+
+要求：
+1. 识别所有占位标识（如 your-org、your-app、example、changeme、your-scope 等）
+2. 根据文件类型（Go module、npm package、Python project、Rust crate、PHP composer、Ruby gem、.NET project 等）选择合适的替换名称
+3. 对于 Go module 路径，使用合理的组织/用户名替代 your-org/your-username
+4. 对于 npm scope，使用合理的 scope 名替代 @your-scope
+5. 对于 Python/Rust/Dart/Ruby 的包名，使用 autodemand 或合理的项目名
+6. 对于 PHP composer，使用合理的 vendor/package 格式
+7. 对于 .NET，使用合理的命名空间和程序集名称
+8. 只修改占位标识，保持文件结构和格式不变
+9. 返回修复后的完整文件内容"""
+
+        result = await client.complete_json(
+            system=PRODUCT_DESIGNER.format(language="zh-CN"),
+            prompt=prompt,
+            schema=type(
+                "PlaceholderFix",
+                (),
+                {
+                    "__annotations__": {
+                        "path": str,
+                        "action": str,
+                        "content": str,
+                    },
+                    "path": "",
+                    "action": "update",
+                    "content": "",
+                },
+            ),
+        )
+        if hasattr(result, "content") and result.content and result.content != content:
+            target.write_text(result.content)
+            files.append({
+                "path": rel_path,
+                "action": getattr(result, "action", "update") or "update",
+                "content": result.content,
+            })
+    return files
+
+
+def build_contract_problem_context(root: Path, problems: list[str]) -> dict[str, Any]:
+    """构建契约问题的上下文描述，用于 LLM 修复。包含受影响文件的完整内容。"""
+    snapshot = build_contract_snapshot(root)
+
+    # 从问题描述中提取受影响的文件路径，读取其内容
+    affected_files: dict[str, str] = {}
+    for problem in problems:
+        for sep in (" 包含", "："):
+            if sep in problem:
+                candidate = problem.split(sep)[0].strip()
+                if candidate:
+                    test = root / candidate
+                    if test.is_file():
+                        try:
+                            affected_files[candidate] = test.read_text(errors="replace")[:8000]
+                        except OSError:
+                            pass
+                    break
+        # Also check for paths in the problem text (e.g. "path/to/file 引用不存在...")
+        for token in problem.replace("：", " ").split():
+            token = token.strip().rstrip("：。，,")
+            if token and "/" in token and token not in affected_files:
+                test = root / token
+                if test.is_file():
+                    try:
+                        affected_files[token] = test.read_text(errors="replace")[:8000]
+                    except OSError:
+                        pass
+
+    return {
+        "problems": problems,
+        "placeholder_files": snapshot["placeholder_files"],
+        "manifests": snapshot["manifests"][:30],
+        "source_roots": snapshot["source_roots"],
+        "affected_file_contents": affected_files,
+    }
+
+
+async def repair_contract_violations(
+    db: Session,
+    project: Project,
+    root: Path,
+    problems: list[str],
+    client: "OpenAICompatibleClient",
+) -> list[dict[str, Any]]:
+    """LLM 驱动的契约问题修复。先尝试 LLM 修复占位标识，再处理其他契约问题。返回修复文件列表。"""
+    from app.services.prompts import PRODUCT_DESIGNER
+
+    # 1. LLM 修复占位标识
+    auto_fixed = await auto_fix_placeholder_identities(root, problems, client)
+    if auto_fixed:
+        return auto_fixed
+
+    # 2. 通用 LLM 修复（本地引用断链、模块冲突等）
+    context = build_contract_problem_context(root, problems)
+    prompt = f"""以下项目在执行项目级操作后，契约校验发现了以下问题：
+
+{json.dumps(context, ensure_ascii=False, indent=2)}
+
+请为每个问题生成修复方案。返回一个 JSON 对象，包含 files 数组，每个元素包含：
+- path: 需要修改的文件路径（相对于项目根目录）
+- action: "update" 或 "create"
+- content: 修复后的完整文件内容
+
+注意：
+1. affected_file_contents 中包含了出问题文件的当前内容，请基于此修复
+2. 对于占位模块标识，请使用合理的项目名替换
+3. 对于模块标识冲突，请统一为一个合理的标识
+4. 对于不存在的本地引用：
+   - 如果是 import 路径错误，修正 import 路径
+   - 如果引用的文件/模块需要创建，在 files 中创建它
+   - 如果引用已过时，移除该 import
+5. 对于共享类型/接口提升导致的引用变化，需要同时更新所有引用该类型的文件
+6. 只修复确实存在问题的文件，不要修改无关文件"""
+
+    result = await client.complete_json(
+        system=PRODUCT_DESIGNER.format(language="zh-CN"),
+        prompt=prompt,
+        schema=type(
+            "ContractRepairPlan",
+            (),
+            {
+                "__annotations__": {"files": list[dict[str, Any]]},
+                "files": [],
+            },
+        ),
+    )
+    return list(result.files) if hasattr(result, "files") and result.files else []
+
+
+def revalidate_contracts(
+    root: Path,
+    changed_paths: set[str],
+    mode: str,
+) -> list[str]:
+    """重新运行契约校验，返回仍存在的问题列表。"""
+    if mode == "project_integration":
+        return [
+            *validate_contract_snapshot(root, build_contract_snapshot(root)),
+            *validate_local_references(root),
+        ]
+    return [
+        *validate_scoped_contract_files(root, changed_paths),
+        *validate_local_references(root, changed_paths),
+    ]

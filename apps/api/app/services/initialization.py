@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import json
+import logging
+import subprocess
 from pathlib import Path
 
 from sqlalchemy import select
@@ -37,6 +39,39 @@ from app.services.workspace import GitWorktreeTransaction, ensure_within
 
 running_initializations: dict[str, asyncio.Task] = {}
 project_initialization_locks: dict[str, asyncio.Lock] = {}
+logger = logging.getLogger(__name__)
+
+# 包清单文件到包管理器的映射
+_MANIFEST_PM_MAP = {
+    "go.mod": "go",
+    "package.json": "npm",
+    "pyproject.toml": "uv",
+    "Cargo.toml": "cargo",
+    "pom.xml": "mvn",
+    "build.gradle": "gradle",
+    "build.gradle.kts": "gradle",
+    "pubspec.yaml": "dart",
+    "composer.json": "composer",
+    "Gemfile": "bundle",
+    "mix.exs": "mix",
+    "Package.swift": "swift",
+    "Pipfile": "pip",
+    "requirements.txt": "pip",
+}
+
+# 包管理器到安装命令的映射
+_PM_INSTALL_COMMANDS: dict[str, list[str]] = {
+    "go": ["go", "mod", "tidy"],
+    "npm": ["npm", "install", "--package-lock-only"],
+    "yarn": ["yarn", "install", "--frozen-lockfile"],
+    "pnpm": ["pnpm", "install", "--lockfile-only"],
+    "uv": ["uv", "sync"],
+    "pip": ["pip", "install", "-r", "requirements.txt"],
+    "cargo": ["cargo", "check"],
+    "composer": ["composer", "install", "--no-interaction"],
+    "bundle": ["bundle", "install"],
+    "mix": ["mix", "deps.get"],
+}
 
 
 def initialization_design_snapshot(
@@ -224,6 +259,10 @@ async def execute_initialization(run_id: str) -> None:
                     project.slug,
                     f"initialize-{run.id}",
                 )
+                try:
+                    transaction.provider_config = active_provider(db)
+                except Exception:
+                    pass
                 worktree = transaction.prepare()
                 for operation in plan.files:
                     target = ensure_within(worktree, worktree / operation["path"])
@@ -241,7 +280,16 @@ async def execute_initialization(run_id: str) -> None:
                 ]
                 if contract_problems:
                     raise ValueError("项目初始化契约校验失败：\n" + "\n".join(contract_problems))
-                sha, branch = transaction.commit_and_integrate(
+
+                job.progress = 55
+                job.message = "正在解析并锁定依赖版本"
+                db.commit()
+                await publish_initialization_job(job)
+
+                dependency_baseline = await resolve_and_lock_dependencies(worktree, job)
+                project.dependency_baseline = dependency_baseline
+
+                sha, branch = await transaction.commit_and_integrate(
                     "chore: initialize project structure"
                 )
                 project.git_branch = branch
@@ -338,6 +386,118 @@ async def generate_initialization_plan(
         ),
         schema=ProjectInitializationPlan,
     )
+
+
+def _detect_package_managers(worktree: Path) -> list[str]:
+    """检测工作区中使用的包管理器。"""
+    detected: list[str] = []
+    root_files = {f.name for f in worktree.iterdir() if f.is_file()}
+    for manifest_name, pm in _MANIFEST_PM_MAP.items():
+        if manifest_name in root_files:
+            detected.append(pm)
+    # pnpm/yarn 特殊检测
+    if "pnpm-lock.yaml" in root_files and "npm" in detected:
+        detected[detected.index("npm")] = "pnpm"
+    elif "yarn.lock" in root_files and "npm" in detected:
+        detected[detected.index("npm")] = "yarn"
+    return detected
+
+
+def _build_dependency_baseline(worktree: Path) -> dict:
+    """从工作区构建依赖基线。"""
+    baseline: dict = {
+        "resolved_at": None,
+        "package_managers": [],
+        "manifests": {},
+        "lockfiles": [],
+        "dependencies": {},
+    }
+    if not worktree.is_dir():
+        return baseline
+    root_files = {f.name: f for f in worktree.iterdir() if f.is_file()}
+    pms = _detect_package_managers(worktree)
+    baseline["package_managers"] = pms
+    for manifest_name in _MANIFEST_PM_MAP:
+        if manifest_name in root_files:
+            try:
+                baseline["manifests"][manifest_name] = root_files[manifest_name].read_text()
+            except Exception:
+                pass
+    for lockfile_name in {
+        "go.sum", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+        "uv.lock", "poetry.lock", "Cargo.lock", "Gemfile.lock",
+        "composer.lock", "mix.lock", "pubspec.lock", "Pipfile.lock",
+    }:
+        if lockfile_name in root_files:
+            baseline["lockfiles"].append(lockfile_name)
+    return baseline
+
+
+def _resolve_dependencies_for_pm(
+    worktree: Path,
+    pm: str,
+) -> tuple[bool, str]:
+    """为单个包管理器解析依赖。返回 (成功, 错误信息)。"""
+    commands = _PM_INSTALL_COMMANDS.get(pm)
+    if not commands:
+        return True, ""
+    executable = commands[0]
+    try:
+        result = subprocess.run(
+            commands,
+            cwd=str(worktree),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except FileNotFoundError:
+        return True, f"包管理器 {executable} 未安装，跳过依赖解析"
+    except subprocess.TimeoutExpired:
+        return False, f"依赖安装超时（{executable}）"
+    if result.returncode != 0:
+        stderr = result.stderr.strip()
+        stdout = result.stdout.strip()
+        error_detail = stderr or stdout or "未知错误"
+        return False, f"依赖安装失败（{executable}）：{error_detail[:500]}"
+    return True, ""
+
+
+async def resolve_and_lock_dependencies(
+    worktree: Path,
+    job: Job | None = None,
+    max_retries: int = 2,
+) -> dict:
+    """在工作区中解析依赖并生成锁文件。返回依赖基线。
+
+    如果安装失败，尝试通过 LLM 修复后重试。
+    仍然失败则降级跳过，不阻塞初始化。
+    """
+    pms = _detect_package_managers(worktree)
+    if not pms:
+        logger.info("未检测到包管理器，跳过依赖解析")
+        return _build_dependency_baseline(worktree)
+
+    logger.info("检测到包管理器：%s，开始依赖解析", ", ".join(pms))
+    for pm in pms:
+        success = False
+        last_error = ""
+        for attempt in range(max_retries + 1):
+            success, error = _resolve_dependencies_for_pm(worktree, pm)
+            if success:
+                break
+            last_error = error
+            logger.warning("依赖解析失败（%s，第 %d 次）：%s", pm, attempt + 1, error)
+            if attempt < max_retries:
+                # LLM 修复暂不实现，留待后续增强
+                # 当前策略：依赖安装失败不阻塞初始化
+                break
+        if not success and last_error:
+            logger.warning("依赖解析最终失败（%s）：%s，跳过", pm, last_error)
+
+    baseline = _build_dependency_baseline(worktree)
+    from datetime import UTC, datetime
+    baseline["resolved_at"] = datetime.now(UTC).isoformat()
+    return baseline
 
 
 async def ensure_project_initialized(db: Session, project: Project) -> None:

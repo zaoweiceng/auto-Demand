@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,11 @@ from app.models import (
     ProjectActionRun,
     SharedCapability,
 )
-from app.routers.implementations import build_implementation_batch_preview, next_queued_run_id
+from app.routers.implementations import (
+    build_implementation_batch_preview,
+    compute_scope_task_readiness,
+    next_queued_run_id,
+)
 from app.schemas import (
     CommandAutoReviewDecision,
     CommandRiskAssessment,
@@ -37,6 +42,8 @@ from app.schemas import (
     ImplementationSolutionOptions,
     ProjectActionPlan,
     RepairCommand,
+    TaskBoundaryAssessment,
+    TaskBoundaryDecision,
     ValidationContextPathAssessment,
 )
 from app.services.action_requests import execute_action_request
@@ -49,10 +56,12 @@ from app.services.implementation import (
     assess_command_risks,
     auto_review_pending_commands,
     classify_command,
+    collect_plan_boundary_issues,
     concise_implementation_title,
     generate_implementation_plan,
     normalize_contract_changes,
     prepare_plan_command_approvals,
+    review_and_validate_plan_contract_boundaries,
     run_command,
     validate_plan_contract_boundaries,
 )
@@ -305,8 +314,9 @@ def test_recursive_batch_creates_leaf_first_dependencies(
         *,
         batch_id=None,
         force_new=False,
+        precomputed_dependency_baseline=None,
     ):
-        del instruction, force_new
+        del instruction, force_new, precomputed_dependency_baseline
         run = ImplementationRun(
             project_id=project.id,
             scope_id=scope.id,
@@ -425,8 +435,9 @@ def test_recursive_batch_preview_failure_cleans_partial_runs(
         *,
         batch_id=None,
         force_new=False,
+        precomputed_dependency_baseline=None,
     ):
-        del instruction, force_new
+        del instruction, force_new, precomputed_dependency_baseline
         if scope.id == root.id:
             raise RuntimeError("model stopped mid-batch")
         run = ImplementationRun(
@@ -483,8 +494,9 @@ def test_recursive_batch_preview_failure_cleans_partial_runs(
         *,
         batch_id=None,
         force_new=False,
+        precomputed_dependency_baseline=None,
     ):
-        del instruction, force_new
+        del instruction, force_new, precomputed_dependency_baseline
         run = ImplementationRun(
             project_id=project.id,
             scope_id=scope.id,
@@ -575,8 +587,9 @@ def test_recursive_batch_preview_serializes_same_file_writers_without_failing(
         *,
         batch_id=None,
         force_new=False,
+        precomputed_dependency_baseline=None,
     ):
-        del instruction, force_new
+        del instruction, force_new, precomputed_dependency_baseline
         path = "frontend/src/components/shared/TimestampDisplay.tsx"
         run = ImplementationRun(
             project_id=project.id,
@@ -681,8 +694,9 @@ def test_recursive_batch_boundary_violation_creates_retryable_preview_task(
         *,
         batch_id=None,
         force_new=False,
+        precomputed_dependency_baseline=None,
     ):
-        del instruction, force_new
+        del instruction, force_new, precomputed_dependency_baseline
         if scope.id == root.id:
             raise TaskBoundaryViolation(
                 {
@@ -803,8 +817,9 @@ def test_recursive_batch_scope_approval_queues_dependency_subtree(
         *,
         batch_id=None,
         force_new=False,
+        precomputed_dependency_baseline=None,
     ):
-        del instruction, force_new
+        del instruction, force_new, precomputed_dependency_baseline
         run = ImplementationRun(
             project_id=project.id,
             scope_id=scope.id,
@@ -869,7 +884,8 @@ def test_recursive_batch_scope_approval_queues_dependency_subtree(
     assert next_queued_run_id() == runs[grandchild.id].id
 
 
-def test_recursive_implementation_preview_is_blocked_until_expansion_completes(
+def test_recursive_implementation_preview_marks_expanding_scope_as_blocked(
+    monkeypatch,
     db,
     tmp_path: Path,
 ):
@@ -897,14 +913,21 @@ def test_recursive_implementation_preview_is_blocked_until_expansion_completes(
     db.add(expansion)
     db.commit()
 
+    disable_preview_background_task(monkeypatch)
+
     with TestClient(app) as client:
         response = client.post(
             f"/api/v1/scopes/{root.id}/implementation-batches/preview",
             json={"instruction": ""},
         )
 
-    assert response.status_code == 409
-    assert "细化完成后才能预览实现" in response.json()["detail"]
+    # 放宽门控后不再整体 409，而是照常创建批次；具体层级由 readiness 标签体现被细化阻塞。
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "planning"
+    readiness, block_reason, next_action = compute_scope_task_readiness(root, expansion)
+    assert readiness == "blocked_by_design"
+    assert block_reason
+    assert next_action == "wait_expansion"
 
 
 def test_recursive_implementation_preview_ignores_sibling_expansion(
@@ -1892,6 +1915,132 @@ def test_implementation_plan_asks_model_to_allow_frontend_root_validation_contex
     assert plan.validation.commands[0].paths == ["frontend/."]
 
 
+def test_implementation_plan_records_semantic_boundary_decisions(
+    monkeypatch,
+    db,
+    tmp_path: Path,
+):
+    project = Project(
+        name="Semantic Boundary Plan",
+        slug="semantic-boundary-plan",
+        goal="允许必要的跨层级胶水代码修改",
+        path=str(tmp_path),
+        kind="existing",
+    )
+    db.add(project)
+    db.flush()
+    scope = DesignScope(
+        project_id=project.id,
+        name="Caller",
+        status=DesignStatus.approved,
+        nodes=[
+            DesignNode(
+                node_key="caller",
+                label="调用方",
+                kind="component",
+                description="需要更新 handler 胶水代码。",
+                position={"x": 0, "y": 0},
+            )
+        ],
+    )
+    other_scope = DesignScope(
+        project_id=project.id,
+        name="Handler",
+        status=DesignStatus.implemented,
+    )
+    db.add_all([scope, other_scope])
+    db.flush()
+    db.add(
+        ImplementationRun(
+            project_id=project.id,
+            scope_id=other_scope.id,
+            status=JobStatus.completed,
+            plan={
+                "summary": "handler",
+                "files": [
+                    {
+                        "path": "backend/internal/handler/grpc_handler.go",
+                        "action": "create",
+                        "content": "package handler\n",
+                    }
+                ],
+                "validation": {"mode": "component", "commands": []},
+                "owned_paths": ["backend/internal/handler"],
+            },
+            summary="handler",
+        )
+    )
+    db.commit()
+
+    async def empty_selection(*args, **kwargs):
+        return []
+
+    class FakeClient:
+        context_window_tokens = 128000
+        output_reserve_tokens = 8000
+
+        def __init__(self, provider):
+            del provider
+
+        async def complete_json(self, **kwargs):
+            if kwargs["schema"] is ImplementationPlan:
+                return ImplementationPlan(
+                    summary="更新调用方依赖的 handler 胶水代码。",
+                    files=[
+                        {
+                            "path": "backend/internal/handler/grpc_handler.go",
+                            "action": "update",
+                            "content": "package handler\n",
+                        }
+                    ],
+                    validation={"mode": "component", "commands": []},
+                    owned_paths=["backend/internal"],
+                )
+            assert kwargs["schema"] is TaskBoundaryAssessment
+            candidates = json.loads(
+                kwargs["prompt"]
+                .split("候选边界问题：", 1)[1]
+                .split("\n仓库、设计与项目契约上下文：", 1)[0]
+            )
+            return TaskBoundaryAssessment(
+                decisions=[
+                    {
+                        "candidate_id": candidate["candidate_id"],
+                        "path": candidate["path"],
+                        "problem": candidate["problem"],
+                        "allow": True,
+                        "classification": "cross_scope_required",
+                        "reason": "当前设计需要更新 handler 胶水代码完成协同实现。",
+                        "owner_scope_id": candidate["owner_scope_id"],
+                        "boundary": candidate["boundary"],
+                    }
+                    for candidate in candidates
+                ]
+            )
+
+    provider = type(
+        "Provider",
+        (),
+        {"context_window_tokens": 128000, "output_reserve_tokens": 8000},
+    )()
+    monkeypatch.setattr("app.services.implementation.active_provider", lambda db: provider)
+    monkeypatch.setattr("app.services.implementation.OpenAICompatibleClient", FakeClient)
+    monkeypatch.setattr("app.services.implementation.select_capabilities", empty_selection)
+    monkeypatch.setattr("app.services.implementation.current_commit", lambda path: "abc123")
+    monkeypatch.setattr(
+        "app.services.implementation.latest_technology",
+        lambda db, project_id, require_approved=False: {"summary": "后端使用现有 Go 模块"},
+    )
+
+    plan, _, _ = asyncio.run(generate_implementation_plan(db, project, scope))
+
+    assert plan.boundary_decisions
+    assert {decision.classification for decision in plan.boundary_decisions} == {
+        "cross_scope_required"
+    }
+    validate_plan_contract_boundaries(db, project, scope, plan)
+
+
 def test_implementation_plan_allows_ready_planned_capability_without_selection(
     monkeypatch,
     db,
@@ -2192,6 +2341,222 @@ def test_boundary_violation_is_structured_for_escalation(db, tmp_path: Path):
     assert failure["exception_type"] == "TaskBoundaryViolation"
     assert failure["recommended_escalation"] == "upgrade_project"
     assert "其他设计层级拥有" in failure["output"]
+
+
+def test_semantic_boundary_review_can_allow_required_cross_scope_write(db, tmp_path: Path):
+    project, scope, _, _ = implementation_fixture(db, tmp_path)
+    other_scope = DesignScope(
+        project_id=project.id,
+        name="Handler",
+        status=DesignStatus.implemented,
+    )
+    db.add(other_scope)
+    db.flush()
+    db.add(
+        ImplementationRun(
+            project_id=project.id,
+            scope_id=other_scope.id,
+            status=JobStatus.completed,
+            plan={
+                "summary": "handler",
+                "files": [
+                    {
+                        "path": "backend/internal/handler/grpc_handler.go",
+                        "action": "create",
+                        "content": "package handler\n",
+                    }
+                ],
+                "validation": {"mode": "component", "commands": []},
+                "owned_paths": ["backend/internal/handler"],
+            },
+            summary="handler",
+        )
+    )
+    db.commit()
+    plan = ImplementationPlan(
+        summary="cross scope glue",
+        files=[
+            {
+                "path": "backend/internal/handler/grpc_handler.go",
+                "action": "update",
+                "content": "package handler\n",
+            }
+        ],
+        validation={"mode": "component", "commands": []},
+        owned_paths=["backend/internal"],
+    )
+    issues = collect_plan_boundary_issues(db, project, scope, plan)
+    assert issues.review_candidates
+
+    class FakeClient:
+        async def complete_json(self, **kwargs):
+            assert kwargs["schema"] is TaskBoundaryAssessment
+            return TaskBoundaryAssessment(
+                decisions=[
+                    TaskBoundaryDecision(
+                        candidate_id=candidate.candidate_id,
+                        path=candidate.path,
+                        problem=candidate.problem,
+                        allow=True,
+                        classification="cross_scope_required",
+                        reason="当前层级需要更新共享 handler 胶水代码以完成设计。",
+                        owner_scope_id=candidate.owner_scope_id,
+                        boundary=candidate.boundary,
+                    )
+                    for candidate in issues.review_candidates
+                ]
+            )
+
+    asyncio.run(
+        review_and_validate_plan_contract_boundaries(
+            db,
+            project,
+            scope,
+            plan,
+            FakeClient(),
+            "repository context",
+        )
+    )
+
+    assert len(plan.boundary_decisions) == len(issues.review_candidates)
+    validate_plan_contract_boundaries(db, project, scope, plan)
+
+
+def test_semantic_boundary_review_rejects_other_module_write(db, tmp_path: Path):
+    project, scope, _, _ = implementation_fixture(db, tmp_path)
+    other_scope = DesignScope(
+        project_id=project.id,
+        name="Handler",
+        status=DesignStatus.implemented,
+    )
+    db.add(other_scope)
+    db.flush()
+    db.add(
+        ImplementationRun(
+            project_id=project.id,
+            scope_id=other_scope.id,
+            status=JobStatus.completed,
+            plan={
+                "summary": "handler",
+                "files": [
+                    {
+                        "path": "backend/internal/handler/grpc_handler.go",
+                        "action": "create",
+                        "content": "package handler\n",
+                    }
+                ],
+                "validation": {"mode": "component", "commands": []},
+                "owned_paths": ["backend/internal/handler"],
+            },
+            summary="handler",
+        )
+    )
+    db.commit()
+    plan = ImplementationPlan(
+        summary="cross module repair",
+        files=[
+            {
+                "path": "backend/internal/handler/grpc_handler.go",
+                "action": "update",
+                "content": "package handler\n",
+            }
+        ],
+        validation={"mode": "component", "commands": []},
+        owned_paths=["backend/internal"],
+    )
+    issues = collect_plan_boundary_issues(db, project, scope, plan)
+
+    class FakeClient:
+        async def complete_json(self, **kwargs):
+            assert kwargs["schema"] is TaskBoundaryAssessment
+            return TaskBoundaryAssessment(
+                decisions=[
+                    TaskBoundaryDecision(
+                        candidate_id=candidate.candidate_id,
+                        path=candidate.path,
+                        problem=candidate.problem,
+                        allow=False,
+                        classification="other_module",
+                        reason="这是其他业务模块的私有实现。",
+                        owner_scope_id=candidate.owner_scope_id,
+                        boundary=candidate.boundary,
+                    )
+                    for candidate in issues.review_candidates
+                ]
+            )
+
+    with pytest.raises(TaskBoundaryViolation) as captured:
+        asyncio.run(
+            review_and_validate_plan_contract_boundaries(
+                db,
+                project,
+                scope,
+                plan,
+                FakeClient(),
+                "repository context",
+            )
+        )
+
+    assert captured.value.failure["recommended_escalation"] == "upgrade_project"
+    assert "其他设计层级拥有" in captured.value.failure["output"]
+
+
+def test_forged_boundary_decision_id_does_not_bypass_static_check(db, tmp_path: Path):
+    project, scope, _, _ = implementation_fixture(db, tmp_path)
+    other_scope = DesignScope(
+        project_id=project.id,
+        name="Handler",
+        status=DesignStatus.implemented,
+    )
+    db.add(other_scope)
+    db.flush()
+    db.add(
+        ImplementationRun(
+            project_id=project.id,
+            scope_id=other_scope.id,
+            status=JobStatus.completed,
+            plan={
+                "summary": "handler",
+                "files": [
+                    {
+                        "path": "backend/internal/handler/grpc_handler.go",
+                        "action": "create",
+                        "content": "package handler\n",
+                    }
+                ],
+                "validation": {"mode": "component", "commands": []},
+                "owned_paths": ["backend/internal/handler"],
+            },
+            summary="handler",
+        )
+    )
+    db.commit()
+    plan = ImplementationPlan(
+        summary="forged decision",
+        files=[
+            {
+                "path": "backend/internal/handler/grpc_handler.go",
+                "action": "update",
+                "content": "package handler\n",
+            }
+        ],
+        validation={"mode": "component", "commands": []},
+        owned_paths=["backend/internal"],
+        boundary_decisions=[
+            TaskBoundaryDecision(
+                candidate_id="not-current-candidate",
+                path="backend/internal/handler/grpc_handler.go",
+                problem="文件 backend/internal/handler/grpc_handler.go 已由其他设计层级拥有，必须提升为项目级或契约任务",
+                allow=True,
+                classification="cross_scope_required",
+                reason="伪造的旧裁决不能放行。",
+                owner_scope_id=other_scope.id,
+            )
+        ],
+    )
+
+    with pytest.raises(TaskBoundaryViolation):
+        validate_plan_contract_boundaries(db, project, scope, plan)
 
 
 def test_boundary_solution_can_upgrade_to_project_task(

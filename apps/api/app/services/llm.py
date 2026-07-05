@@ -3,6 +3,7 @@ import re
 from typing import TypeVar
 
 import httpx
+from json_repair import repair_json
 from pydantic import BaseModel, ValidationError
 
 from app.models import ProviderConfig
@@ -35,13 +36,43 @@ def extract_json(text: str) -> dict:
         end = stripped.rfind("}")
         if start < 0 or end <= start:
             raise ModelResponseError("模型响应中未包含 JSON 对象") from None
+        body = stripped[start : end + 1]
         try:
-            value = json.loads(stripped[start : end + 1])
-        except json.JSONDecodeError as exc:
-            raise ModelResponseError(f"模型返回了无效 JSON：{exc}") from exc
+            value = json.loads(body)
+        except json.JSONDecodeError:
+            try:
+                repaired = repair_json(body)
+                value = json.loads(repaired)
+            except json.JSONDecodeError:
+                # repair_json may have produced an array; wrap as object and retry
+                try:
+                    repaired = repair_json('{"data":' + body + "}")
+                    value = json.loads(repaired)
+                    if isinstance(value, dict) and "data" in value:
+                        value = value["data"]
+                except Exception as exc:
+                    raise ModelResponseError(f"模型返回了无效 JSON：{exc}") from exc
+    # If the result is a list, try to extract the first dict element
+    if isinstance(value, list):
+        dict_items = [item for item in value if isinstance(item, dict)]
+        if dict_items:
+            value = dict_items[0]
     if not isinstance(value, dict):
         raise ModelResponseError("模型响应必须是 JSON 对象")
+    _sanitize_files(value)
     return value
+
+
+def _sanitize_files(value: dict) -> None:
+    """Remove malformed entries that the LLM may have leaked into the
+    ``files`` array: non-dict values and dicts missing a valid ``path``."""
+    files = value.get("files")
+    if isinstance(files, list):
+        value["files"] = [
+            f
+            for f in files
+            if isinstance(f, dict) and isinstance(f.get("path"), str) and f["path"].strip()
+        ]
 
 
 class OpenAICompatibleClient:
@@ -61,7 +92,7 @@ class OpenAICompatibleClient:
         system: str,
         prompt: str,
         schema: type[SchemaT],
-        retries: int = 2,
+        retries: int = 3,
     ) -> SchemaT:
         schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
         messages = [
@@ -90,9 +121,10 @@ class OpenAICompatibleClient:
                         {
                             "role": "user",
                             "content": (
-                                "The previous response was invalid. "
-                                "Correct it and return JSON only. "
-                                f"Validation error: {last_error}"
+                                f"Your previous response was rejected. "
+                                f"Error: {last_error}\n"
+                                "Fix the issue and return ONLY valid JSON matching "
+                                "the schema. Do not include explanations or markdown."
                             ),
                         }
                     )
@@ -128,3 +160,32 @@ class OpenAICompatibleClient:
                     last_error = str(exc)
                     messages.append({"role": "assistant", "content": str(content)})
         raise ModelResponseError(last_error or "模型未返回有效响应")
+
+    async def complete_text(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        max_tokens: int = 4096,
+    ) -> str:
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        async with httpx.AsyncClient(timeout=120) as client:
+            response = await client.post(
+                f"{self.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.model,
+                    "messages": messages,
+                    "temperature": 0.2,
+                    "max_tokens": max_tokens,
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+            return payload["choices"][0]["message"]["content"]

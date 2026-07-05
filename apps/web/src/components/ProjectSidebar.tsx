@@ -65,7 +65,11 @@ export function ProjectSidebar({
     setCollapsedScopeIds((current) => {
       const next = new Set(current);
       let item = scopeById.get(selectedScopeId);
+      // 展示父链可能存在环形数据，用 visited 防止 while 循环死锁卡死主线程。
+      const visited = new Set<string>();
       while (item) {
+        if (visited.has(item.id)) break;
+        visited.add(item.id);
         const parentId = item.display_parent_scope_id ?? item.parent_scope_id;
         if (!parentId) break;
         next.delete(parentId);

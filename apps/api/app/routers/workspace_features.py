@@ -30,6 +30,7 @@ from app.services.capabilities import (
     capability_stable_key,
     consolidate_project_capabilities,
     find_capability,
+    prune_non_shareable_capabilities,
 )
 from app.services.design import mark_descendants_stale, next_technology_revision
 from app.services.expansion import launch_expansion
@@ -346,6 +347,27 @@ def delete_capability(capability_id: str, db: Session = Depends(get_db)) -> None
     db.commit()
 
 
+@router.post(
+    "/projects/{project_id}/capabilities/prune",
+    response_model=list[SharedCapabilityRead],
+)
+def prune_capabilities(
+    project_id: str,
+    db: Session = Depends(get_db),
+) -> list[SharedCapability]:
+    project_or_404(db, project_id)
+    prune_non_shareable_capabilities(db, project_id)
+    consolidate_project_capabilities(db, project_id)
+    db.commit()
+    return list(
+        db.scalars(
+            select(SharedCapability)
+            .where(SharedCapability.project_id == project_id)
+            .order_by(SharedCapability.category, SharedCapability.name)
+        ).all()
+    )
+
+
 @router.get(
     "/projects/{project_id}/capability-candidates",
     response_model=list[CapabilityCandidateRead],
@@ -493,6 +515,29 @@ def list_expansions(project_id: str, db: Session = Depends(get_db)) -> list[Desi
             .order_by(DesignExpansionRun.created_at.desc())
         ).all()
     )
+
+
+@router.post("/expansions/{run_id}/dismiss", response_model=DesignExpansionRead)
+def dismiss_expansion(run_id: str, db: Session = Depends(get_db)) -> DesignExpansionRun:
+    """将递归设计任务从队列中移除。"""
+    run = db.get(DesignExpansionRun, run_id)
+    if not run:
+        raise HTTPException(404, "未找到递归设计任务")
+    if run.status not in {
+        JobStatus.queued,
+        JobStatus.running,
+        JobStatus.failed,
+        JobStatus.interrupted,
+        JobStatus.cancelled,
+    }:
+        raise HTTPException(409, "只有未完成的任务可以移除")
+    run.status = JobStatus.completed
+    job = db.get(Job, run.job_id) if run.job_id else None
+    if job:
+        job.status = JobStatus.cancelled
+        job.message = "递归设计任务已从队列移除"
+    db.commit()
+    return run
 
 
 @router.post("/expansions/{run_id}/retry", response_model=DesignExpansionRead)

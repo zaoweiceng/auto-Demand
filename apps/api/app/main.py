@@ -15,7 +15,6 @@ from app.models import (
     DesignScope,
     DesignStatus,
     ImplementationBatch,
-    ImplementationDependency,
     ImplementationRun,
     Job,
     JobStatus,
@@ -25,9 +24,11 @@ from app.models import (
 )
 from app.routers import (
     action_requests,
+    capability_tests,
     change_sets,
     designs,
     implementations,
+    journey,
     project_actions,
     projects,
     repository_analyses,
@@ -98,31 +99,15 @@ def recover_interrupted_implementation_previews(db) -> None:
         batch_id = _job_batch_id(job)
         batch = db.get(ImplementationBatch, batch_id) if batch_id else None
         if batch:
-            dependencies = list(
-                db.scalars(
-                    select(ImplementationDependency).where(
-                        ImplementationDependency.batch_id == batch.id
-                    )
-                ).all()
-            )
-            for dependency in dependencies:
-                db.delete(dependency)
-            runs = list(
-                db.scalars(
-                    select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)
-                ).all()
-            )
-            for run in runs:
-                db.delete(run)
-            batch.status = "failed"
-            batch.impact_analysis = {
-                "summary": "递归实现计划生成中断：应用重启导致任务中断，可输入修复意见后重试生成。",
-                "affected": [],
-                "error": "应用重启导致任务中断",
-            }
+            # 断点续跑：保留已生成的 runs / dependencies，仅标记 batch 为可续跑态。
+            impact = dict(batch.impact_analysis or {})
+            impact["summary"] = "递归实现计划生成被应用重启中断，可继续生成（已完成的层级会被保留）"
+            impact["error"] = "应用重启导致任务中断"
+            batch.impact_analysis = impact
+            batch.status = "blocked"
         job.status = JobStatus.interrupted
         job.progress = max(job.progress, 1)
-        job.message = "应用重启导致任务中断，可输入修复意见后重试生成"
+        job.message = "应用重启中断，可继续生成（已保留已完成层级）"
         job.error = "应用重启导致任务中断"
 
 
@@ -225,6 +210,7 @@ async def capture_ui_language(request: Request, call_next):
 for router in (
     settings.router,
     action_requests.router,
+    capability_tests.router,
     change_sets.router,
     projects.router,
     repository_analyses.router,
@@ -233,6 +219,7 @@ for router in (
     project_actions.router,
     workspace_features.router,
     runtime.router,
+    journey.router,
 ):
     app.include_router(router, prefix=app_settings.api_prefix)
 

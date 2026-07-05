@@ -1,3 +1,4 @@
+import asyncio
 import re
 from pathlib import Path
 
@@ -47,6 +48,7 @@ from app.services.initialization import (
     latest_initialization,
     launch_initialization,
 )
+from app.services.journey import start_project_journey
 from app.services.repository_analysis import (
     create_repository_analysis,
     launch_repository_analysis,
@@ -381,6 +383,10 @@ async def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) 
     if project.kind == "existing":
         run = create_repository_analysis(db, project)
         launch_repository_analysis(run.id)
+    elif project.kind == "new" and not payload.design_import:
+        # 项目创建后自动推进：以非阻塞后台任务串联 intake / 根架构生成，
+        # 让用户无需手动点击 intake。orchestrator 内部容错，单步失败不影响创建响应。
+        asyncio.create_task(start_project_journey(project.id))
     return project
 
 

@@ -4,9 +4,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.locale import ui_language_name
 from app.models import DesignNode, DesignScope, SharedCapability
 from app.services.repository_analysis import ANALYZABLE_SUFFIXES, parse_file
 from app.services.workspace import IGNORED_NAMES
@@ -19,6 +21,9 @@ ERROR_EXTENSIONS = "|".join(
         reverse=True,
     )
 )
+# Deprecated: 以下 ERROR_PATTERNS 的正则表达式诊断方法将被 LLM 驱动的依赖兼容性诊断取代。
+# 当前仍被 build_repository_diagnostic_bundle、failure_fingerprint、repair_progress、
+# validate_plan_against_evidence 使用，请勿移除。
 ERROR_PATTERNS = [
     re.compile(
         rf"(?P<path>[\w./\\-]+\.(?:{ERROR_EXTENSIONS}))"
@@ -29,6 +34,7 @@ ERROR_PATTERNS = [
         r"\((?P<line>\d+),(?P<column>\d+)\):\s*(?P<message>.+)"
     ),
 ]
+# Deprecated: SYMBOL_PATTERNS 的正则方法将被 LLM 诊断取代，当前仍被 _symbol_from_message 使用。
 SYMBOL_PATTERNS = [
     re.compile(
         r"(?:undefined|undeclared|cannot find (?:name|symbol)|unresolved import)"
@@ -69,6 +75,7 @@ def _symbol_from_message(message: str) -> str:
 
 
 def _diagnostic_kind(message: str) -> str:
+    """Deprecated: 基于关键词的诊断分类将被 LLM 诊断取代，当前仍被 parse_failure_diagnostics 使用。"""
     lowered = message.casefold()
     if any(token in lowered for token in ("redeclared", "already defined", "duplicate")):
         return "duplicate_definition"
@@ -99,6 +106,9 @@ def _diagnostic_kind(message: str) -> str:
 
 
 def parse_failure_diagnostics(failure: dict[str, Any]) -> list[dict[str, Any]]:
+    """Deprecated: 基于正则的失败诊断将被 LLM 驱动的 parse_failure_diagnostics_llm 取代。
+    当前仍被 build_repository_diagnostic_bundle、failure_fingerprint、repair_progress、
+    validate_plan_against_evidence 使用，请勿移除。"""
     output = "\n".join(
         str(failure.get(key) or "") for key in ("output", "command_output", "message")
     )
@@ -292,6 +302,8 @@ def build_repository_diagnostic_bundle(
     return bundle
 
 
+# Deprecated: failure_fingerprint 将被 LLM 驱动的 detect_repair_cycle() 取代。
+# 当前仍作为 detect_repair_cycle() 的 fallback 使用，请勿移除。
 def failure_fingerprint(failure: dict[str, Any]) -> str:
     diagnostics = parse_failure_diagnostics(failure)
     payload = [
@@ -309,6 +321,8 @@ def failure_fingerprint(failure: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+# Deprecated: repair_progress 将被 LLM 驱动的 detect_repair_cycle() 取代。
+# 当前仍作为 detect_repair_cycle() 的 fallback 使用，请勿移除。
 def repair_progress(
     previous_evidence: dict[str, Any] | None,
     current_failure: dict[str, Any],
@@ -453,3 +467,224 @@ def validate_plan_against_evidence(
     if plan.get("capability_changes") and not diagnosis.get("shared_contract_drift"):
         problems.append("共享能力变更缺少 shared_contract_drift 诊断证据")
     return list(dict.fromkeys(problems))
+
+
+class DependencyCompatibilityDiagnosis(BaseModel):
+    """LLM 驱动的依赖兼容性诊断结果。"""
+
+    category: str = Field(
+        default="unknown",
+        description="失败分类：dependency_compatibility、code_error、environment、network、build_config、unknown",
+    )
+    compatibility_details: str = Field(
+        default="none",
+        description="依赖兼容性子类：version_mismatch、peer_dependency_conflict、lockfile_stale、package_manager_mix、missing_dependency、transitive_conflict、none",
+    )
+    suggested_fix_direction: str = Field(
+        default="",
+        description="修复建议方向（中文描述）",
+    )
+    needs_dependency_audit: bool = Field(
+        default=False,
+        description="是否需要进一步审计项目依赖",
+    )
+    confidence: str = Field(
+        default="low",
+        description="置信度：high、medium、low",
+    )
+    reasoning: str = Field(
+        default="",
+        description="诊断推理过程（中文描述）",
+    )
+
+
+async def diagnose_dependency_compatibility(
+    failure: dict[str, Any],
+    repository_context: dict[str, Any],
+    repair_history: list[dict[str, Any]],
+    client: Any,
+) -> dict[str, Any]:
+    """使用 LLM 诊断失败是否由依赖兼容性问题引起。
+
+    Args:
+        failure: 失败信息字典
+        repository_context: 仓库上下文（基线信息）
+        repair_history: 修复历史列表
+        client: OpenAICompatibleClient 实例
+
+    Returns:
+        结构化诊断结果字典
+    """
+    from app.services.prompts import DEPENDENCY_COMPATIBILITY_DIAGNOSIS_PROMPT
+
+    failure_output = "\n".join(
+        str(failure.get(key) or "") for key in ("output", "command_output", "message")
+    )
+    if not failure_output.strip():
+        failure_output = json.dumps(failure, ensure_ascii=False)
+
+    prompt = DEPENDENCY_COMPATIBILITY_DIAGNOSIS_PROMPT.format(
+        failure_output=failure_output[:8000],
+        repository_context=json.dumps(repository_context, ensure_ascii=False)[:4000],
+        repair_history=json.dumps(repair_history, ensure_ascii=False)[:2000],
+        language=ui_language_name(),
+    )
+
+    try:
+        result = await client.complete_json(
+            system="你是一名软件依赖与兼容性诊断专家。",
+            prompt=prompt,
+            schema=DependencyCompatibilityDiagnosis,
+            retries=1,
+        )
+        return result.model_dump()
+    except Exception:
+        return {
+            "category": "unknown",
+            "compatibility_details": "none",
+            "suggested_fix_direction": "",
+            "needs_dependency_audit": False,
+            "confidence": "low",
+            "reasoning": "LLM 诊断调用失败，无法判断依赖兼容性问题。",
+        }
+
+
+async def parse_failure_diagnostics_llm(
+    failure: dict[str, Any],
+    repository_context: dict[str, Any],
+    repair_history: list[dict[str, Any]],
+    client: Any,
+) -> dict[str, Any]:
+    """使用 LLM 进行失败诊断，如果 LLM 失败则回退到正则表达式方法。
+
+    Args:
+        failure: 失败信息字典
+        repository_context: 仓库上下文（基线信息）
+        repair_history: 修复历史列表
+        client: OpenAICompatibleClient 实例
+
+    Returns:
+        包含 regex_diagnostics 和 llm_diagnosis 的综合诊断结果
+    """
+    regex_diagnostics = parse_failure_diagnostics(failure)
+    llm_diagnosis = await diagnose_dependency_compatibility(
+        failure, repository_context, repair_history, client
+    )
+    return {
+        "regex_diagnostics": regex_diagnostics,
+        "llm_diagnosis": llm_diagnosis,
+    }
+
+
+class RepairCycleDetection(BaseModel):
+    """LLM 驱动的修复循环检测结果。"""
+
+    is_futile_cycle: bool = Field(
+        default=False,
+        description="是否检测到无效修复循环",
+    )
+    cycle_type: str = Field(
+        default="none",
+        description="循环类型：version_churn、package_swap、version_rollback、semantic_duplicate、manifest_ping_pong、dependency_shadow、none",
+    )
+    cycle_description: str = Field(
+        default="",
+        description="循环的具体描述（中文）",
+    )
+    suggested_exit_action: str = Field(
+        default="continue_repair",
+        description="建议的退出动作：generate_dependency_audit、wait_for_user、continue_repair",
+    )
+    confidence: str = Field(
+        default="low",
+        description="置信度：high、medium、low",
+    )
+
+
+async def detect_repair_cycle(
+    repair_history: list[dict[str, Any]],
+    dependency_baseline: dict[str, Any],
+    client: Any,
+) -> dict[str, Any]:
+    """使用 LLM 检测修复是否陷入无效循环。
+
+    如果 LLM 调用失败，回退到基于 fingerprint 的检测方法。
+
+    Args:
+        repair_history: 修复历史列表，每项包含 round、plan、failure、files、llm_diagnosis 等
+        dependency_baseline: 依赖基线字典
+        client: OpenAICompatibleClient 实例
+
+    Returns:
+        结构化循环检测结果字典
+    """
+    from app.services.prompts import DEPENDENCY_CYCLE_DETECTION_PROMPT
+
+    # 如果修复历史不足 2 轮，不可能有循环
+    if len(repair_history) < 2:
+        return {
+            "is_futile_cycle": False,
+            "cycle_type": "none",
+            "cycle_description": "",
+            "suggested_exit_action": "continue_repair",
+            "confidence": "low",
+        }
+
+    prompt = DEPENDENCY_CYCLE_DETECTION_PROMPT.format(
+        repair_history=json.dumps(repair_history, ensure_ascii=False, default=str)[:12000],
+        dependency_baseline=json.dumps(dependency_baseline, ensure_ascii=False)[:4000],
+        language=ui_language_name(),
+    )
+
+    try:
+        result = await client.complete_json(
+            system="你是一名软件修复策略分析师。",
+            prompt=prompt,
+            schema=RepairCycleDetection,
+            retries=1,
+        )
+        return result.model_dump()
+    except Exception:
+        # Fallback to fingerprint-based detection
+        return _fallback_cycle_detection(repair_history)
+
+
+def _fallback_cycle_detection(
+    repair_history: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """基于 fingerprint 的 fallback 循环检测。
+
+    检查最近几轮的 failure_signature 是否重复。
+    """
+    if len(repair_history) < 2:
+        return {
+            "is_futile_cycle": False,
+            "cycle_type": "none",
+            "cycle_description": "",
+            "suggested_exit_action": "continue_repair",
+            "confidence": "low",
+        }
+
+    # 取最近 3 轮的 fingerprint
+    recent_fingerprints = [
+        item.get("fingerprint") or item.get("failure_signature", "")
+        for item in repair_history[-3:]
+    ]
+    # 如果有任何 fingerprint 重复出现至少 2 次，则检测到循环
+    from collections import Counter
+    counts = Counter(f for f in recent_fingerprints if f)
+    if counts and max(counts.values()) >= 2:
+        return {
+            "is_futile_cycle": True,
+            "cycle_type": "semantic_duplicate",
+            "cycle_description": "fingerprint 回退检测：最近多轮修复的失败指纹重复，表明修复可能陷入循环。",
+            "suggested_exit_action": "wait_for_user",
+            "confidence": "medium",
+        }
+    return {
+        "is_futile_cycle": False,
+        "cycle_type": "none",
+        "cycle_description": "",
+        "suggested_exit_action": "continue_repair",
+        "confidence": "low",
+    }

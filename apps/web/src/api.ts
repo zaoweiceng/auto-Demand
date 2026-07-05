@@ -26,6 +26,9 @@ import type {
   StartupConfig,
   TechnologyRoute,
   TechnologyItem,
+  ProjectJourney,
+  UserDecision,
+  ExecutionGraph,
 } from "./types";
 import i18n from "./i18n";
 
@@ -125,10 +128,18 @@ async function request<T>(
 
 export const api = {
   settings: () => request<AppSettings>("/settings"),
-  saveSettings: (default_projects_root: string) =>
+  saveSettings: (
+    default_projects_root: string,
+    command_auto_review_default?: boolean,
+  ) =>
     request<AppSettings>("/settings", {
       method: "PUT",
-      body: JSON.stringify({ default_projects_root }),
+      body: JSON.stringify({
+        default_projects_root,
+        ...(command_auto_review_default === undefined
+          ? {}
+          : { command_auto_review_default }),
+      }),
     }),
   providers: () => request<Provider[]>("/providers"),
   saveProvider: (
@@ -350,6 +361,11 @@ export const api = {
         body: JSON.stringify({ instruction }),
       },
     ),
+  retryImplementationBatchTasks: (batchId: string) =>
+    request<ImplementationBatch>(
+      `/implementation-batches/${batchId}/retry-tasks`,
+      { method: "POST" },
+    ),
   approveImplementationBatch: (batchId: string) =>
     request<ImplementationBatch>(
       `/implementation-batches/${batchId}/approve`,
@@ -406,6 +422,14 @@ export const api = {
     }),
   cancelJob: (jobId: string) =>
     request<Job>(`/jobs/${jobId}/cancel`, {
+      method: "POST",
+    }),
+  dismissRun: (runId: string) =>
+    request<Job>(`/dismiss/${runId}`, {
+      method: "POST",
+    }),
+  dismissProjectAction: (runId: string) =>
+    request<Job>(`/project-actions/${runId}/dismiss`, {
       method: "POST",
     }),
   retryImplementationJob: (jobId: string) =>
@@ -486,6 +510,10 @@ export const api = {
     }),
   deleteCapability: (capabilityId: string) =>
     request<void>(`/capabilities/${capabilityId}`, { method: "DELETE" }),
+  pruneCapabilities: (projectId: string) =>
+    request<SharedCapability[]>(`/projects/${projectId}/capabilities/prune`, {
+      method: "POST",
+    }),
   capabilityCandidates: (projectId: string) =>
     request<CapabilityCandidate[]>(`/projects/${projectId}/capability-candidates`),
   acceptCapabilityCandidate: (
@@ -545,6 +573,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  dismissExpansion: (runId: string) =>
+    request<DesignExpansion>(`/expansions/${runId}/dismiss`, {
+      method: "POST",
+    }),
+  dismissPreviewJob: (jobId: string) =>
+    request<Job>(`/jobs/${jobId}/dismiss`, {
+      method: "POST",
+    }),
   repositoryAnalysis: (projectId: string) =>
     request<RepositoryAnalysis | null>(
       `/projects/${projectId}/repository-analysis`,
@@ -602,4 +638,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  journey: (projectId: string) =>
+    request<ProjectJourney>(`/projects/${projectId}/journey`),
+  journeyStart: (projectId: string) =>
+    request<ProjectJourney>(`/projects/${projectId}/journey/start`, {
+      method: "POST",
+    }),
+  journeyAdvance: (projectId: string) =>
+    request<ProjectJourney>(`/projects/${projectId}/journey/advance`, {
+      method: "POST",
+    }),
+  userDecisions: (projectId: string) =>
+    request<UserDecision[]>(`/projects/${projectId}/user-decisions`),
+  executionGraph: (projectId: string) =>
+    request<ExecutionGraph>(`/projects/${projectId}/execution-graph`),
 };

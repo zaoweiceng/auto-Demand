@@ -32,6 +32,7 @@ IGNORED_NAMES = {
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    ".trae",
 }
 SENSITIVE_PATTERNS = (
     re.compile(r"^\.env"),
@@ -362,6 +363,7 @@ class GitWorktreeTransaction:
         self.task_branch = f"autodemand-task/{safe_task_id}"
         self.path = managed_worktrees_root() / safe_task_id
         self._prepared = False
+        self.provider_config = None
 
     def prepare(self) -> Path:
         remove_transient_system_files(self.root)
@@ -369,7 +371,10 @@ class GitWorktreeTransaction:
         if has_initial_commit:
             status = git_status(self.root)
             if status["is_repository"] and status["dirty"]:
-                raise ValueError("实现前必须保持项目 Git 工作区干净")
+                remove_transient_system_files(self.root)
+                configure_git_identity(self.root)
+                run_git(self.root, "add", "--all")
+                run_git(self.root, "commit", "-m", "chore: auto-commit before task worktree isolation")
         run_git(
             self.root,
             "worktree",
@@ -398,7 +403,7 @@ class GitWorktreeTransaction:
         self._prepared = True
         return self.path
 
-    def commit_and_integrate(self, message: str) -> tuple[str, str]:
+    async def commit_and_integrate(self, message: str) -> tuple[str, str]:
         if not self._prepared:
             raise RuntimeError("临时工作区尚未准备")
         sha = commit_changes(self.path, message)
@@ -410,9 +415,61 @@ class GitWorktreeTransaction:
             raise RuntimeError(
                 f"integration_branch_changed\n当前分支：{status['branch'] or '(detached)'}"
             )
-        run_git(self.root, "merge", "--ff-only", self.task_branch)
+        # 尝试 fast-forward 合并
+        ff_result = run_git(self.root, "merge", "--ff-only", self.task_branch, check=False)
+        if ff_result.returncode == 0:
+            integrated_sha = run_git(self.root, "rev-parse", "HEAD").stdout.strip()
+            return integrated_sha or sha, self.branch
+
+        # ff-only 失败，尝试普通合并
+        merge_result = run_git(
+            self.root, "merge", "--no-ff", "--no-commit", self.task_branch, check=False
+        )
+        if merge_result.returncode == 0:
+            run_git(self.root, "commit", "-m", message)
+            integrated_sha = run_git(self.root, "rev-parse", "HEAD").stdout.strip()
+            return integrated_sha or sha, self.branch
+
+        # 存在冲突，使用 LLM 解决
+        conflicted = run_git(
+            self.root, "diff", "--name-only", "--diff-filter=U", check=False
+        ).stdout.strip().splitlines()
+        if not conflicted:
+            run_git(self.root, "merge", "--abort", check=False)
+            raise RuntimeError("merge_conflict_no_files\n合并冲突但无法识别冲突文件")
+
+        for file_path in conflicted:
+            full_path = self.root / file_path
+            if not full_path.exists():
+                continue
+            conflict_content = full_path.read_text(errors="replace")
+            resolved = await self._resolve_merge_conflict(file_path, conflict_content)
+            full_path.write_text(resolved)
+            run_git(self.root, "add", file_path)
+
+        run_git(self.root, "commit", "-m", f"{message} (conflicts resolved by LLM)")
         integrated_sha = run_git(self.root, "rev-parse", "HEAD").stdout.strip()
         return integrated_sha or sha, self.branch
+
+    async def _resolve_merge_conflict(self, file_path: str, content: str) -> str:
+        if self.provider_config is None:
+            raise RuntimeError("merge_conflict_no_provider\n无法获取 LLM provider 配置来解决合并冲突")
+        from app.services.llm import OpenAICompatibleClient
+
+        client = OpenAICompatibleClient(self.provider_config)
+        return await client.complete_text(
+            system=(
+                "你是一个代码合并冲突解决助手。"
+                "下面是 Git 合并冲突文件的内容，包含 <<<<<<<、=======、>>>>>>> 标记。"
+                "请返回完整的、已解决冲突的文件内容，不要包含任何解释或标记。"
+                "直接返回文件完整内容即可。"
+            ),
+            prompt=(
+                f"文件路径：{file_path}\n\n"
+                f"冲突内容：\n{content}\n\n"
+                "请返回合并后完整的文件内容。"
+            ),
+        )
 
     def cleanup(self) -> None:
         if self._prepared:

@@ -175,6 +175,74 @@ def capability_stable_key(
     return f"capability:{normalize_capability_text(category) or 'other'}:{digest}"
 
 
+# 只有真正需要跨组件共用或协调的节点才应进入共享能力目录：
+# interface / type 是调用者与实现者都必须遵守的公共契约（能指导下游设计与实现），
+# 或者节点显式标记了 details.shared / visibility=public。
+# 普通内部 function / variable 属于单个模块的私有实现，写入只会稀释模型上下文。
+_CONTRACT_CAPABILITY_KINDS = {"interface", "type"}
+
+
+def is_shareable_capability_node(kind: str, details: dict[str, Any] | None) -> bool:
+    detail = details or {}
+    if detail.get("shared") is True:
+        return True
+    visibility = str(detail.get("visibility") or "").strip().casefold()
+    if visibility == "public":
+        return True
+    return kind in _CONTRACT_CAPABILITY_KINDS
+
+
+def prune_non_shareable_capabilities(db: Session, project_id: str) -> int:
+    """删除不再符合共享标准的设计来源共享能力。
+
+    保留：手动创建 / 外部集成 / 仓库解析 / 仍被 capability_refs 引用的能力，
+    以及仍对应“可共享契约节点”的设计能力。其余由旧规则批量写入的内部实现噪音删除。
+    """
+    capabilities = list(
+        db.scalars(
+            select(SharedCapability).where(SharedCapability.project_id == project_id)
+        ).all()
+    )
+    referenced_keys: set[str] = set()
+    nodes = list(
+        db.scalars(
+            select(DesignNode)
+            .join(DesignScope, DesignNode.scope_id == DesignScope.id)
+            .where(DesignScope.project_id == project_id)
+        ).all()
+    )
+    shareable_keys: set[str] = set()
+    for node in nodes:
+        details = dict(node.details or {})
+        for key in details.get("capability_refs", []) or []:
+            referenced_keys.add(str(key))
+        if not is_shareable_capability_node(node.kind, details):
+            continue
+        category = {
+            "function": "function",
+            "interface": "interface",
+            "type": "type",
+            "data": "type",
+            "variable": "variable",
+        }.get(node.kind, "other")
+        signature = str(details.get("signature") or details.get("endpoint") or "")
+        shareable_keys.add(
+            capability_stable_key(category, node.label, {"signature": signature})
+        )
+    removed = 0
+    for item in capabilities:
+        if item.source != "design":
+            continue
+        if item.category.startswith("external_"):
+            continue
+        if item.stable_key in referenced_keys or item.stable_key in shareable_keys:
+            continue
+        db.delete(item)
+        removed += 1
+    db.flush()
+    return removed
+
+
 def capability_fingerprint(item: SharedCapability | dict[str, Any]) -> str:
     if isinstance(item, SharedCapability):
         payload = {
@@ -641,3 +709,69 @@ async def select_capabilities(
     allowed = {item["stable_key"] for item in selectable}
     keys = [key for key in dict.fromkeys(selection.stable_keys) if key in allowed]
     return capability_details(db, project_id, keys)
+
+
+# ── Capability-Scope Binding ──
+
+EXTERNAL_CATEGORY_PREFIXES = {
+    "external_api",
+    "external_grpc",
+    "external_graphql",
+    "external_websocket",
+    "external_webhook",
+    "external_message_queue",
+    "external_database",
+    "external_cache",
+    "external_object_storage",
+    "external_file_transfer",
+    "external_function",
+    "external_sdk",
+}
+
+
+def is_external_category(category: str) -> bool:
+    return category in EXTERNAL_CATEGORY_PREFIXES
+
+
+def bind_capability_to_scope(
+    db: Session,
+    capability_id: str,
+    scope_id: str,
+) -> SharedCapability | None:
+    capability = db.get(SharedCapability, capability_id)
+    if not capability:
+        raise ValueError("共享能力不存在")
+    scope = db.get(DesignScope, scope_id)
+    if not scope:
+        raise ValueError("设计作用域不存在")
+    if capability.project_id != scope.project_id:
+        raise ValueError("共享能力与作用域必须属于同一项目")
+    capability.bound_scope_id = scope_id
+    capability.provider = scope.name
+    db.flush()
+    return capability
+
+
+def unbind_capability(
+    db: Session,
+    capability_id: str,
+) -> SharedCapability | None:
+    capability = db.get(SharedCapability, capability_id)
+    if not capability:
+        raise ValueError("共享能力不存在")
+    capability.bound_scope_id = None
+    db.flush()
+    return capability
+
+
+def get_scope_capabilities(
+    db: Session,
+    scope_id: str,
+) -> list[SharedCapability]:
+    return list(
+        db.scalars(
+            select(SharedCapability).where(
+                SharedCapability.bound_scope_id == scope_id,
+            )
+        ).all()
+    )

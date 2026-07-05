@@ -41,10 +41,12 @@ def read_settings(db: Session = Depends(get_db)) -> SettingsRead:
     settings = get_settings()
     row = db.get(AppSetting, "default_projects_root")
     root = str(row.value) if row else str(settings.default_projects_root)
+    auto_review_row = db.get(AppSetting, "command_auto_review_default")
     return SettingsRead(
         default_projects_root=root,
         data_dir=str(settings.data_dir),
         keyring_available=keyring_available(),
+        command_auto_review_default=bool(auto_review_row.value) if auto_review_row else False,
     )
 
 
@@ -57,6 +59,17 @@ def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)) -> S
         row.value = str(root)
     else:
         db.add(AppSetting(key="default_projects_root", value=str(root)))
+    if payload.command_auto_review_default is not None:
+        auto_review_row = db.get(AppSetting, "command_auto_review_default")
+        if auto_review_row:
+            auto_review_row.value = payload.command_auto_review_default
+        else:
+            db.add(
+                AppSetting(
+                    key="command_auto_review_default",
+                    value=payload.command_auto_review_default,
+                )
+            )
     db.commit()
     return read_settings(db)
 

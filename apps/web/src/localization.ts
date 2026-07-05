@@ -1,4 +1,16 @@
-import type { DesignStatus, JobStatus, NodeKind } from "./types";
+import type {
+  DecisionSeverity,
+  DecisionType,
+  DesignReadiness,
+  DesignStatus,
+  ExecutionAutonomy,
+  ImplementationReadiness,
+  JobStatus,
+  JourneyStage,
+  JourneyStatus,
+  NodeKind,
+  ProjectReadiness,
+} from "./types";
 
 export const designStatusLabels: Record<DesignStatus, string> = {
   draft: "草稿",
@@ -98,3 +110,80 @@ export function localizeRevisionReason(reason: string): string {
 export function localizeFileAction(action: string): string {
   return { create: "新建", update: "修改" }[action] ?? action;
 }
+
+// ── Journey / Readiness / Decision labels ──
+
+export const journeyStageLabels: Record<JourneyStage, string> = {
+  project: "项目建立",
+  design: "架构设计",
+  planning: "实现规划",
+  execution: "实现执行",
+};
+
+export const journeyStatusLabels: Record<JourneyStatus, string> = {
+  auto_advancing: "自动推进中",
+  waiting_review: "等待审阅",
+  waiting_approval: "等待审批",
+  blocked: "存在阻塞",
+  error: "执行异常",
+  idle: "空闲",
+};
+
+export const journeyStatusColors: Record<JourneyStatus, string> = {
+  auto_advancing: "processing",
+  waiting_review: "gold",
+  waiting_approval: "gold",
+  blocked: "red",
+  error: "volcano",
+  idle: "default",
+};
+
+export const decisionTypeLabels: Record<DecisionType, string> = {
+  design_review: "架构审阅",
+  batch_review: "批次审阅",
+  command_approval: "命令审批",
+  project_action_approval: "项目操作审批",
+  solution_selection: "方案选择",
+  blocking: "阻塞事项",
+};
+
+export const decisionSeverityLabels: Record<DecisionSeverity, string> = {
+  info: "提示",
+  warning: "注意",
+  critical: "严重",
+};
+
+export const decisionSeverityColors: Record<DecisionSeverity, string> = {
+  info: "blue",
+  warning: "gold",
+  critical: "red",
+};
+
+export const projectReadinessLabels: Record<ProjectReadiness, string> = {
+  bootstrapping: "初始化中",
+  context_ready: "上下文就绪",
+  design_active: "设计进行中",
+  planning_ready: "可进入规划",
+  execution_active: "执行进行中",
+};
+
+export const designReadinessLabels: Record<DesignReadiness, string> = {
+  exploring: "探索中",
+  structurally_stable: "结构稳定",
+  implementation_ready: "可实现",
+};
+
+export const implementationReadinessLabels: Record<
+  ImplementationReadiness,
+  string
+> = {
+  not_ready: "未就绪",
+  draft_ready: "草稿就绪",
+  ready: "就绪",
+};
+
+export const executionAutonomyLabels: Record<ExecutionAutonomy, string> = {
+  safe_auto: "自动执行",
+  conservative: "保守执行",
+  strict: "严格审批",
+};

@@ -113,7 +113,13 @@ summary 用于计划详情，可以完整说明实现范围、复用方式和关
 入口位置、认证引用、调用步骤、输入示例与返回结构；不得将凭据明文写入代码。
 外部 gRPC 必须使用记录的目标地址、服务/方法、调用类型与 Proto 契约，并实现约定的
 deadline、metadata、重试策略和 gRPC 状态码处理。
-文件操作对象必须包含 path、action（create/update）和完整 content。
+文件操作对象必须包含 path 和 action（create/update/delete）。
+create：需要完整 content（新文件的全部内容）。
+update：通过 changes 数组指定行级修改。每项包含：
+  start_line（起始行号，1-based）、end_line（结束行号，inclusive）、content（替换后的内容）。
+  只输出需要修改的行范围，不要输出未修改的代码。
+  多项 changes 无需排序，系统自动按行号处理。
+delete：不需要额外字段。
 必须采用清晰的项目组织结构：源码放入 src/、lib/、app/ 或对应技术栈惯用目录，
 样式和静态资源放入 styles/、assets/ 或 public/，测试放入 tests/ 或 test/。
 只有 README、package.json、pubspec.yaml、pyproject.toml、go.mod、Cargo.toml、index.html
@@ -190,6 +196,29 @@ VALIDATION_CONTEXT_PATH_PROMPT = """请判断组件验证命令引用的任务�
 classification 可选 task_area、project_context、shared_contract、other_module、unsafe。
 allow=true 只表示可作为只读验证上下文，不表示允许修改该路径。使用{language}。"""
 
+TASK_BOUNDARY_REVIEW_PROMPT = """请判断实现计划中的候选写入是否真的违反任务边界。
+项目：{project}
+当前设计层级：{scope}
+实现计划：{plan}
+候选边界问题：{candidates}
+仓库、设计与项目契约上下文：{repository}
+
+判断原则：
+1. 这是 files 写入列表，不是只读验证上下文；只有当前任务为完成设计确实必须修改该路径时才允许。
+2. 可以允许当前层级为完成设计而修改父子 scope 胶水代码、项目入口、共享适配层、
+   公共契约桩，或与 provides/requires 明确相关的协同文件。
+3. 如果候选路径属于无明确契约关系的其他业务模块私有实现，或是在绕过缺失契约直接修改
+   provider 私有代码，应拒绝，并建议升级为项目级或契约任务。
+4. 不要允许把整个项目根目录、无关应用根目录或明显不安全路径作为当前层级可写边界。
+5. 共享契约文件未声明 contract_changes 的问题不会出现在候选中；此类问题由确定性规则处理。
+6. 不要因为路径静态上落在其他 owned_paths 内就机械拒绝，要结合当前设计、仓库结构、
+   provides/requires、历史 owner 和修改目的判断是否属于必要协同。
+
+必须对每个候选返回一个 decision，candidate_id 和 path 必须与候选完全一致。
+classification 可选 task_area、project_context、shared_contract、cross_scope_required、other_module、unsafe。
+allow=true 表示允许本实现计划写入该候选路径；reason 必须说明为什么这是当前设计实现必需的协同修改。
+使用{language}。"""
+
 COMMAND_AUTO_REVIEW_PROMPT = """你是严格的本地开发命令安全审核员。
 命令：{command}
 原审批原因：{reason}
@@ -228,6 +257,20 @@ files 中每项必须包含 path、action（仅 create/update）和完整 conten
 源码和测试占位文件只能包含简短说明，不得包含可执行业务逻辑。
 禁止生成依赖安装命令、验证命令、密钥、凭据、构建产物和项目目录外路径。
 已有文件仅在确有必要时更新，并保留与设计无冲突的内容。
+
+根据技术路线，在依赖清单（如 go.mod、package.json、pyproject.toml、Cargo.toml、pom.xml、build.gradle、pubspec.yaml 等）中完整列出项目所需的所有依赖，包括但不限于：
+- Web/API 框架（如 gin、echo、fastapi、express、axum、spring-boot）
+- ORM/数据库驱动（如 gorm、sqlalchemy、prisma、diesel、typeorm）
+- 序列化/数据验证（如 pydantic、zod、class-validator、serde）
+- HTTP 客户端（如 axios、httpx、reqwest、okhttp）
+- 测试框架与断言库（如 pytest、jest、go test、junit、mockito）
+- 代码质量与 lint（如 eslint、ruff、golangci-lint、checkstyle）
+- 配置管理（如 viper、dotenv、pydantic-settings、config）
+- 日志（如 zap、loguru、winston、logback、tracing）
+- 项目特有的中间件、工具库或领域驱动设计所需的基础库
+每个依赖必须使用稳定、真实的主版本号（如 ^3.0、v1.9 而非 latest 或 *）。
+如果技术路线中已指定框架或库的版本，必须严格遵循。
+不得遗漏设计树中明确依赖的技术栈组件。
 所有面向用户的说明使用{language}。"""
 
 PROJECT_ACTION_PROMPT = """请为项目级维护任务生成可审查、可执行的完整计划。
@@ -349,7 +392,8 @@ IMPLEMENTATION_REPAIR_PROMPT = """请诊断并修复一次组件实现失败。
 输出一个最小、可验证的修复计划：
 1. diagnosis 说明根因和修复策略。
    evidence 必须列出采用的精确声明、调用点和消费者；strategy 返回本轮实际策略。
-2. files 仅包含确需新建或更新的文件，每项包含 path、action（create/update）和完整 content。
+2. files 仅包含确需新建、更新或删除的文件，每项包含 path 和 action（create/update/delete）。
+   create 需要完整 content；update 通过 changes 数组指定行级修改（start_line、end_line、content），只输出修改的行范围；delete 不需要额外字段。
 3. commands 仅包含修复所必需的非交互式命令，每项说明 command、reason 和 impact。
 如果失败涉及 Go module/import：
 - 先读取 go.mod 的实际 module，并检查报错 import 对应的本地目录。
@@ -430,7 +474,8 @@ IMPLEMENTATION_DIRECTED_REPAIR_PROMPT = """
 
 输出规则与普通修复计划相同：
 1. diagnosis 解释如何落实用户方案。
-2. files 仅包含必要文件，每项包含 path、action（create/update）和完整 content。
+2. files 仅包含必要文件，每项包含 path 和 action（create/update/delete）。
+   create 需要完整 content；update 通过 changes 数组指定行级修改（start_line、end_line、content），只输出修改的行范围；delete 不需要额外字段。
 3. commands 是有序任务队列，仅包含必要非交互命令，每项说明 command、reason、impact。
    每项只执行一个实际程序；多项操作必须拆开，禁止 ||、分号、管道、重定向、export、
    命令替换和 Shell 成功/失败分支。仅进入项目内相对子目录时允许一次 `cd ... && ...`。
@@ -457,6 +502,35 @@ COMMAND_RISK_ASSESSMENT_PROMPT = """请评估以下命令在 AutoDemand 隔离�
 reason 必须具体解释判断依据；impact 说明可能修改的文件、依赖、数据库或宿主环境。
 不要改写、合并、拆分或纠正命令。所有说明使用{language}。"""
 
+DEPENDENCY_COMPATIBILITY_DIAGNOSIS_PROMPT = """你是一名软件依赖与兼容性诊断专家。
+请分析以下构建/测试失败输出，判断是否由依赖兼容性问题引起。
+
+失败输出：
+{failure_output}
+
+仓库上下文（基线信息）：
+{repository_context}
+
+修复历史：
+{repair_history}
+
+分析要点：
+1. 检查是否存在依赖版本冲突、对等依赖（peer dependency）冲突、锁文件过期、或包管理器混用等问题。
+2. 区分依赖兼容性问题与普通代码错误、环境配置问题、网络问题等。
+3. 如果错误信息中明确出现版本号不匹配、依赖解析失败、锁文件冲突等关键词，通常是依赖兼容性问题。
+4. 如果错误发生在 import/require 阶段且提示"找不到模块/包"，可能是依赖未安装或版本不兼容。
+5. 如果错误是类型错误、语法错误、逻辑错误且不涉及外部包版本，则属于代码错误。
+
+返回一个 JSON 对象，包含以下字段：
+- category: 失败分类，取值必须为以下之一：dependency_compatibility、code_error、environment、network、build_config、unknown
+- compatibility_details: 当 category 为 dependency_compatibility 时，进一步细分。取值必须为以下之一：version_mismatch、peer_dependency_conflict、lockfile_stale、package_manager_mix、missing_dependency、transitive_conflict、none
+- suggested_fix_direction: 修复建议方向（中文描述），如果 category 不是 dependency_compatibility 则为空字符串
+- needs_dependency_audit: 布尔值，是否需要进一步审计项目依赖
+- confidence: 置信度，取值必须为以下之一：high、medium、low
+- reasoning: 诊断推理过程（中文描述）
+
+所有说明使用{language}。"""
+
 COMMAND_REVISION_PROMPT = """请根据用户建议改写一条待审批命令。
 
 原命令：{command}
@@ -473,4 +547,101 @@ COMMAND_REVISION_PROMPT = """请根据用户建议改写一条待审批命令。
 - 优先降低风险、缩小影响范围，并限制在项目目录内。
 - 不得使用 sudo、远程 shell、读取凭据、关机或磁盘破坏操作。
 - 不要附带验证命令，系统会单独执行完整验证。
+所有说明使用{language}。"""
+
+DEPENDENCY_BASELINE_EXTRACTION_PROMPT = """请根据以下仓库上下文，提取项目的依赖基线信息。
+
+仓库上下文：{repository}
+
+你需要从文件树和关键文件内容中识别：
+1. language_version：项目使用的主要编程语言及其版本（从 pyproject.toml、package.json、go.mod、Cargo.toml 等清单中提取）
+2. package_manager：使用的包管理器（如 pip、poetry、uv、npm、pnpm、yarn、go modules、cargo、gradle、maven 等）
+3. workspace_roots：monorepo 或多模块项目的工作区根目录列表（相对于项目根目录）
+4. manifests：所有包清单文件的路径列表（如 pyproject.toml、package.json、Cargo.toml、go.mod、pom.xml 等）
+5. lockfiles：所有锁文件的路径列表（如 uv.lock、package-lock.json、Cargo.lock、go.sum 等）
+6. key_dependencies：关键依赖列表，每项包含 name 和 version（只列出直接依赖中版本明确的主要依赖，不要列出传递依赖）
+7. risk_summary：关于依赖版本过旧、已知漏洞、不兼容版本、占位依赖等风险的简要总结
+
+只返回一个 JSON 对象，字段必须与上述完全一致。信息不足时保留空字符串或空数组，不要猜测。
+所有说明和 risk_summary 使用{language}。"""
+
+VALIDATION_STRATEGY_PROMPT = """请根据项目的依赖基线信息，推荐安全且可复现的依赖验证命令策略。
+
+项目依赖基线：{baseline}
+当前任务范围：{scope}
+
+分析要求：
+1. 从基线中识别项目使用的包管理器（如 npm、pnpm、yarn、pip、poetry、uv、cargo、go mod 等）
+2. 确认是否存在锁文件（如 package-lock.json、pnpm-lock.yaml、poetry.lock、Cargo.lock、go.sum 等）
+3. 确认项目的语言运行时版本
+
+推荐策略：
+- 推荐命令必须使用基线中已识别的包管理器，不得混用其他包管理器
+- 如果存在锁文件，必须使用冻结/离线模式（如 --frozen-lockfile、--offline、--no-update、--locked 等标志）
+- 命令必须是非交互式且可复现的
+- 避免联网下载新依赖、升级依赖或修改锁文件
+- 避免使用可能触发交互式提示的命令
+
+输出格式：
+- recommended_commands：推荐的安全验证命令列表，每项包含 command 和 purpose
+- avoid_commands：应避免的命令列表（说明原因）
+- notes：额外的策略说明和建议"""
+
+DEPENDENCY_BOUNDARY_PROMPT = """请判断以下实现计划的文件变更是否跨越了依赖边界。
+即：是否修改了包清单、锁文件、语言版本声明文件或包管理器配置文件。
+
+实现计划文件变更：{plan_files}
+仓库上下文（文件树与关键清单内容）：{repository}
+项目依赖基线：{baseline}
+
+依赖边界文件包括但不限于：
+- 包清单文件：package.json、pyproject.toml、Cargo.toml、go.mod、pom.xml、build.gradle、pubspec.yaml、composer.json、Gemfile、mix.exs 等
+- 锁文件：package-lock.json、yarn.lock、pnpm-lock.yaml、uv.lock、poetry.lock、Cargo.lock、go.sum、Gemfile.lock、composer.lock、mix.lock、pubspec.lock 等
+- 语言版本文件：.nvmrc、.node-version、.python-version、.ruby-version、.tool-versions、rust-toolchain.toml、go.work 等
+- 包管理器配置：.npmrc、.yarnrc.yml、.pypirc、pip.conf、.cargo/config.toml、gradle.properties、settings.gradle、Podfile、Pipfile 等
+
+判断原则：
+1. 如果计划中的任何文件创建、更新或删除操作涉及上述依赖边界文件，则 crosses_boundary 应为 true。
+2. 如果计划中的文件修改会间接导致依赖边界变化（如修改 import 语句但需要新增外部包），也应视为 crosses_boundary。
+3. 如果计划只涉及项目内部源代码、文档、测试文件，不涉及依赖声明或锁文件，则 crosses_boundary 为 false。
+4. 对于 monorepo 项目，如果变更只影响子包内部而不修改其清单文件，则不视为跨边界。
+5. 如果计划仅新增依赖（添加新的包声明条目），不修改已有依赖的版本号、不删除已有依赖、不变更非依赖配置项（如 scripts、build options、module path），则 crosses_boundary 应为 false，recommendation 为 "safe"。只有修改已有版本号、删除依赖条目或变更非依赖配置时才视为跨边界。
+
+返回一个 JSON 对象，包含以下字段：
+- crosses_boundary：布尔值，是否跨越了依赖边界
+- boundary_files：字符串列表，涉及跨边界的文件路径（相对于项目根目录）
+- reason：判断原因（中文描述）
+- recommendation：建议操作，取值为 "upgrade_to_dependency_audit"（建议升级为依赖审计项目级任务）或 "safe"（安全，无需升级）
+
+所有说明和原因使用{language}。"""
+
+DEPENDENCY_CYCLE_DETECTION_PROMPT = """你是一名软件修复策略分析师，负责检测自动修复是否陷入了无效循环。
+请分析以下修复历史，判断修复尝试是否已经进入无效的循环状态。
+
+修复历史（每轮包含计划、失败诊断、文件变更、LLM诊断等信息）：
+{repair_history}
+
+依赖基线（项目的包管理器、语言版本、清单文件等）：
+{dependency_baseline}
+
+检测以下无效循环模式：
+1. **version_churn**：在不同语言版本或运行时版本之间反复切换（如 node 16 ↔ node 18），每次切换后仍然失败。
+2. **package_swap**：反复更换功能相似的替代包（如 axios ↔ got ↔ node-fetch），但没有根本解决问题。
+3. **version_rollback**：反复升级和降级同一个依赖的版本（如 react 18 → 19 → 18 → 19），没有实质进展。
+4. **semantic_duplicate**：反复进行语义上等价但文本不同的修改（如将 import 从 A 改为 B 再改回 A），fingerprint 不同但行为相同。
+5. **manifest_ping_pong**：在多个包清单文件之间反复修改（如 pyproject.toml ↔ requirements.txt），改来改去仍失败。
+6. **dependency_shadow**：反复安装/卸载不同版本的同一个包，试图绕过但始终无法解决根本兼容性问题。
+
+分析时请注意：
+- 如果修复历史不足 2 轮，通常不构成循环。
+- 只在确实观察到重复模式时才判定为循环，不要过度推断。
+- 依赖基线可以帮助判断语言版本切换是否属于正常迭代还是无意义循环。
+
+返回一个 JSON 对象，包含以下字段：
+- is_futile_cycle：布尔值，是否检测到无效修复循环
+- cycle_type：字符串，取值必须为以下之一：version_churn、package_swap、version_rollback、semantic_duplicate、manifest_ping_pong、dependency_shadow、none
+- cycle_description：循环的具体描述（中文），说明观察到了什么模式
+- suggested_exit_action：建议的退出动作，取值必须为以下之一：generate_dependency_audit、wait_for_user、continue_repair
+- confidence：置信度，取值必须为以下之一：high、medium、low
+
 所有说明使用{language}。"""

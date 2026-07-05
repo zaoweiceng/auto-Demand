@@ -18,7 +18,7 @@ it("excludes completed and cancelled tasks from execution", () => {
   expect(isActiveExecutionStatus("queued")).toBe(true);
   expect(isActiveExecutionStatus("running")).toBe(true);
   expect(isActiveExecutionStatus("interrupted")).toBe(true);
-  expect(isActiveExecutionStatus("failed")).toBe(true);
+  expect(isActiveExecutionStatus("failed")).toBe(false);
   expect(isActiveExecutionStatus("completed")).toBe(false);
   expect(isActiveExecutionStatus("cancelled")).toBe(false);
 });

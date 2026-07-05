@@ -15,8 +15,10 @@ from app.models import (
     JobStatus,
     Project,
     ProjectActionRun,
+    SharedCapability,
 )
 from app.schemas import ImplementationPlan, InterfaceContractRef
+from app.services.capabilities import is_external_category
 from app.services.project_contracts import current_commit
 
 INTERFACE_DOCUMENT_PATH = Path("doc/ai-interface-contracts.json")
@@ -420,12 +422,28 @@ def integration_readiness(db: Session, project: Project) -> dict[str, Any]:
             )
         ).all()
     )
+    warnings = [
+        f"接口 {item.interface_id}：联调时需核对 {item.status}" for item in deferred
+    ]
+    external_capabilities = list(
+        db.scalars(
+            select(SharedCapability).where(
+                SharedCapability.project_id == project.id,
+            )
+        ).all()
+    )
+    unavailable = [
+        item
+        for item in external_capabilities
+        if is_external_category(item.category) and item.availability_status == "unavailable"
+    ]
+    warnings.extend([
+        f"外部能力 {item.name}：不可用（最近一次测试失败）" for item in unavailable
+    ])
     return {
         "ready": not blockers,
         "blockers": blockers,
-        "warnings": [
-            f"接口 {item.interface_id}：联调时需核对 {item.status}" for item in deferred
-        ],
+        "warnings": warnings,
         "scope_count": len(scopes),
         "unresolved_interface_count": len(deferred),
     }

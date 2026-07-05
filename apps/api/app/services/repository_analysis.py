@@ -35,6 +35,7 @@ from app.services.capabilities import (
     capability_stable_key,
     consolidate_project_capabilities,
     find_capability,
+    is_shareable_capability_node,
 )
 from app.services.context import ContextSection, TaskContextAssembler
 from app.services.design import (
@@ -878,6 +879,8 @@ def approve_imported_design(db: Session, project: Project) -> None:
                 "variable": "variable",
             }.get(node.kind)
             if not category:
+                continue
+            if not is_shareable_capability_node(node.kind, node.details):
                 continue
             signature = str((node.details or {}).get("signature") or "")
             instructions = {"signature": signature, "extras": node.details}

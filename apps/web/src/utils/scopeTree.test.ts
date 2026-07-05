@@ -56,4 +56,19 @@ describe("scope tree", () => {
       visibleScopeTree(scopes, new Set(["frontend"])).map((item) => item.name),
     ).toEqual(["项目", "前端层", "服务层"]);
   });
+
+  it("不会因展示父链存在环形数据而死循环", () => {
+    // 模拟异常重挂载：两个 scope 互指对方为展示父级，形成父链环。
+    const scopes = [
+      scope("root", "项目", undefined, 0),
+      scope("a", "节点A", "b", 3),
+      scope("b", "节点B", "a", 3),
+    ];
+
+    // 若父链遍历未做 visited 保护，此调用会永远卡住；能返回即视为通过。
+    const visible = visibleScopeTree(scopes, new Set());
+    expect(visible.map((item) => item.name).sort()).toEqual(
+      ["节点A", "节点B", "项目"],
+    );
+  });
 });

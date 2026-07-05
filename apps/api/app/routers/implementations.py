@@ -41,12 +41,15 @@ from app.schemas import (
     ImplementationTaskRead,
     JobRead,
     OperationLogWrite,
+    ProjectActionPlan,
+    ValidationSpec,
 )
 from app.services.action_requests import (
     create_action_request,
     launch_action_request,
     publish_action_request,
 )
+from app.services.app_settings import command_auto_review_default
 from app.services.change_sets import ensure_baseline_change_set
 from app.services.implementation import (
     TaskBoundaryViolation,
@@ -61,6 +64,7 @@ from app.services.implementation import (
     generate_implementation_plan,
     generate_revised_command,
     plan_fingerprint,
+    precompute_batch_dependency_baseline,
     preview_implementation,
     refresh_batch_status,
     refresh_dependent_jobs,
@@ -93,7 +97,8 @@ async def process_implementation_queue() -> None:
     while True:
         run_id = next_queued_run_id()
         if not run_id:
-            break
+            await asyncio.sleep(1)
+            continue
         task = asyncio.create_task(execute_implementation(run_id))
         running_tasks[run_id] = task
         try:
@@ -125,6 +130,17 @@ def next_queued_run_id() -> str | None:
         )
         run = None
         for candidate in candidates:
+            # git_workspace 有更高优先级：存在清理任务时跳过同项目的实现任务
+            has_git_workspace = db.scalar(
+                select(ProjectActionRun).where(
+                    ProjectActionRun.project_id == candidate.project_id,
+                    ProjectActionRun.action_type == "git_workspace",
+                    ProjectActionRun.status.in_([JobStatus.queued, JobStatus.running]),
+                    ProjectActionRun.stage != "draft",
+                ).exists().select()
+            )
+            if has_git_workspace:
+                continue
             project_actions = list(
                 db.scalars(
                     select(ProjectActionRun).where(
@@ -165,7 +181,10 @@ def next_queued_run_id() -> str | None:
                     select(ImplementationRun.status).where(ImplementationRun.id.in_(dependency_ids))
                 ).all()
             )
-            if statuses and all(status == JobStatus.completed for status in statuses):
+            # 失败和取消是终态，不再阻塞依赖者
+            if statuses and all(
+                status in {JobStatus.completed, JobStatus.failed, JobStatus.cancelled} for status in statuses
+            ):
                 run = candidate
                 break
         if not run:
@@ -424,10 +443,88 @@ def unresolved_boundary_runs(runs: list[ImplementationRun]) -> list[Implementati
     ]
 
 
-def batch_coordination_conflicts(batch: ImplementationBatch) -> list[str]:
+def _lineage_related(parent_of: dict[str, str | None], scope_a: str, scope_b: str) -> bool:
+    """两个 scope 是否互为祖先-后代（含自身）。递归设计中祖先聚合子树接口是合法的。"""
+    if scope_a == scope_b:
+        return True
+
+    def is_ancestor(ancestor_id: str, node_id: str) -> bool:
+        current = parent_of.get(node_id)
+        visited: set[str] = set()
+        while current and current not in visited:
+            if current == ancestor_id:
+                return True
+            visited.add(current)
+            current = parent_of.get(current)
+        return False
+
+    return is_ancestor(scope_a, scope_b) or is_ancestor(scope_b, scope_a)
+
+
+def genuine_public_contract_collisions(
+    providers_by_interface: dict[str, list[str]],
+    parent_of: dict[str, str | None],
+) -> list[str]:
+    """返回真正需要人工协调的公共契约冲突 interface_id。
+
+    仅当同一契约被「互不为祖先」的无关层级（兄弟/跨分支）同时 provides 时才算冲突；
+    祖先-后代同时提供是递归聚合的合法情形（父子依赖边 + 共享文件写入串行化已定序）。
+    """
+    collisions: list[str] = []
+    for interface_id, provider_scope_ids in providers_by_interface.items():
+        unique_providers = list(dict.fromkeys(provider_scope_ids))
+        if len(unique_providers) <= 1:
+            continue
+        has_unrelated_pair = any(
+            not _lineage_related(parent_of, unique_providers[i], unique_providers[j])
+            for i in range(len(unique_providers))
+            for j in range(i + 1, len(unique_providers))
+        )
+        if has_unrelated_pair:
+            collisions.append(interface_id)
+    return collisions
+
+
+def batch_coordination_conflicts(db: Session, batch: ImplementationBatch) -> list[str]:
     impact_analysis = batch.impact_analysis if isinstance(batch.impact_analysis, dict) else {}
-    conflicts = impact_analysis.get("coordination_conflicts") or []
-    return [str(item) for item in conflicts if str(item)]
+    conflicts = [
+        str(item) for item in (impact_analysis.get("coordination_conflicts") or []) if str(item)
+    ]
+    if not conflicts:
+        return []
+    # 血缘感知重算：过滤掉「祖先-后代同时提供同一公共契约」这类历史误报，
+    # 保留依赖循环及无关层级的真实冲突。仅重算 "公共契约 X" 前缀项。
+    prefix = "公共契约 "
+    contract_entries = [item for item in conflicts if item.startswith(prefix)]
+    if not contract_entries:
+        return conflicts
+    runs = list(
+        db.scalars(select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)).all()
+    )
+    providers_by_interface: dict[str, list[str]] = {}
+    for run in runs:
+        try:
+            plan = ImplementationPlan.model_validate(run.plan)
+        except Exception:
+            continue
+        for provided in plan.provides:
+            providers_by_interface.setdefault(provided.interface_id, []).append(run.scope_id)
+    scope_ids = {run.scope_id for run in runs}
+    parent_of = {
+        scope.id: scope.parent_scope_id
+        for scope in db.scalars(
+            select(DesignScope).where(DesignScope.id.in_(scope_ids))
+        ).all()
+    }
+    genuine = {
+        f"{prefix}{interface_id}"
+        for interface_id in genuine_public_contract_collisions(providers_by_interface, parent_of)
+    }
+    return [
+        item
+        for item in conflicts
+        if not item.startswith(prefix) or item in genuine
+    ]
 
 
 def add_batch_dependency(
@@ -499,44 +596,84 @@ def create_boundary_preview_run(
         solution_options=solutions.model_dump()["options"],
         contract_fingerprint=batch.contract_fingerprint,
         plan_fingerprint=plan_fingerprint(plan),
+        auto_command_review=command_auto_review_default(db),
     )
     db.add(run)
     db.flush()
     return run
 
 
+def collect_scope_expansion_branch_ids(db: Session, root: DesignScope) -> set[str]:
+    """收集与 root 子树相关的 scope id（root、祖先、子树），用于查找相关递归细化任务。"""
+    scopes = collect_scope_subtree(db, root)
+    branch_ids = {root.id}
+    parent_id = root.parent_scope_id
+    while parent_id:
+        branch_ids.add(parent_id)
+        parent = db.get(DesignScope, parent_id)
+        parent_id = parent.parent_scope_id if parent else None
+    branch_ids.update(scope.id for scope in scopes)
+    return branch_ids
+
+
+def latest_expansion_for_scope(db: Session, scope: DesignScope) -> DesignExpansionRun | None:
+    branch_ids = collect_scope_expansion_branch_ids(db, scope)
+    return db.scalar(
+        select(DesignExpansionRun)
+        .where(DesignExpansionRun.root_scope_id.in_(branch_ids))
+        .order_by(DesignExpansionRun.created_at.desc())
+    )
+
+
+def compute_scope_task_readiness(
+    scope: DesignScope,
+    latest_expansion: DesignExpansionRun | None,
+) -> tuple[str, str | None, str | None]:
+    """计算单个设计层级作为实现任务的就绪标签。
+
+    返回 (readiness, block_reason, next_action)：
+    - ready：已确认（approved/implemented），可直接实现
+    - draft_only：结构稳定但尚未确认，可以草案形式纳入计划
+    - blocked_by_design：真正被设计卡住（如该分支正在递归细化，或设计已过期）
+    """
+    if latest_expansion and latest_expansion.status in {JobStatus.queued, JobStatus.running}:
+        return (
+            "blocked_by_design",
+            "该设计分支正在递归细化，完成后即可实现",
+            "wait_expansion",
+        )
+    if scope.status in {DesignStatus.approved, DesignStatus.implemented}:
+        return "ready", None, None
+    if scope.status == DesignStatus.stale:
+        return (
+            "blocked_by_design",
+            "该层级设计已过期，需要重新确认后才能实现",
+            "approve_scope",
+        )
+    if scope.status == DesignStatus.failed:
+        return (
+            "blocked_by_design",
+            "该层级设计处于失败状态，需要重新设计",
+            "redesign",
+        )
+    # draft / awaiting_approval：结构可用，可作为草案纳入
+    return (
+        "draft_only",
+        "该层级尚未确认，将以草案形式纳入实现计划",
+        "approve_scope",
+    )
+
+
 def ensure_scope_ready_for_implementation_preview(
     db: Session,
     root: DesignScope,
 ) -> tuple[Project, list[DesignScope]]:
+    """收集子树用于预览实现计划。不再因细化未完成或存在未确认子级而整体 409，
+    而是照常返回子树，由调用方按每个层级计算 readiness 标签。"""
     project = db.get(Project, root.project_id)
     if not project:
         raise HTTPException(404, "未找到项目")
     scopes = collect_scope_subtree(db, root)
-    expansion_scope_ids = {root.id}
-    parent_id = root.parent_scope_id
-    while parent_id:
-        expansion_scope_ids.add(parent_id)
-        parent = db.get(DesignScope, parent_id)
-        parent_id = parent.parent_scope_id if parent else None
-    expansion_scope_ids.update(scope.id for scope in scopes)
-    latest_expansion = db.scalar(
-        select(DesignExpansionRun)
-        .where(DesignExpansionRun.root_scope_id.in_(expansion_scope_ids))
-        .order_by(DesignExpansionRun.created_at.desc())
-    )
-    if latest_expansion and latest_expansion.status != JobStatus.completed:
-        raise HTTPException(
-            409,
-            "当前设计仍在递归细化或存在未完成分支，细化完成后才能预览实现",
-        )
-    invalid = [
-        scope.name
-        for scope in scopes
-        if scope.status not in {DesignStatus.approved, DesignStatus.implemented}
-    ]
-    if invalid:
-        raise HTTPException(409, f"以下设计尚未确认：{'、'.join(invalid)}")
     return project, scopes
 
 
@@ -595,6 +732,19 @@ def create_preview_job(db: Session, batch: ImplementationBatch, *, retry: bool =
     return job
 
 
+def _preview_run_reusable(run: ImplementationRun, scope: DesignScope) -> bool:
+    """判断已存在的 preview run 是否可在断点续跑时直接复用。
+
+    仅当设计未变（design_revision 与 scope.revision 一致）、非边界占位
+    （stage != waiting_solution）且已生成有效计划（plan 非空）时复用。
+    """
+    if run.design_revision != scope.revision:
+        return False
+    if run.stage == "waiting_solution":
+        return False
+    return bool(run.plan)
+
+
 async def build_implementation_batch_preview(
     batch_id: str,
     instruction: str,
@@ -636,7 +786,9 @@ async def build_implementation_batch_preview(
                 ):
                     scope.implementation_status = "up_to_date"
             batch.design_snapshot = batch_design_snapshot(scopes)
-            batch.impact_analysis = analysis.model_dump()
+            impact_analysis_snapshot = analysis.model_dump()
+            impact_analysis_snapshot["preview_instruction"] = instruction
+            batch.impact_analysis = impact_analysis_snapshot
             batch.contract_fingerprint = contract.fingerprint
             db.commit()
             if job:
@@ -648,9 +800,61 @@ async def build_implementation_batch_preview(
             runs_by_scope: dict[str, ImplementationRun] = {}
             boundary_failures: list[dict[str, object]] = []
             reasons = {item.scope_id: item.reason for item in analysis.affected}
-            for scope in sorted(scopes, key=lambda item: item.depth, reverse=True):
-                if scope.id not in affected_ids:
+            affected_scopes = [
+                scope
+                for scope in sorted(scopes, key=lambda item: item.depth, reverse=True)
+                if scope.id in affected_ids
+            ]
+            total_affected = len(affected_scopes)
+            # 断点续跑：加载该 batch 已生成的 runs，设计未变的层级直接复用，
+            # 只对缺失 / 过期 / 边界占位的层级重新调用 LLM。
+            existing_runs = {
+                run.scope_id: run
+                for run in db.scalars(
+                    select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)
+                ).all()
+            }
+            # 依赖基线在同一 batch 内对所有 scope 基本一致（同一仓库快照）；
+            # 提前计算一次并复用，避免每个 scope 重复扫仓库 + LLM 调用。
+            precomputed_dependency_baseline: dict[str, object] | None = None
+            if total_affected:
+                precomputed_dependency_baseline = (
+                    await precompute_batch_dependency_baseline(db, project)
+                )
+            reused_count = 0
+            for done, scope in enumerate(affected_scopes, start=1):
+                # 协作式取消：用户在执行/队列面板点击「取消生成」后，dismiss_preview_job
+                # 会把 job.status 置为 cancelled；此处在每个 scope 边界检查并及时收尾。
+                if job:
+                    db.refresh(job)
+                    if job.status == JobStatus.cancelled:
+                        clear_batch_preview_runs(db, batch)
+                        batch.status = "failed"
+                        batch.impact_analysis = {
+                            "summary": "用户已取消递归实现计划生成。",
+                            "affected": [],
+                            "error": "cancelled",
+                        }
+                        db.commit()
+                        await publish_workbench_update(batch.project_id)
+                        return
+                reusable = existing_runs.get(scope.id)
+                if reusable is not None and _preview_run_reusable(reusable, scope):
+                    runs_by_scope[scope.id] = reusable
+                    reused_count += 1
+                    if job:
+                        job.progress = 25 + int(43 * done / max(total_affected, 1))
+                        job.message = (
+                            f"已保留实现计划（{done}/{total_affected}）：{scope.name}"
+                        )
+                        db.commit()
+                        await publish_job_update(job)
                     continue
+                # 过期 / 边界占位的旧 run 先删除，避免同一 scope 出现重复 run。
+                if reusable is not None:
+                    db.delete(reusable)
+                    db.flush()
+                    existing_runs.pop(scope.id, None)
                 try:
                     run = await preview_implementation(
                         db,
@@ -666,6 +870,7 @@ async def build_implementation_batch_preview(
                         ),
                         batch_id=batch.id,
                         force_new=True,
+                        precomputed_dependency_baseline=precomputed_dependency_baseline,
                     )
                 except TaskBoundaryViolation as exc:
                     failure = {
@@ -676,25 +881,40 @@ async def build_implementation_batch_preview(
                     run = create_boundary_preview_run(db, project, scope, batch, failure)
                     boundary_failures.append(failure)
                 runs_by_scope[scope.id] = run
+                if job:
+                    job.progress = 25 + int(43 * done / max(total_affected, 1))
+                    job.message = (
+                        f"正在生成实现计划（{done}/{total_affected}）：{scope.name}"
+                    )
+                    db.commit()
+                    await publish_job_update(job)
             if job:
                 job.progress = 70
                 job.message = "正在校验实现计划边界与依赖顺序"
                 db.commit()
                 await publish_job_update(job)
+            existing_dependencies = {
+                (item.implementation_id, item.depends_on_id)
+                for item in db.scalars(
+                    select(ImplementationDependency).where(
+                        ImplementationDependency.batch_id == batch.id
+                    )
+                ).all()
+            }
             for scope_id_value, run in runs_by_scope.items():
                 for child in scopes:
                     if child.parent_scope_id == scope_id_value and child.id in runs_by_scope:
-                        db.add(
-                            ImplementationDependency(
-                                batch_id=batch.id,
-                                implementation_id=run.id,
-                                depends_on_id=runs_by_scope[child.id].id,
-                            )
+                        add_batch_dependency(
+                            db,
+                            batch,
+                            run.id,
+                            runs_by_scope[child.id].id,
+                            existing_dependencies,
                         )
             file_owners: dict[str, str] = {}
             file_writers: dict[str, list[str]] = {}
-            collisions: list[str] = []
             providers: dict[str, str] = {}
+            providers_by_interface: dict[str, list[str]] = {}
             plans: dict[str, ImplementationPlan] = {}
             for scope_id_value, run in runs_by_scope.items():
                 plan = ImplementationPlan.model_validate(run.plan)
@@ -710,18 +930,21 @@ async def build_implementation_batch_preview(
                     file_owners[path] = scope_id_value
                 for provided in plan.provides:
                     interface_id = provided.interface_id
-                    if interface_id in providers and providers[interface_id] != scope_id_value:
-                        collisions.append(f"公共契约 {interface_id}")
+                    providers_by_interface.setdefault(interface_id, []).append(scope_id_value)
                     providers[interface_id] = scope_id_value
-            coordination_conflicts = sorted(set(collisions))
-            existing_dependencies = {
-                (item.implementation_id, item.depends_on_id)
-                for item in db.scalars(
-                    select(ImplementationDependency).where(
-                        ImplementationDependency.batch_id == batch.id
+            # 血缘感知的公共契约冲突检测：递归设计中，祖先层级会聚合其子树的接口，
+            # 因此「祖先-后代」同时 provides 同一契约是合法的（父子依赖边 + 共享文件写入
+            # 串行化已保证执行顺序）。只有互不为祖先的无关层级（兄弟/跨分支）同时提供
+            # 同一公共契约，才是需要人工协调的真实冲突。
+            parent_of = {scope.id: scope.parent_scope_id for scope in scopes}
+            coordination_conflicts = sorted(
+                {
+                    f"公共契约 {interface_id}"
+                    for interface_id in genuine_public_contract_collisions(
+                        providers_by_interface, parent_of
                     )
-                ).all()
-            }
+                }
+            )
 
             def dependency_reaches(start: str, target: str) -> bool:
                 edges: dict[str, set[str]] = {}
@@ -825,19 +1048,31 @@ async def build_implementation_batch_preview(
                 impact_analysis["summary"] = "；".join(summary_parts) + "。"
                 batch.impact_analysis = impact_analysis
             batch.status = "draft" if runs_by_scope else "completed"
+            if not runs_by_scope:
+                root_scope = db.get(DesignScope, batch.root_scope_id)
+                if root_scope and root_scope.status != DesignStatus.implemented:
+                    root_scope.status = DesignStatus.implemented
+                    root_scope.implementation_status = "up_to_date"
+                    root_scope.implemented_revision = root_scope.revision
             db.commit()
             save_change_set_plan_revision(db, batch, instruction)
             if job:
                 job.status = JobStatus.completed
                 job.progress = 100
+                reused_suffix = (
+                    f"（其中 {reused_count} 个层级复用了此前已生成的计划）"
+                    if reused_count
+                    else ""
+                )
                 job.message = (
                     (
                         f"递归实现计划已生成，共 {len(runs_by_scope)} 个层级任务，"
                         f"{len(boundary_failures)} 个需先处理边界方案，"
                         f"{len(coordination_conflicts)} 项公共契约冲突需实施前协调"
+                        f"{reused_suffix}"
                     )
                     if boundary_failures or coordination_conflicts
-                    else f"递归实现计划已生成，共 {len(runs_by_scope)} 个层级任务"
+                    else f"递归实现计划已生成，共 {len(runs_by_scope)} 个层级任务{reused_suffix}"
                     if runs_by_scope
                     else "当前设计子树无需新增实现任务"
                 )
@@ -940,8 +1175,8 @@ async def retry_implementation_batch_preview(
     batch = db.get(ImplementationBatch, batch_id)
     if not batch:
         raise HTTPException(404, "未找到递归实现批次")
-    if batch.status not in {"failed", "planning"}:
-        raise HTTPException(409, "只有失败的递归实现计划可以重新生成")
+    if batch.status not in {"failed", "planning", "blocked"}:
+        raise HTTPException(409, "只有失败或中断的递归实现计划可以重新生成")
     if batch.status == "planning":
         if active_preview_job_for_batch(db, batch):
             return serialize_implementation_batch(db, batch)
@@ -949,18 +1184,70 @@ async def retry_implementation_batch_preview(
     if not root:
         raise HTTPException(404, "未找到设计层级")
     ensure_scope_ready_for_implementation_preview(db, root)
-    clear_batch_preview_runs(db, batch)
+    stored_instruction = str((batch.impact_analysis or {}).get("preview_instruction") or "")
+    requested_instruction = payload.instruction.strip()
+    # 仅当用户显式提供了与上次不同的修复意见时才全量清空重来；
+    # 否则保留已生成的 runs 走断点续跑，只补齐缺失 / 过期层级。
+    should_regenerate_all = (
+        bool(requested_instruction) and requested_instruction != stored_instruction
+    )
+    if should_regenerate_all:
+        clear_batch_preview_runs(db, batch)
+        run_instruction = payload.instruction
+        summary = "正在按修改意见重新生成递归实现计划"
+    else:
+        run_instruction = payload.instruction or stored_instruction
+        summary = "正在继续生成递归实现计划（已完成的层级会被保留）"
     batch.status = "planning"
     batch.impact_analysis = {
-        "summary": "正在按修改意见重新生成递归实现计划",
+        "summary": summary,
         "affected": [],
+        "preview_instruction": run_instruction,
     }
     job = create_preview_job(db, batch, retry=True)
     db.commit()
     db.refresh(batch)
     db.refresh(job)
-    asyncio.create_task(build_implementation_batch_preview(batch.id, payload.instruction, job.id))
+    asyncio.create_task(build_implementation_batch_preview(batch.id, run_instruction, job.id))
     await publish_job_update(job)
+    return serialize_implementation_batch(db, batch)
+
+
+@router.post(
+    "/implementation-batches/{batch_id}/retry-tasks",
+    response_model=ImplementationBatchRead,
+)
+async def retry_implementation_batch_tasks(
+    batch_id: str,
+    db: Session = Depends(get_db),
+) -> ImplementationBatchRead:
+    """重试批次中所有失败、中断或取消的实现任务。"""
+    batch = db.get(ImplementationBatch, batch_id)
+    if not batch:
+        raise HTTPException(404, "未找到递归实现批次")
+    runs = list(
+        db.scalars(
+            select(ImplementationRun).where(ImplementationRun.batch_id == batch.id)
+        ).all()
+    )
+    retried = 0
+    for run in runs:
+        if run.status in {JobStatus.failed, JobStatus.interrupted, JobStatus.cancelled}:
+            job = db.get(Job, run.job_id) if run.job_id else None
+            if not job:
+                continue
+            scope = db.get(DesignScope, run.scope_id)
+            if scope and scope.status == DesignStatus.implementing:
+                scope.status = DesignStatus.approved
+            reset_run_for_queue(run, job, "组件实现任务已重试排队")
+            retried += 1
+    if retried > 0:
+        db.commit()
+        batch.status = "queued"
+        db.commit()
+        for run in runs:
+            if run.status == JobStatus.queued:
+                launch(run.id)
     return serialize_implementation_batch(db, batch)
 
 
@@ -1068,7 +1355,7 @@ async def approve_implementation_batch(
             409,
             "以下层级需要先处理边界方案：" + "、".join(run_scope_names(db, blocked)),
         )
-    conflicts = batch_coordination_conflicts(batch)
+    conflicts = batch_coordination_conflicts(db, batch)
     if conflicts:
         raise HTTPException(
             409,
@@ -1120,7 +1407,7 @@ async def approve_implementation_batch_scope(
             409,
             "该层级或依赖子任务需要先处理边界方案：" + "、".join(run_scope_names(db, blocked)),
         )
-    conflicts = batch_coordination_conflicts(batch)
+    conflicts = batch_coordination_conflicts(db, batch)
     if conflicts:
         selected_file_paths = {
             str(item.get("path") or "")
@@ -1162,8 +1449,8 @@ async def retry_implementation(
     run = db.get(ImplementationRun, run_id)
     if not run:
         raise HTTPException(404, "未找到实现任务")
-    if run.status not in {JobStatus.failed, JobStatus.interrupted}:
-        raise HTTPException(409, "只有失败或中断的实现任务可以重试")
+    if run.status not in {JobStatus.failed, JobStatus.interrupted, JobStatus.cancelled}:
+        raise HTTPException(409, "只有失败、中断或取消的实现任务可以重试")
     job = db.get(Job, run.job_id) if run.job_id else None
     scope = db.get(DesignScope, run.scope_id)
     if scope and scope.status == DesignStatus.implementing:
@@ -1189,8 +1476,8 @@ async def retry_implementation_job(
     run = db.scalar(select(ImplementationRun).where(ImplementationRun.job_id == job.id))
     if not run:
         raise HTTPException(404, "未找到实现任务")
-    if run.status not in {JobStatus.failed, JobStatus.interrupted}:
-        raise HTTPException(409, "只有失败或中断的实现任务可以重试")
+    if run.status not in {JobStatus.failed, JobStatus.interrupted, JobStatus.cancelled}:
+        raise HTTPException(409, "只有失败、中断或取消的实现任务可以重试")
     scope = db.get(DesignScope, run.scope_id)
     if scope and scope.status == DesignStatus.implementing:
         scope.status = DesignStatus.approved
@@ -1231,6 +1518,13 @@ def serialize_workbench_task(
             .order_by(ImplementationCommandApproval.created_at)
         ).all()
     )
+    readiness = block_reason = next_action = None
+    scope = db.get(DesignScope, run.scope_id)
+    if scope:
+        latest_expansion = latest_expansion_for_scope(db, scope)
+        readiness, block_reason, next_action = compute_scope_task_readiness(
+            scope, latest_expansion
+        )
     return ImplementationTaskRead(
         run=ImplementationRunRead.model_validate(run),
         job=JobRead.model_validate(job) if job else None,
@@ -1246,6 +1540,9 @@ def serialize_workbench_task(
         ],
         repairs=repairs,
         approvals=approvals,
+        readiness=readiness,
+        block_reason=block_reason,
+        next_action=next_action,
     )
 
 
@@ -1266,7 +1563,7 @@ def implementation_workbench(
                 ImplementationRun.project_id == project_id,
                 ImplementationRun.job_id.is_not(None),
             )
-            .order_by(ImplementationRun.updated_at.desc())
+            .order_by(ImplementationRun.created_at.desc())
             .limit(100)
         ).all()
     )
@@ -1690,8 +1987,13 @@ async def apply_repair_solution(
             launch(run.id)
         await publish_workbench_update(run.project_id)
         return serialize_workbench_task(db, run)
-    if action in {"upgrade_project", "upgrade_contract"}:
-        action_type = "contract_repair" if action == "upgrade_contract" else "custom"
+    if action in {"upgrade_project", "upgrade_contract", "provision_environment"}:
+        if action == "upgrade_contract":
+            action_type = "contract_repair"
+        elif action == "provision_environment":
+            action_type = "environment_provisioning"
+        else:
+            action_type = "custom"
         instruction = str(solution.get("instruction") or solution.get("description") or "")
         instruction = (
             f"原组件任务：{run.summary}\n"
@@ -1699,26 +2001,30 @@ async def apply_repair_solution(
             f"升级要求：{instruction}\n"
             "必须解决原任务目标，完成跨模块一致性修复和项目级完整验证。"
         )
-        try:
-            project_plan = await generate_project_action_plan(
-                db,
-                project,
-                action_type,
-                instruction,
-            )
-        except Exception as exc:
-            raise HTTPException(409, f"无法生成升级后的项目任务：{exc}") from exc
+        # 先创建 ProjectActionRun 和 Job 并发布事件，让前端立即显示任务队列条目，
+        # 然后再异步生成计划，避免用户看到长时间的空白等待。
+        if action == "provision_environment":
+            queued_message = "全局环境准备任务已排队"
+        elif action == "upgrade_contract":
+            queued_message = "项目契约修复任务已排队"
+        else:
+            queued_message = "跨模块项目任务已排队"
         project_job = Job(
             project_id=project.id,
             kind="project_action",
             status=JobStatus.queued,
             progress=0,
-            message=(
-                "项目契约修复任务已排队" if action == "upgrade_contract" else "跨模块项目任务已排队"
-            ),
+            message=queued_message,
         )
         db.add(project_job)
         db.flush()
+        placeholder_plan = ProjectActionPlan(
+            title=f"{run.summary} 升级任务",
+            summary="正在生成升级计划，请稍候...",
+            files=[],
+            validation=ValidationSpec(mode="project_maintenance"),
+            impact_analysis={"summary": "正在分析影响范围..."},
+        ).model_dump()
         project_action = ProjectActionRun(
             project_id=project.id,
             job_id=project_job.id,
@@ -1726,10 +2032,14 @@ async def apply_repair_solution(
             instruction=instruction,
             status=JobStatus.queued,
             stage="queued",
-            plan=project_plan.model_dump(),
+            plan=placeholder_plan,
             source_fingerprint=source_fingerprint(project),
-            impact_analysis=project_plan.impact_analysis,
-            auto_command_review=run.auto_command_review,
+            impact_analysis={"summary": "正在分析影响范围..."},
+            auto_command_review=(
+                command_auto_review_default(db)
+                if action == "provision_environment"
+                else run.auto_command_review
+            ),
         )
         db.add(project_action)
         db.flush()
@@ -1752,11 +2062,12 @@ async def apply_repair_solution(
         if job:
             job.status = JobStatus.interrupted
             job.error = None
-            job.message = (
-                "组件任务已升级为项目契约任务"
-                if action == "upgrade_contract"
-                else "组件任务已升级为项目级任务"
-            )
+            if action == "upgrade_contract":
+                job.message = "组件任务已升级为项目契约任务"
+            elif action == "provision_environment":
+                job.message = "组件任务已交由全局环境准备任务处理"
+            else:
+                job.message = "组件任务已升级为项目级任务"
             job.result = {
                 "run_id": run.id,
                 "scope_id": run.scope_id,
@@ -1780,6 +2091,48 @@ async def apply_repair_solution(
                 "job": JobRead.model_validate(project_job).model_dump(mode="json"),
             }
         )
+        await publish_workbench_update(run.project_id)
+
+        # 后台生成真实计划并更新
+        try:
+            project_plan = await generate_project_action_plan(
+                db,
+                project,
+                action_type,
+                instruction,
+            )
+            project_action.plan = project_plan.model_dump()
+            project_action.impact_analysis = project_plan.impact_analysis
+            if action == "upgrade_contract":
+                project_job.message = "项目契约修复任务已生成计划"
+            elif action == "provision_environment":
+                project_job.message = "全局环境准备任务已生成计划"
+            else:
+                project_job.message = "跨模块项目任务已生成计划"
+            project_job.progress = 10
+            db.commit()
+            await event_bus.publish(
+                {
+                    "type": "job.updated",
+                    "job": JobRead.model_validate(project_job).model_dump(mode="json"),
+                }
+            )
+        except Exception as exc:
+            project_action.status = JobStatus.failed
+            project_action.stage = "failed"
+            project_job.status = JobStatus.failed
+            project_job.error = f"升级计划生成失败：{exc}"
+            project_job.message = "升级计划生成失败"
+            db.commit()
+            await event_bus.publish(
+                {
+                    "type": "job.updated",
+                    "job": JobRead.model_validate(project_job).model_dump(mode="json"),
+                }
+            )
+            await publish_workbench_update(run.project_id)
+            return serialize_workbench_task(db, run)
+
         launch_project_action(project_action.id)
         await publish_workbench_update(run.project_id)
         return serialize_workbench_task(db, run)
@@ -2046,7 +2399,50 @@ def cancel_job(job_id: str, db: Session = Depends(get_db)) -> Job:
             scope.implementation_status = "failed"
         refresh_batch_status(db, queued_run)
         refresh_dependent_jobs(db, queued_run)
+    # 也处理 ProjectActionRun
+    queued_action = db.scalar(select(ProjectActionRun).where(ProjectActionRun.job_id == job.id))
+    if queued_action and queued_action.status == JobStatus.queued:
+        queued_action.status = JobStatus.cancelled
+        queued_action.stage = "failed"
     job.status = JobStatus.cancelled
     job.message = "用户已取消任务"
     db.commit()
     return job
+
+
+@router.post("/jobs/{job_id}/dismiss", response_model=JobRead)
+def dismiss_preview_job(job_id: str, db: Session = Depends(get_db)) -> Job:
+    """将预览任务从队列中移除。"""
+    job = db.get(Job, job_id)
+    if not job:
+        raise HTTPException(404, "未找到任务")
+    if job.status not in {
+        JobStatus.queued,
+        JobStatus.running,
+        JobStatus.failed,
+        JobStatus.interrupted,
+        JobStatus.cancelled,
+    }:
+        raise HTTPException(409, "只有未完成的任务可以移除")
+    job.status = JobStatus.cancelled
+    job.message = "预览任务已从队列移除"
+    db.commit()
+    return job
+
+
+@router.post("/dismiss/{run_id}", response_model=JobRead)
+def dismiss_failed_run(run_id: str, db: Session = Depends(get_db)) -> Job:
+    """将失败的任务标记为完成，从队列中移除。"""
+    run = db.get(ImplementationRun, run_id)
+    if not run:
+        raise HTTPException(404, "未找到实现任务")
+    if run.status not in {JobStatus.failed, JobStatus.interrupted, JobStatus.cancelled}:
+        raise HTTPException(409, "只有失败、中断或取消的任务可以移除")
+    run.status = JobStatus.completed
+    run.stage = "completed"
+    refresh_dependent_jobs(db, run)
+    if run.batch_id:
+        refresh_batch_status(db, run)
+    db.commit()
+    job = db.get(Job, run.job_id) if run.job_id else None
+    return job or Job()

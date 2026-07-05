@@ -21,6 +21,7 @@ import type {
   ActionRequest,
   ImplementationCommandApproval,
   ImplementationTask,
+  Job,
   ProjectActionApproval,
   ProjectActionRun,
 } from "../types";
@@ -40,6 +41,9 @@ interface Props {
   tasks: ImplementationTask[];
   projectActions: ProjectActionRun[];
   actionRequests: ActionRequest[];
+  previewJobs?: Job[];
+  cancellingPreviewJobId?: string;
+  onCancelPreviewJob?: (job: Job) => void;
   open: boolean;
   retryingRunId?: string;
   decidingApprovalId?: string;
@@ -48,6 +52,7 @@ interface Props {
   selectingSolutionOptionId?: string;
   updatingAutoReviewRunId?: string;
   onRetry?: (task: ImplementationTask) => void;
+  onCancel?: (task: ImplementationTask) => void;
   onApproveCommand?: (approval: ImplementationCommandApproval) => void;
   onRejectCommand?: (approval: ImplementationCommandApproval) => void;
   onReviseCommand?: (
@@ -63,6 +68,7 @@ interface Props {
     enabled: boolean,
   ) => void;
   onRetryProjectAction?: (run: ProjectActionRun) => void;
+  onCancelProjectAction?: (run: ProjectActionRun) => void;
   onApproveProjectCommand?: (approval: ProjectActionApproval) => void;
   onRejectProjectCommand?: (approval: ProjectActionApproval) => void;
   onToggleProjectAutoReview?: (
@@ -106,6 +112,9 @@ export function ExecutionPanel({
   tasks,
   projectActions,
   actionRequests,
+  previewJobs,
+  cancellingPreviewJobId,
+  onCancelPreviewJob,
   open,
   retryingRunId,
   decidingApprovalId,
@@ -114,12 +123,14 @@ export function ExecutionPanel({
   selectingSolutionOptionId,
   updatingAutoReviewRunId,
   onRetry,
+  onCancel,
   onApproveCommand,
   onRejectCommand,
   onReviseCommand,
   onSelectSolution,
   onToggleAutoReview,
   onRetryProjectAction,
+  onCancelProjectAction,
   onApproveProjectCommand,
   onRejectProjectCommand,
   onToggleProjectAutoReview,
@@ -157,6 +168,36 @@ export function ExecutionPanel({
   const selectedProjectAction = displayedProjectActions.find(
     (item) => item.id === selectedProjectActionId,
   );
+  // 递归实现计划预览任务本身在后台运行，尚未产出可执行的组件任务；
+  // 在执行面板顶部展示其实时进度，让用户知道“生成实现计划”正在进行。
+  const activePreviewJobs = (previewJobs ?? []).filter(
+    (job) => job.status === "queued" || job.status === "running",
+  );
+  const previewSection =
+    activePreviewJobs.length > 0 ? (
+      <div className="execution-preview-jobs">
+        {activePreviewJobs.map((job) => (
+          <div className="solution-option-card" key={job.id}>
+            <strong>正在生成递归实现计划</strong>
+            <p>{localizeTaskMessage(job.message, job.kind)}</p>
+            <Progress percent={job.progress} size="small" />
+            <small>逐层拆解设计树并生成实现任务，完成后会自动出现在下方队列中。</small>
+            {onCancelPreviewJob ? (
+              <div style={{ marginTop: 8 }}>
+                <Button
+                  danger
+                  size="small"
+                  loading={cancellingPreviewJobId === job.id}
+                  onClick={() => onCancelPreviewJob(job)}
+                >
+                  取消生成
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    ) : null;
   useEffect(() => {
     if (!task) {
       setSelectedRunId(undefined);
@@ -171,7 +212,12 @@ export function ExecutionPanel({
     return (
       <section className="execution-panel bottom-panel">
         <div className="bottom-panel__header"><strong>执行情况</strong></div>
-        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无执行任务" />
+        {previewSection ?? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="暂无执行任务"
+          />
+        )}
       </section>
     );
   }
@@ -195,6 +241,7 @@ export function ExecutionPanel({
               : jobStatusLabels[action.status]}
           </Tag>
         </div>
+        {previewSection}
         <div className="execution-workspace">
           <aside className="execution-task-sidebar">
             <strong>当前任务</strong>
@@ -306,6 +353,17 @@ export function ExecutionPanel({
                 (label) => <span className="execution-step" key={label}>{label}</span>,
               )}
             </div>
+            {action.status === "queued" && onCancelProjectAction && (
+              <div className="execution-actions">
+                <Button
+                  danger
+                  size="small"
+                  onClick={() => onCancelProjectAction(action)}
+                >
+                  取消任务
+                </Button>
+              </div>
+            )}
             {activeActionRequest &&
               ["queued", "running"].includes(activeActionRequest.status) && (
                 <div className="solution-option-card">
@@ -514,6 +572,7 @@ export function ExecutionPanel({
   const stageIndex = implementationStageIndex(task, stages);
   const isFailed = run.status === "failed";
   const isInterrupted = run.status === "interrupted";
+  const isCancelled = run.status === "cancelled";
   const isWaiting = run.stage === "waiting_approval";
   const isWaitingSolution = run.stage === "waiting_solution";
   const activeActionRequest = actionRequests.find(
@@ -536,6 +595,7 @@ export function ExecutionPanel({
               : jobStatusLabels[run.status]}
         </Tag>
       </div>
+      {previewSection}
       <div className="execution-workspace">
         <aside className="execution-task-sidebar">
           <strong>当前任务</strong>
@@ -765,9 +825,11 @@ export function ExecutionPanel({
                   ? "升级为项目级任务"
                   : option.action === "upgrade_contract"
                     ? "升级为契约任务"
-                    : option.action === "retry_scoped"
-                      ? "按当前边界重试"
-                      : "使用此方案修复"}
+                    : option.action === "provision_environment"
+                      ? "交由全局环境准备任务处理"
+                      : option.action === "retry_scoped"
+                        ? "按当前边界重试"
+                        : "使用此方案修复"}
               </Button>
             </article>
           ))}
@@ -913,23 +975,40 @@ export function ExecutionPanel({
         </div>
       ))}
 
-      {(isFailed || isInterrupted) && (
+      {(isFailed || isInterrupted || isCancelled) && (
         <div className="execution-error">
           <div className="execution-error__heading">
-            <strong>{isInterrupted ? "中断信息" : "失败命令"}</strong>
+            <strong>{isInterrupted ? "中断信息" : isCancelled ? "已取消" : "失败命令"}</strong>
             {exitCode !== undefined && <Tag color="red">exit {exitCode}</Tag>}
           </div>
           <pre>
-            {failedCommand ??
-              job?.error ??
-              job?.message ??
-              (isInterrupted ? "应用重启导致任务中断" : "未记录失败命令")}
+            {isCancelled
+              ? "用户已取消任务"
+              : failedCommand ??
+                job?.error ??
+                job?.message ??
+                (isInterrupted ? "应用重启导致任务中断" : "未记录失败命令")}
           </pre>
-          <strong>错误日志</strong>
-          <pre>{commandOutput || job?.error || "未记录命令输出"}</pre>
+          {!isCancelled && (
+            <>
+              <strong>错误日志</strong>
+              <pre>{commandOutput || job?.error || "未记录命令输出"}</pre>
+            </>
+          )}
         </div>
       )}
-      {(isFailed || isInterrupted) && onRetry && (
+      {!isFailed && !isInterrupted && !isCancelled && onCancel && (
+        <div className="execution-actions">
+          <Button
+            danger
+            size="small"
+            onClick={() => onCancel(task)}
+          >
+            取消任务
+          </Button>
+        </div>
+      )}
+      {(isFailed || isInterrupted || isCancelled) && onRetry && (
         <div className="execution-actions">
           <Button
             size="small"

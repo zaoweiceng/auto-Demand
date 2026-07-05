@@ -33,6 +33,8 @@ from app.services.capabilities import (
     capability_stable_key,
     consolidate_project_capabilities,
     find_capability,
+    is_shareable_capability_node,
+    prune_non_shareable_capabilities,
     select_capabilities,
 )
 from app.services.context import ContextSection, TaskContextAssembler
@@ -971,11 +973,10 @@ def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
         "variable": "variable",
     }
     for node in scope.nodes:
-        category = category_by_kind.get(node.kind)
         details = dict(node.details or {})
-        if not category and not details.get("shared"):
+        if not is_shareable_capability_node(node.kind, details):
             continue
-        category = category or "other"
+        category = category_by_kind.get(node.kind) or "other"
         signature = str(details.get("signature") or details.get("endpoint") or "")
         instructions = {
             "signature": signature,
@@ -1038,6 +1039,7 @@ def sync_shared_resources_from_scope(db: Session, scope: DesignScope) -> None:
         item.instructions = instructions | {
             "extras": details | {"providers": sorted(existing_providers)}
         }
+    prune_non_shareable_capabilities(db, scope.project_id)
     consolidate_project_capabilities(db, scope.project_id)
 
 

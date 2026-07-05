@@ -40,6 +40,17 @@ interface Props {
   onComplete: (task: ImplementationTask) => void;
   onCancel: (task: ImplementationTask) => void;
   onRetryPreview: (job: Job) => void;
+  dismissingRunId?: string;
+  onDismiss: (task: ImplementationTask) => void;
+  retryingProjectActionId?: string;
+  dismissingProjectActionId?: string;
+  onRetryProjectAction: (run: ProjectActionRun) => void;
+  onDismissProjectAction: (run: ProjectActionRun) => void;
+  onCancelProjectAction: (run: ProjectActionRun) => void;
+  dismissingExpansionId?: string;
+  onDismissExpansion: (expansion: DesignExpansion) => void;
+  dismissingPreviewJobId?: string;
+  onDismissPreviewJob: (job: Job) => void;
 }
 
 function statusIcon(task: ImplementationTask) {
@@ -65,6 +76,17 @@ export function QueuePanel({
   onComplete,
   onCancel,
   onRetryPreview,
+  dismissingRunId,
+  onDismiss,
+  retryingProjectActionId,
+  dismissingProjectActionId,
+  onRetryProjectAction,
+  onDismissProjectAction,
+  onCancelProjectAction,
+  dismissingExpansionId,
+  onDismissExpansion,
+  dismissingPreviewJobId,
+  onDismissPreviewJob,
 }: Props) {
   const { modal } = App.useApp();
   const [filter, setFilter] = useState<"all" | "active" | "completed">("all");
@@ -74,28 +96,28 @@ export function QueuePanel({
     [
       ...expansions.map((expansion) => ({
         kind: "expansion" as const,
-        createdAt: expansion.created_at,
+        updatedAt: expansion.updated_at || expansion.created_at,
         expansion,
       })),
       ...queue.map((task) => ({
         kind: "implementation" as const,
-        createdAt: task.run.created_at,
+        updatedAt: task.run.updated_at || task.run.created_at,
         task,
       })),
       ...projectActions.map((projectAction) => ({
         kind: "project_action" as const,
-        createdAt: projectAction.created_at,
+        updatedAt: projectAction.updated_at || projectAction.created_at,
         projectAction,
       })),
       ...jobs
         .filter((job) => job.kind === "implementation_preview")
         .map((job) => ({
           kind: "implementation_preview" as const,
-          createdAt: job.created_at,
+          updatedAt: job.updated_at || job.created_at,
           job,
         })),
     ],
-    (entry) => entry.createdAt ?? "",
+    (entry) => entry.updatedAt || new Date(0).toISOString(),
   );
   const queueEntries = allEntries.filter((entry) => {
     const status =
@@ -242,6 +264,42 @@ export function QueuePanel({
                       </pre>
                     </div>
                   )}
+                  <Space wrap size={6}>
+                    {(projectAction.status === "failed" ||
+                      projectAction.status === "interrupted") && (
+                      <Button
+                        size="small"
+                        loading={retryingProjectActionId === projectAction.id}
+                        onClick={() => onRetryProjectAction(projectAction)}
+                      >
+                        重试
+                      </Button>
+                    )}
+                    {(projectAction.status === "failed" ||
+                      projectAction.status === "interrupted" ||
+                      projectAction.status === "cancelled" ||
+                      projectAction.status === "queued" ||
+                      projectAction.status === "running") && (
+                      <Button
+                        size="small"
+                        danger
+                        loading={dismissingProjectActionId === projectAction.id}
+                        onClick={() => onDismissProjectAction(projectAction)}
+                      >
+                        移除
+                      </Button>
+                    )}
+                    {(projectAction.status === "queued" ||
+                      projectAction.status === "running") && (
+                      <Button
+                        size="small"
+                        danger
+                        onClick={() => onCancelProjectAction(projectAction)}
+                      >
+                        取消
+                      </Button>
+                    )}
+                  </Space>
                 </article>
               );
             }
@@ -295,9 +353,25 @@ export function QueuePanel({
                         loading={retryingPreviewBatchId === result?.batch_id}
                         onClick={() => onRetryPreview(job)}
                       >
-                        重试生成
+                        {job.status === "interrupted" ? "继续生成" : "重试生成"}
                       </Button>
                     </div>
+                  )}
+                  {(job.status === "failed" ||
+                    job.status === "interrupted" ||
+                    job.status === "cancelled" ||
+                    job.status === "queued" ||
+                    job.status === "running") && (
+                    <Space wrap size={6}>
+                      <Button
+                        size="small"
+                        danger
+                        loading={dismissingPreviewJobId === job.id}
+                        onClick={() => onDismissPreviewJob(job)}
+                      >
+                        移除
+                      </Button>
+                    </Space>
                   )}
                 </article>
               );
@@ -364,6 +438,22 @@ export function QueuePanel({
                     {job?.error && <pre>{job.error}</pre>}
                   </div>
                 </details>
+                {(expansion.status === "failed" ||
+                  expansion.status === "interrupted" ||
+                  expansion.status === "cancelled" ||
+                  expansion.status === "queued" ||
+                  expansion.status === "running") && (
+                  <Space wrap size={6}>
+                    <Button
+                      size="small"
+                      danger
+                      loading={dismissingExpansionId === expansion.id}
+                      onClick={() => onDismissExpansion(expansion)}
+                    >
+                      移除
+                    </Button>
+                  </Space>
+                )}
               </article>
             );
             }
@@ -374,6 +464,11 @@ export function QueuePanel({
               (approval) => approval.status === "pending",
             );
             const waitingForUpgrade = run.stage === "waiting_project_action";
+            const jobResult = (job?.result ?? {}) as Record<string, unknown>;
+            const wasUpgraded =
+              run.status === "completed" &&
+              (jobResult.preflight === "task_upgraded" ||
+                typeof jobResult.upgraded_project_action_id === "string");
             const planningSolution = run.stage === "solution_planning";
             const canConfigure =
               run.status !== "running" && !planningSolution;
@@ -384,6 +479,14 @@ export function QueuePanel({
               !waitingForUpgrade &&
               !planningSolution &&
               (run.status === "failed" || run.status === "interrupted");
+            const canDismiss =
+              !waitingForUpgrade &&
+              !planningSolution &&
+              (run.status === "queued" ||
+                run.status === "running" ||
+                run.status === "failed" ||
+                run.status === "interrupted" ||
+                run.status === "cancelled");
             const canCancel =
               run.job_id && (run.status === "queued" || run.status === "running");
             const canComplete =
@@ -539,6 +642,16 @@ export function QueuePanel({
                     </p>
                   </div>
                 )}
+                {wasUpgraded && (
+                  <div className="solution-option-card">
+                    <strong>升级任务已完成</strong>
+                    <p>
+                      {typeof jobResult.upgraded_project_action_id === "string"
+                        ? "项目级或契约任务已执行完毕，原组件任务已满足。请检查设计树状态确认是否需要增量实现。"
+                        : "升级任务已完成，原组件任务已满足。"}
+                    </p>
+                  </div>
+                )}
                 {planningSolution && (
                   <div className="solution-option-card">
                     <strong>正在后台生成修复计划</strong>
@@ -581,6 +694,16 @@ export function QueuePanel({
                       onClick={() => onRetry(task)}
                     >
                       重试
+                    </Button>
+                  )}
+                  {canDismiss && (
+                    <Button
+                      size="small"
+                      danger
+                      loading={dismissingRunId === run.id}
+                      onClick={() => onDismiss(task)}
+                    >
+                      移除
                     </Button>
                   )}
                   {canComplete && (

@@ -18,6 +18,7 @@ from app.models import (
 from app.schemas import (
     ActionRequestRead,
     ImplementationCommandRevisionRequest,
+    JobRead,
     ProjectActionApproveRequest,
     ProjectActionAutoReviewUpdate,
     ProjectActionCatalogItem,
@@ -265,6 +266,25 @@ async def preview_project_action(
     db.add(run)
     db.commit()
     db.refresh(run)
+    # git_workspace 无需用户审批，直接启动执行
+    if payload.action_type == "git_workspace":
+        job = Job(
+            project_id=project.id,
+            kind="project_action",
+            status=JobStatus.queued,
+            message="Git 工作区清理任务已排队",
+            result={"project_action_id": run.id},
+        )
+        db.add(job)
+        db.flush()
+        run.job_id = job.id
+        run.stage = "queued"
+        run.status = JobStatus.queued
+        run.auto_command_review = True
+        db.commit()
+        db.refresh(run)
+        await publish_project_action(job, run.project_id)
+        launch_project_action(run.id)
     return serialize_action(db, run)
 
 
@@ -646,3 +666,26 @@ async def revise_project_action_command(
     await publish_project_action(job, run.project_id)
     launch_project_action(run.id)
     return serialize_action(db, run)
+
+
+@router.post("/project-actions/{run_id}/dismiss", response_model=JobRead)
+def dismiss_project_action(run_id: str, db: Session = Depends(get_db)) -> Job:
+    """将项目功能任务从队列中移除。"""
+    run = db.get(ProjectActionRun, run_id)
+    if not run:
+        raise HTTPException(404, "未找到项目功能任务")
+    if run.status not in {
+        JobStatus.queued,
+        JobStatus.running,
+        JobStatus.failed,
+        JobStatus.interrupted,
+        JobStatus.cancelled,
+    }:
+        raise HTTPException(409, "只有未完成的任务可以移除")
+    run.status = JobStatus.completed
+    job = db.get(Job, run.job_id) if run.job_id else None
+    if job:
+        job.status = JobStatus.cancelled
+        job.message = "项目功能任务已从队列移除"
+    db.commit()
+    return job or Job()

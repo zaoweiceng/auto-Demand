@@ -51,7 +51,12 @@ export function visibleScopeTree(
   const scopeById = new Map(scopes.map((scope) => [scope.id, scope]));
   return buildScopeTree(scopes).filter((scope) => {
     let item: DesignScope | undefined = scope;
+    // display_parent_scope_id 可能因异常的重挂载数据形成环（如两个 scope 互指对方为
+    // 展示父级），必须用 visited 记录已访问节点，避免父链遍历陷入死循环卡死主线程。
+    const visited = new Set<string>();
     while (item) {
+      if (visited.has(item.id)) return true;
+      visited.add(item.id);
       const parentId = displayParentId(item);
       if (!parentId) return true;
       if (collapsedScopeIds.has(parentId)) return false;

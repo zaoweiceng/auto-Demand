@@ -35,17 +35,23 @@ from app.schemas import (
     CommandAutoReviewDecision,
     CommandRiskAssessment,
     CommandRiskDecision,
+    DependencyBoundaryAssessment,
     ImplementationImpactAnalysis,
     ImplementationPlan,
     ImplementationRepairPlan,
     ImplementationSolutionOptions,
     RepairCommand,
+    TaskBoundaryAssessment,
+    TaskBoundaryDecision,
     ValidationCommand,
     ValidationContextPathAssessment,
+    ValidationStrategyRecommendation,
 )
+from app.services.app_settings import command_auto_review_default
 from app.services.capabilities import (
     capability_details,
     consolidate_project_capabilities,
+    is_external_category,
     reconcile_capabilities_from_repository,
     select_capabilities,
 )
@@ -69,6 +75,8 @@ from app.services.project_contracts import (
     current_commit,
     ensure_project_contract,
     is_contract_path,
+    repair_contract_violations,
+    revalidate_contracts,
     validate_local_references,
     validate_scoped_contract_files,
 )
@@ -76,6 +84,7 @@ from app.services.prompts import (
     COMMAND_AUTO_REVIEW_PROMPT,
     COMMAND_REVISION_PROMPT,
     COMMAND_RISK_ASSESSMENT_PROMPT,
+    DEPENDENCY_BOUNDARY_PROMPT,
     IMPLEMENTATION_BOUNDARY_OPTIONS_PROMPT,
     IMPLEMENTATION_DIRECTED_REPAIR_PROMPT,
     IMPLEMENTATION_IMPACT_PROMPT,
@@ -83,20 +92,28 @@ from app.services.prompts import (
     IMPLEMENTATION_REPAIR_PROMPT,
     IMPLEMENTATION_SOLUTION_OPTIONS_PROMPT,
     PRODUCT_DESIGNER,
+    TASK_BOUNDARY_REVIEW_PROMPT,
+    DEPENDENCY_BASELINE_EXTRACTION_PROMPT,
     VALIDATION_CONTEXT_PATH_PROMPT,
+    VALIDATION_STRATEGY_PROMPT,
 )
 from app.services.repository_diagnostics import (
     build_repository_diagnostic_bundle,
+    detect_repair_cycle,
     validate_plan_against_evidence,
 )
 from app.services.repository_diagnostics import (
     patch_fingerprint as evidence_patch_fingerprint,
 )
+from app.services.file_editor import FileEditor
 from app.services.workspace import (
     GitWorktreeTransaction,
+    configure_git_identity,
+    ensure_default_gitignore,
     ensure_within,
     git_status,
     remove_transient_system_files,
+    run_git,
     scan_repository,
 )
 
@@ -154,6 +171,22 @@ ROOT_ORGANIZATION_FILES = {
 @dataclass(frozen=True)
 class CommandStep:
     argv: list[str]
+
+
+@dataclass(frozen=True)
+class BoundaryProblemCandidate:
+    candidate_id: str
+    kind: str
+    path: str
+    problem: str
+    owner_scope_id: str | None = None
+    boundary: str | None = None
+
+
+@dataclass(frozen=True)
+class BoundaryIssueSet:
+    hard_problems: list[str]
+    review_candidates: list[BoundaryProblemCandidate]
 
 
 class CommandExecutionError(RuntimeError):
@@ -290,6 +323,42 @@ def merge_capability_contexts(
         seen.add(stable_key)
         merged.append(item)
     return merged
+
+
+def _build_external_availability_hint(db: Session, project_id: str) -> str:
+    """Build a non-blocking hint about external capability availability."""
+    from app.services.capabilities import is_external_category
+
+    capabilities = list(
+        db.scalars(
+            select(SharedCapability).where(
+                SharedCapability.project_id == project_id,
+            )
+        ).all()
+    )
+    unavailable = [
+        item.name
+        for item in capabilities
+        if is_external_category(item.category)
+        and item.availability_status == "unavailable"
+    ]
+    if unavailable:
+        return (
+            f"以下外部能力当前不可用（最近一次测试失败），实现时请做好降级处理："
+            f"{'、'.join(unavailable)}。但请不要因此阻塞实现计划。"
+        )
+    unknown = [
+        item.name
+        for item in capabilities
+        if is_external_category(item.category)
+        and item.availability_status == "unknown"
+    ]
+    if unknown:
+        return (
+            f"以下外部能力尚未经过可用性测试：{'、'.join(unknown)}。"
+            f"请假设其可用并继续实现，后续可通过测试确认。"
+        )
+    return ""
 
 
 def infer_owned_paths(plan: ImplementationPlan) -> list[str]:
@@ -501,7 +570,7 @@ def refresh_batch_status(db: Session, run: ImplementationRun) -> None:
         batch.status = "completed"
     elif any(status == JobStatus.running for status in statuses):
         batch.status = "running"
-    elif any(status in {JobStatus.failed, JobStatus.interrupted} for status in statuses):
+    elif any(status in {JobStatus.failed, JobStatus.interrupted, JobStatus.cancelled} for status in statuses):
         batch.status = "blocked"
     elif any(status == JobStatus.queued for status in statuses):
         batch.status = "queued"
@@ -708,11 +777,31 @@ async def auto_review_pending_commands(
     return reviewed
 
 
+async def precompute_batch_dependency_baseline(
+    db: Session,
+    project: Project,
+) -> dict[str, Any] | None:
+    """为一个实现批次预计算依赖基线（同一仓库快照下所有 scope 通用）。
+
+    失败时返回 None，调用方回退到逐个 scope 计算，保证正确性不受影响。
+    """
+    try:
+        provider = active_provider(db)
+        client = OpenAICompatibleClient(provider)
+        return await extract_dependency_baseline(
+            db, project, Path(project.path), client
+        )
+    except Exception:
+        return None
+
+
 async def generate_implementation_plan(
     db: Session,
     project: Project,
     scope: DesignScope,
     instruction: str = "",
+    *,
+    precomputed_dependency_baseline: dict[str, Any] | None = None,
 ) -> tuple[ImplementationPlan, str, str | None]:
     allowed, reason = can_implement(db, scope)
     if not allowed:
@@ -745,6 +834,24 @@ async def generate_implementation_plan(
         limit=None,
     )
     capabilities = merge_capability_contexts(capabilities, design_capabilities)
+    # 同一 batch 内依赖基线一致，可由调用方预计算后注入，避免逐个 scope 重复扫仓库 + LLM。
+    if precomputed_dependency_baseline is not None:
+        dependency_baseline = dict(precomputed_dependency_baseline)
+    else:
+        dependency_baseline = await extract_dependency_baseline(
+            db, project, Path(project.path), client
+        )
+    # 合并项目初始化时存储的依赖基线
+    if project.dependency_baseline:
+        stored = project.dependency_baseline
+        if isinstance(stored, dict):
+            dependency_baseline.setdefault("resolved_at", stored.get("resolved_at"))
+            dependency_baseline.setdefault("package_managers", stored.get("package_managers", []))
+            if stored.get("lockfiles"):
+                existing = set(dependency_baseline.get("lockfiles", []))
+                for lf in stored.get("lockfiles", []):
+                    if lf not in existing:
+                        dependency_baseline.setdefault("lockfiles", []).append(lf)
     task_context = await TaskContextAssembler(
         db,
         project,
@@ -796,8 +903,18 @@ async def generate_implementation_plan(
                 ["shared-capabilities"],
                 70,
             ),
+            ContextSection(
+                "repository",
+                "依赖基线",
+                dependency_baseline,
+                ["dependency-baseline"],
+                85,
+            ),
         ],
     )
+    # Append external capability availability hint (non-blocking)
+    external_avail = _build_external_availability_hint(db, project.id)
+    avail_note = f"\n注意（非阻断）：{external_avail}" if external_avail else ""
     plan = await client.complete_json(
         system=PRODUCT_DESIGNER.format(language=language),
         prompt=IMPLEMENTATION_PROMPT.format(
@@ -819,9 +936,10 @@ async def generate_implementation_plan(
                     "这是已实现模块的增量修改。必须保留现有实现，只生成完成当前"
                     "设计 revision 所需的最小增量文件变更。"
                     + (f"\n用户意见：{instruction.strip()}" if instruction.strip() else "")
+                    + avail_note
                 )
                 if scope.implemented_revision is not None
-                else instruction.strip() or "无额外修改意见。"
+                else (instruction.strip() or "无额外修改意见。") + avail_note
             ),
             language=language,
         ),
@@ -868,8 +986,53 @@ async def generate_implementation_plan(
         project_root=Path(project.path),
         allowed_validation_context_paths=allowed_validation_context_paths,
         enforce_command_safety=False,
+        strict_files=False,
     )
-    validate_plan_contract_boundaries(db, project, scope, plan)
+    dependency_boundary = await assess_dependency_boundary(
+        plan,
+        Path(project.path),
+        _extract_dependency_baseline(repository),
+        client,
+    )
+    if dependency_boundary.crosses_boundary:
+        # 区分纯增量依赖变更和修改性依赖变更
+        if _is_additive_dependency_change(
+            dependency_boundary.boundary_files,
+            plan,
+            Path(project.path),
+        ):
+            # 纯增量依赖变更：自动纳入计划，标记为 contract_changes
+            for bf in dependency_boundary.boundary_files:
+                if bf not in plan.contract_changes:
+                    plan.contract_changes.append(bf)
+        else:
+            boundary_list = "、".join(dependency_boundary.boundary_files)
+            raise TaskBoundaryViolation(
+                {
+                    "exit_code": 126,
+                    "exception_type": "TaskBoundaryViolation",
+                    "message": (
+                        "实现计划跨越了依赖边界，涉及文件："
+                        + (boundary_list or "无具体文件列表")
+                        + "。原因："
+                        + dependency_boundary.reason
+                        + "。应交由全局环境准备任务统一、串行地安装依赖并维护项目全局环境，"
+                        "避免各组件各自改动全局环境。"
+                    ),
+                    "output": dependency_boundary.reason,
+                    "boundary_files": list(dependency_boundary.boundary_files),
+                    "boundary_kind": "dependency",
+                    "recommended_escalation": "provision_environment",
+                }
+            )
+    await review_and_validate_plan_contract_boundaries(
+        db,
+        project,
+        scope,
+        plan,
+        client,
+        task_context,
+    )
     return plan, contract.fingerprint, current_commit(Path(project.path))
 
 
@@ -881,12 +1044,14 @@ async def preview_implementation(
     *,
     batch_id: str | None = None,
     force_new: bool = False,
+    precomputed_dependency_baseline: dict[str, Any] | None = None,
 ) -> ImplementationRun:
     plan, contract_fingerprint, planned_commit_sha = await generate_implementation_plan(
         db,
         project,
         scope,
         instruction,
+        precomputed_dependency_baseline=precomputed_dependency_baseline,
     )
     run = None
     if not force_new:
@@ -946,11 +1111,29 @@ async def preview_implementation(
             planned_commit_sha=planned_commit_sha,
             contract_fingerprint=contract_fingerprint,
             plan_fingerprint=plan_fingerprint(plan),
+            auto_command_review=command_auto_review_default(db),
         )
         db.add(run)
     db.commit()
     db.refresh(run)
     return run
+
+
+def _validate_changes(changes: object, path: str) -> None:
+    if not isinstance(changes, list) or not changes:
+        raise ValueError(f"changes 必须是非空数组：{path}")
+    for i, change in enumerate(changes):
+        if not isinstance(change, dict):
+            raise ValueError(f"changes[{i}] 必须是对象：{path}")
+        start = change.get("start_line")
+        end = change.get("end_line")
+        content = change.get("content")
+        if not isinstance(start, int) or start < 1:
+            raise ValueError(f"changes[{i}].start_line 必须是正整数：{path}")
+        if not isinstance(end, int) or end < start:
+            raise ValueError(f"changes[{i}].end_line 必须 >= start_line：{path}")
+        if not isinstance(content, str):
+            raise ValueError(f"changes[{i}].content 必须是字符串：{path}")
 
 
 def validate_plan(
@@ -959,21 +1142,35 @@ def validate_plan(
     project_root: Path | None = None,
     allowed_validation_context_paths: set[str] | None = None,
     enforce_command_safety: bool = True,
+    strict_files: bool = True,
 ) -> None:
     normalize_validation_commands(plan)
     if plan.validation.mode != "component":
         raise ValueError("组件实现计划的 validation.mode 必须是 component")
     paths: list[Path] = []
     for operation in plan.files:
-        if operation.get("action") not in {"create", "update"}:
-            raise ValueError("文件操作只允许新建或修改")
+        action = operation.get("action")
+        if not strict_files and (action is None or action not in {"create", "update", "delete"}):
+            action = "update"
+        if action not in {"create", "update", "delete"}:
+            raise ValueError("文件操作只允许新建、修改或删除")
         path = str(operation.get("path", ""))
+        if not path:
+            if strict_files:
+                raise ValueError("文件操作缺少 path 字段")
+            continue
         normalized_path = Path(path)
-        if not path or normalized_path.is_absolute() or ".." in normalized_path.parts:
-            raise ValueError(f"无效的相对文件路径：{path}")
-        content = operation.get("content")
-        if not isinstance(content, str):
-            raise ValueError(f"文件操作必须包含完整内容：{path}")
+        if normalized_path.is_absolute() or ".." in normalized_path.parts:
+            if strict_files:
+                raise ValueError(f"无效的相对文件路径：{path}")
+            continue
+        if strict_files and action != "delete":
+            if action == "update" and "changes" in operation:
+                _validate_changes(operation["changes"], path)
+            else:
+                content = operation.get("content")
+                if not isinstance(content, str):
+                    raise ValueError(f"文件操作必须包含完整内容：{path}")
         paths.append(normalized_path)
     validate_project_structure(paths)
     declared_boundaries = set([*plan.owned_paths, *plan.validation.owned_paths])
@@ -1055,39 +1252,123 @@ def historical_boundary_owners(
     return owners
 
 
-def validate_plan_contract_boundaries(
+def task_boundary_candidate_id(
+    *,
+    kind: str,
+    path: str,
+    problem: str,
+    owner_scope_id: str | None = None,
+    boundary: str | None = None,
+) -> str:
+    payload = json.dumps(
+        {
+            "kind": kind,
+            "path": path,
+            "problem": problem,
+            "owner_scope_id": owner_scope_id,
+            "boundary": boundary,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def make_boundary_candidate(
+    *,
+    kind: str,
+    path: str,
+    problem: str,
+    owner_scope_id: str | None = None,
+    boundary: str | None = None,
+) -> BoundaryProblemCandidate:
+    return BoundaryProblemCandidate(
+        candidate_id=task_boundary_candidate_id(
+            kind=kind,
+            path=path,
+            problem=problem,
+            owner_scope_id=owner_scope_id,
+            boundary=boundary,
+        ),
+        kind=kind,
+        path=path,
+        problem=problem,
+        owner_scope_id=owner_scope_id,
+        boundary=boundary,
+    )
+
+
+def _ancestor_scope_ids(db: Session, scope: DesignScope) -> set[str]:
+    ancestors: set[str] = set()
+    current = scope
+    while current.parent_scope_id:
+        parent = db.get(DesignScope, current.parent_scope_id)
+        if not parent:
+            break
+        ancestors.add(parent.id)
+        current = parent
+    return ancestors
+
+
+def collect_plan_boundary_issues(
     db: Session,
     project: Project,
     scope: DesignScope,
     plan: ImplementationPlan,
-) -> None:
+) -> BoundaryIssueSet:
     contract_changes = set(plan.contract_changes)
     owned_paths = plan.owned_paths or infer_owned_paths(plan)
     owners = historical_file_owners(db, project.id)
     boundary_owners = historical_boundary_owners(db, project.id)
-    problems: list[str] = []
+    ancestors = _ancestor_scope_ids(db, scope)
+    hard_problems: list[str] = []
+    review_candidates: list[BoundaryProblemCandidate] = []
     for item in plan.files:
         path = str(item.get("path") or "")
         if is_contract_path(path):
             if path not in contract_changes:
-                problems.append(f"共享契约文件未声明 contract_changes：{path}")
+                hard_problems.append(f"共享契约文件未声明 contract_changes：{path}")
             continue
         if not any(path_is_within_boundary(path, boundary) for boundary in owned_paths):
-            problems.append(f"文件超出当前任务 owned_paths：{path}")
+            problem = f"文件超出当前任务 owned_paths：{path}"
+            review_candidates.append(
+                make_boundary_candidate(
+                    kind="outside_owned_paths",
+                    path=path,
+                    problem=problem,
+                )
+            )
         owner = owners.get(path)
-        if owner and owner != scope.id:
-            problems.append(f"文件 {path} 已由其他设计层级拥有，必须提升为项目级或契约任务")
+        if owner and owner != scope.id and owner not in ancestors:
+            problem = f"文件 {path} 已由其他设计层级拥有，必须提升为项目级或契约任务"
+            review_candidates.append(
+                make_boundary_candidate(
+                    kind="historical_file_owner",
+                    path=path,
+                    problem=problem,
+                    owner_scope_id=owner,
+                )
+            )
         conflicting_boundary = next(
             (
                 (boundary, owner_scope_id)
                 for boundary, owner_scope_id in boundary_owners
-                if owner_scope_id != scope.id and path_is_within_boundary(path, boundary)
+                if owner_scope_id != scope.id
+                and owner_scope_id not in ancestors
+                and path_is_within_boundary(path, boundary)
             ),
             None,
         )
         if conflicting_boundary:
-            problems.append(
-                f"文件 {path} 进入其他层级拥有的边界 {conflicting_boundary[0]}，禁止跨模块写入"
+            problem = f"文件 {path} 进入其他层级拥有的边界 {conflicting_boundary[0]}，禁止跨模块写入"
+            review_candidates.append(
+                make_boundary_candidate(
+                    kind="historical_boundary_owner",
+                    path=path,
+                    problem=problem,
+                    owner_scope_id=conflicting_boundary[1],
+                    boundary=conflicting_boundary[0],
+                )
             )
     undeclared = [
         path
@@ -1095,7 +1376,43 @@ def validate_plan_contract_boundaries(
         if path not in {str(item.get("path") or "") for item in plan.files}
     ]
     if undeclared:
-        problems.append("contract_changes 包含未实际修改的文件：" + "、".join(undeclared))
+        hard_problems.append("contract_changes 包含未实际修改的文件：" + "、".join(undeclared))
+    return BoundaryIssueSet(hard_problems, review_candidates)
+
+
+def boundary_candidate_payload(candidate: BoundaryProblemCandidate) -> dict[str, str | None]:
+    return {
+        "candidate_id": candidate.candidate_id,
+        "kind": candidate.kind,
+        "path": candidate.path,
+        "problem": candidate.problem,
+        "owner_scope_id": candidate.owner_scope_id,
+        "boundary": candidate.boundary,
+    }
+
+
+def accepted_boundary_decision_ids(
+    plan: ImplementationPlan,
+    candidates: list[BoundaryProblemCandidate],
+) -> set[str]:
+    decisions = {decision.candidate_id: decision for decision in plan.boundary_decisions}
+    accepted: set[str] = set()
+    for candidate in candidates:
+        decision = decisions.get(candidate.candidate_id)
+        if (
+            decision
+            and decision.allow
+            and decision.path == candidate.path
+            and decision.problem == candidate.problem
+            and decision.owner_scope_id == candidate.owner_scope_id
+            and decision.boundary == candidate.boundary
+            and decision.classification not in {"other_module", "unsafe"}
+        ):
+            accepted.add(candidate.candidate_id)
+    return accepted
+
+
+def raise_task_boundary_violation(problems: list[str]) -> None:
     if problems:
         raise TaskBoundaryViolation(
             {
@@ -1114,6 +1431,333 @@ def validate_plan_contract_boundaries(
                 ),
             }
         )
+
+
+async def assess_task_boundary_candidates(
+    project: Project,
+    scope: DesignScope,
+    plan: ImplementationPlan,
+    candidates: list[BoundaryProblemCandidate],
+    client: OpenAICompatibleClient,
+    repository_context: str,
+) -> list[TaskBoundaryDecision]:
+    if not candidates:
+        return []
+    result = await client.complete_json(
+        system=PRODUCT_DESIGNER.format(language=ui_language_name()),
+        prompt=TASK_BOUNDARY_REVIEW_PROMPT.format(
+            project=json.dumps(
+                {
+                    "name": project.name,
+                    "goal": project.goal,
+                    "description": project.description,
+                    "path": project.path,
+                },
+                ensure_ascii=False,
+            ),
+            scope=json.dumps(graph_snapshot(scope), ensure_ascii=False),
+            plan=json.dumps(
+                plan.model_copy(update={"boundary_decisions": []}).model_dump(),
+                ensure_ascii=False,
+            )[:30_000],
+            candidates=json.dumps(
+                [boundary_candidate_payload(candidate) for candidate in candidates],
+                ensure_ascii=False,
+            ),
+            repository=repository_context,
+            language=ui_language_name(),
+        ),
+        schema=TaskBoundaryAssessment,
+    )
+    returned = {decision.candidate_id: decision for decision in result.decisions}
+    decisions: list[TaskBoundaryDecision] = []
+    for candidate in candidates:
+        decision = returned.get(candidate.candidate_id)
+        if not decision or decision.path != candidate.path:
+            decisions.append(
+                TaskBoundaryDecision(
+                    candidate_id=candidate.candidate_id,
+                    path=candidate.path,
+                    problem=candidate.problem,
+                    allow=False,
+                    classification="unsafe",
+                    reason="模型未返回与候选完全匹配的边界裁决",
+                    owner_scope_id=candidate.owner_scope_id,
+                    boundary=candidate.boundary,
+                )
+            )
+            continue
+        allow = decision.allow and decision.classification not in {"other_module", "unsafe"}
+        reason = decision.reason.strip() or "模型未提供边界裁决原因"
+        if decision.allow and not allow:
+            reason = f"{reason}；分类为 {decision.classification}，不能放行写入"
+        decisions.append(
+            TaskBoundaryDecision(
+                candidate_id=candidate.candidate_id,
+                path=candidate.path,
+                problem=candidate.problem,
+                allow=allow,
+                classification=decision.classification,
+                reason=reason,
+                owner_scope_id=candidate.owner_scope_id,
+                boundary=candidate.boundary,
+            )
+        )
+    return decisions
+
+
+def validate_plan_contract_boundaries(
+    db: Session,
+    project: Project,
+    scope: DesignScope,
+    plan: ImplementationPlan,
+) -> None:
+    issues = collect_plan_boundary_issues(db, project, scope, plan)
+    accepted = accepted_boundary_decision_ids(plan, issues.review_candidates)
+    problems = [
+        *issues.hard_problems,
+        *[
+            candidate.problem
+            for candidate in issues.review_candidates
+            if candidate.candidate_id not in accepted
+        ],
+    ]
+    raise_task_boundary_violation(problems)
+
+
+async def assess_dependency_boundary(
+    plan: ImplementationPlan | dict[str, Any],
+    project_root: Path,
+    dependency_baseline: dict[str, Any] | None,
+    client: OpenAICompatibleClient,
+) -> DependencyBoundaryAssessment:
+    """Use LLM to judge whether the plan's file changes cross dependency boundaries."""
+    repository = scan_repository(project_root, max_files=200)
+    plan_files = json.dumps(
+        [
+            {
+                "path": str(item.get("path", "")),
+                "action": item.get("action", "unknown"),
+            }
+            for item in (plan.files if hasattr(plan, "files") else plan.get("files", []))
+        ],
+        ensure_ascii=False,
+    )
+    baseline = json.dumps(dependency_baseline or {}, ensure_ascii=False)
+    result = await client.complete_json(
+        system=PRODUCT_DESIGNER.format(language=ui_language_name()),
+        prompt=DEPENDENCY_BOUNDARY_PROMPT.format(
+            plan_files=plan_files,
+            repository=json.dumps(repository, ensure_ascii=False),
+            baseline=baseline,
+            language=ui_language_name(),
+        ),
+        schema=DependencyBoundaryAssessment,
+    )
+    return result
+
+
+def _extract_dependency_baseline(repository: dict[str, Any]) -> dict[str, Any]:
+    """Extract dependency baseline info from a repository scan result."""
+    file_tree = repository.get("file_tree", [])
+    files: dict[str, str] = repository.get("files", {})
+    manifests: list[str] = []
+    lockfiles: list[str] = []
+    for entry in file_tree:
+        path = str(entry.get("path") or entry if isinstance(entry, str) else "")
+        name = Path(path).name
+        if name in DEPENDENCY_MANIFEST_NAMES:
+            manifests.append(path)
+        if name.endswith(".lock") or name in {"go.sum", "yarn.lock", "package-lock.json", "pnpm-lock.yaml", "uv.lock", "poetry.lock", "Gemfile.lock", "composer.lock", "mix.lock", "pubspec.lock"}:
+            lockfiles.append(path)
+    return {
+        "manifests": manifests,
+        "lockfiles": lockfiles,
+        "manifest_contents": {
+            path: files.get(path, "")[:3000]
+            for path in manifests
+            if path in files
+        },
+    }
+
+
+def _is_additive_dependency_change(
+    boundary_files: list[str],
+    plan: "ImplementationPlan",
+    project_root: Path,
+) -> bool:
+    """判断依赖边界变更是否仅为纯增量（只新增依赖，不修改已有依赖）。
+
+    对每个 boundary_file，对比当前工作区内容与计划中的新内容：
+    - 仅新增依赖条目 → True
+    - 修改已有版本号、删除条目或变更非依赖配置 → False
+    """
+    if not boundary_files:
+        return True
+
+    plan_files: dict[str, dict] = {
+        str(f.get("path", "")): f
+        for f in (plan.files if hasattr(plan, "files") else plan.get("files", []))
+    }
+
+    for bf in boundary_files:
+        plan_entry = plan_files.get(bf)
+        if not plan_entry:
+            continue
+        action = plan_entry.get("action", "")
+        new_content = plan_entry.get("content", "")
+        current_path = project_root / bf
+
+        if action == "create":
+            # 全新创建清单文件 → 纯增量
+            continue
+        if action == "delete":
+            # 删除清单文件 → 非纯增量
+            return False
+        if action == "update" and current_path.is_file():
+            old_content = current_path.read_text(errors="replace")
+            if _has_non_additive_changes(old_content, new_content, bf):
+                return False
+
+    return True
+
+
+def _has_non_additive_changes(old: str, new: str, file_name: str) -> bool:
+    """检查两个版本之间是否有非增量变更（修改或删除已有条目）。"""
+    if file_name == "package.json":
+        return _json_non_additive(old, new, "dependencies", "devDependencies")
+    if file_name in ("pyproject.toml", "Cargo.toml"):
+        return _toml_non_additive(old, new)
+    if file_name == "go.mod":
+        return _gomod_non_additive(old, new)
+    # 通用策略：如果旧内容完全包含在新内容中（作为子串），视为增量
+    return old.strip() not in new.strip()
+
+
+def _json_non_additive(old: str, new: str, *dep_keys: str) -> bool:
+    """检查 JSON 清单文件是否有非增量变更。"""
+    try:
+        old_obj = json.loads(old)
+        new_obj = json.loads(new)
+    except (json.JSONDecodeError, ValueError):
+        return False
+    for key in dep_keys:
+        old_deps = old_obj.get(key, {})
+        new_deps = new_obj.get(key, {})
+        if not isinstance(old_deps, dict) or not isinstance(new_deps, dict):
+            continue
+        # 检查是否有已有依赖被修改或删除
+        for dep_name, old_version in old_deps.items():
+            new_version = new_deps.get(dep_name)
+            if new_version is None:
+                return True  # 删除
+            if str(new_version) != str(old_version):
+                return True  # 修改版本
+    return False
+
+
+def _toml_non_additive(old: str, new: str) -> bool:
+    """检查 TOML 清单文件是否有非增量变更。"""
+    # 简化的 TOML 依赖检查：提取 dependencies 段做行级对比
+    old_deps = _extract_toml_deps(old)
+    new_deps = _extract_toml_deps(new)
+    if old_deps is None or new_deps is None:
+        return False
+    for dep_name, old_ver in old_deps.items():
+        new_ver = new_deps.get(dep_name)
+        if new_ver is None:
+            return True
+        if new_ver != old_ver:
+            return True
+    return False
+
+
+def _extract_toml_deps(content: str) -> dict[str, str] | None:
+    """从 TOML 内容中提取 dependencies 段。"""
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib
+        except ImportError:
+            return None
+    try:
+        parsed = tomllib.loads(content)
+    except Exception:
+        return None
+    deps: dict[str, str] = {}
+    for section in ("dependencies", "project.dependencies", "tool.poetry.dependencies"):
+        parts = section.split(".")
+        obj = parsed
+        for part in parts:
+            if isinstance(obj, dict):
+                obj = obj.get(part)
+            else:
+                obj = None
+                break
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                deps[k] = str(v)
+    return deps
+
+
+def _gomod_non_additive(old: str, new: str) -> bool:
+    """检查 go.mod 文件是否有非增量变更。"""
+    old_requires = _parse_gomod_require(old)
+    new_requires = _parse_gomod_require(new)
+    for dep, old_ver in old_requires.items():
+        new_ver = new_requires.get(dep)
+        if new_ver is None:
+            return True
+        if new_ver != old_ver:
+            return True
+    return False
+
+
+def _parse_gomod_require(content: str) -> dict[str, str]:
+    """从 go.mod 中解析 require 块。"""
+    result: dict[str, str] = {}
+    in_require_block = False
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("require ("):
+            in_require_block = True
+            continue
+        if in_require_block:
+            if stripped == ")":
+                in_require_block = False
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2:
+                result[parts[0]] = parts[1]
+        elif stripped.startswith("require ") and not stripped.startswith("require ("):
+            parts = stripped.split()
+            if len(parts) >= 3:
+                result[parts[1]] = parts[2]
+    return result
+
+
+async def review_and_validate_plan_contract_boundaries(
+    db: Session,
+    project: Project,
+    scope: DesignScope,
+    plan: ImplementationPlan,
+    client: OpenAICompatibleClient,
+    repository_context: str,
+) -> None:
+    plan.boundary_decisions = []
+    issues = collect_plan_boundary_issues(db, project, scope, plan)
+    if issues.hard_problems:
+        raise_task_boundary_violation(issues.hard_problems)
+    plan.boundary_decisions = await assess_task_boundary_candidates(
+        project,
+        scope,
+        plan,
+        issues.review_candidates,
+        client,
+        repository_context,
+    )
+    validate_plan_contract_boundaries(db, project, scope, plan)
 
 
 def validate_project_structure(paths: list[Path]) -> None:
@@ -1172,6 +1816,81 @@ def parse_command(command: str) -> list[CommandStep]:
     return steps
 
 
+async def extract_dependency_baseline(
+    db: Session,
+    project: Project,
+    root: Path,
+    client: OpenAICompatibleClient,
+) -> dict[str, Any]:
+    """使用 LLM 从仓库上下文提取依赖基线信息。"""
+    repo = scan_repository(root, max_files=500)
+    # 补充 scan_repository 可能遗漏的锁文件和清单文件内容
+    extra_manifest_names = {
+        "uv.lock",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "poetry.lock",
+        "Cargo.lock",
+        "Gemfile.lock",
+        "composer.lock",
+        "mix.lock",
+        "pubspec.lock",
+        "go.sum",
+        "Pipfile",
+        "Pipfile.lock",
+        "requirements.txt",
+        "gradle.lockfile",
+        "Podfile",
+        "Podfile.lock",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.gradle",
+        "build.gradle.kts",
+        ".gitmodules",
+        "Chart.yaml",
+        "compose.yaml",
+        "compose.yml",
+        "Dockerfile",
+        "Package.resolved",
+        "Package.swift",
+        "Directory.Packages.props",
+    }
+    max_bytes = 100_000
+    for current, dirs, names in os.walk(root):
+        dirs[:] = sorted(name for name in dirs if name not in IGNORED_DEPENDENCY_DIRS and name not in {
+            ".git", ".DS_Store", ".venv", "node_modules", "dist", "build",
+            "coverage", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        })
+        for name in sorted(names):
+            if name in extra_manifest_names:
+                path = Path(current) / name
+                relative = path.relative_to(root).as_posix()
+                if relative not in repo["manifests"]:
+                    try:
+                        size = path.stat().st_size
+                        if size <= max_bytes:
+                            repo["manifests"][relative] = path.read_text(errors="replace")[:max_bytes]
+                    except OSError:
+                        pass
+    language = ui_language_name()
+    prompt = DEPENDENCY_BASELINE_EXTRACTION_PROMPT.format(
+        repository=json.dumps(repo, ensure_ascii=False),
+        language=language,
+    )
+    response_text = await client.complete_text(
+        system=PRODUCT_DESIGNER.format(language=language),
+        prompt=prompt,
+        max_tokens=4096,
+    )
+    try:
+        from app.services.llm import extract_json as _extract_json
+        baseline = _extract_json(response_text)
+    except Exception:
+        baseline = json.loads(response_text)
+    return baseline
+
+
 GO_PLACEHOLDER_MODULES = (
     "github.com/your-org/",
     "github.com/your-username/",
@@ -1193,6 +1912,8 @@ IGNORED_DEPENDENCY_DIRS = {
     "dist",
     "build",
 }
+# DEPRECATED: 此硬编码清单将在 Task 3 中被 LLM 驱动的基线提取取代。
+# 当前仍由 validate_dependency_references 使用，请勿删除。
 DEPENDENCY_MANIFEST_NAMES = {
     ".gitmodules",
     "build.gradle",
@@ -1292,6 +2013,97 @@ DEPENDENCY_RESOLVER_EXECUTABLES = {
     "yarn",
 }
 
+# Package manager to lockfile mapping for baseline detection.
+PM_LOCKFILE_MAP: dict[str, list[str]] = {
+    "npm": ["package-lock.json"],
+    "pnpm": ["pnpm-lock.yaml"],
+    "yarn": ["yarn.lock"],
+    "uv": ["uv.lock"],
+    "pip": ["requirements.txt"],
+    "poetry": ["poetry.lock"],
+    "pdm": ["pdm.lock"],
+    "cargo": ["Cargo.lock"],
+    "go": ["go.sum"],
+    "composer": ["composer.lock"],
+    "bundle": ["Gemfile.lock"],
+    "mix": ["mix.lock"],
+    "gradle": ["gradle.lockfile"],
+    "mvn": [],
+    "dart": ["pubspec.lock"],
+    "flutter": ["pubspec.lock"],
+    "dotnet": [],
+    "swift": ["Package.resolved"],
+    "pod": ["Podfile.lock"],
+}
+
+# Manifest file to package manager mapping.
+MANIFEST_PM_MAP: dict[str, str] = {
+    "package.json": "npm",
+    "pyproject.toml": "uv",
+    "Cargo.toml": "cargo",
+    "go.mod": "go",
+    "composer.json": "composer",
+    "Gemfile": "bundle",
+    "mix.exs": "mix",
+    "build.gradle": "gradle",
+    "build.gradle.kts": "gradle",
+    "pom.xml": "mvn",
+    "pubspec.yaml": "dart",
+    "Package.swift": "swift",
+    "Podfile": "pod",
+    "Pipfile": "pip",
+}
+
+
+def build_dependency_baseline(project_root: Path) -> dict[str, Any]:
+    """从项目根目录检测包管理器和锁文件，构建依赖基线。"""
+    baseline: dict[str, Any] = {
+        "package_manager": "",
+        "has_lockfile": False,
+        "lockfiles": [],
+        "manifests": [],
+    }
+    if not project_root.is_dir():
+        return baseline
+
+    root_files = {f.name: f for f in project_root.iterdir() if f.is_file()}
+
+    # Detect package manager from manifests
+    for manifest_name, pm in MANIFEST_PM_MAP.items():
+        if manifest_name in root_files:
+            baseline["manifests"].append(manifest_name)
+            if not baseline["package_manager"]:
+                baseline["package_manager"] = pm
+
+    # Check for lockfiles
+    for pm, lockfiles in PM_LOCKFILE_MAP.items():
+        for lf in lockfiles:
+            if lf in root_files:
+                baseline["lockfiles"].append(lf)
+                baseline["has_lockfile"] = True
+                if not baseline["package_manager"]:
+                    baseline["package_manager"] = pm
+                break
+
+    # Detect pnpm specifically via pnpm-lock.yaml
+    if "pnpm-lock.yaml" in root_files:
+        baseline["package_manager"] = "pnpm"
+    elif "yarn.lock" in root_files and baseline["package_manager"] == "npm":
+        baseline["package_manager"] = "yarn"
+
+    # Detect language version from common version files
+    for version_file in [".python-version", ".nvmrc", ".node-version", ".ruby-version"]:
+        if version_file in root_files:
+            try:
+                version = root_files[version_file].read_text().strip()
+                baseline.setdefault("language_versions", {})[
+                    version_file.lstrip(".")
+                ] = version
+            except Exception:
+                pass
+
+    return baseline
+
 
 def validate_go_module_imports(root: Path) -> None:
     go_mod = root / "go.mod"
@@ -1346,6 +2158,8 @@ def validate_go_module_imports(root: Path) -> None:
         )
 
 
+# DEPRECATED: 此函数将在 Task 3 中被 extract_dependency_baseline 取代。
+# 当前仍由 validate_dependency_references 使用，请勿删除。
 def dependency_manifest_files(root: Path) -> list[Path]:
     manifests: list[Path] = []
     for path in root.rglob("*"):
@@ -1441,7 +2255,7 @@ def _paths_are_project_relative(argv: list[str]) -> bool:
     )
 
 
-def classify_command(command: str) -> tuple[str, str]:
+def classify_command(command: str, *, dependency_baseline: dict[str, Any] | None = None) -> tuple[str, str]:
     try:
         steps = parse_command(command)
     except ValueError as exc:
@@ -1449,6 +2263,8 @@ def classify_command(command: str) -> tuple[str, str]:
     executable_steps = [step.argv for step in steps if step.argv[0] != "cd"]
     if not executable_steps:
         return "safe", "仅切换项目内工作目录"
+    baseline_pm = (dependency_baseline or {}).get("package_manager", "")
+    baseline_has_lockfile = (dependency_baseline or {}).get("has_lockfile", False)
     for argv in executable_steps:
         executable = argv[0]
         normalized = " ".join(argv).lower()
@@ -1495,9 +2311,13 @@ def classify_command(command: str) -> tuple[str, str]:
                 part in {"--frozen-lockfile", "--offline"} for part in argv
             ):
                 continue
+            if dependency_baseline and baseline_pm == executable and baseline_has_lockfile:
+                continue
             return "approval_required", "命令会新增、升级或联网解析依赖"
         if executable == "uv":
             if argv[1:2] in (["run"], ["sync"]) and "add" not in argv:
+                continue
+            if dependency_baseline and baseline_pm == "uv":
                 continue
             return "approval_required", "命令会修改或安装 Python 依赖"
         if executable == "flutter":
@@ -1519,21 +2339,42 @@ def classify_command(command: str) -> tuple[str, str]:
         if executable in {"npx"}:
             return "approval_required", "命令可能联网下载并执行软件包"
         if executable not in KNOWN_SAFE_COMMANDS:
+            if dependency_baseline and executable in DEPENDENCY_RESOLVER_EXECUTABLES and baseline_pm == executable:
+                return "safe", "命令使用项目依赖基线中声明的包管理器，验证命令安全"
             return "approval_required", "未知命令需要用户确认其影响范围"
     return "safe", "命令仅在隔离项目工作区内执行验证或恢复锁定依赖"
+
+
+async def recommend_validation_strategy(
+    dependency_baseline: dict[str, Any],
+    task_scope: dict[str, Any],
+    client: OpenAICompatibleClient,
+) -> ValidationStrategyRecommendation:
+    """使用 LLM 根据依赖基线推荐验证命令策略。"""
+    result = await client.complete_json(
+        system=PRODUCT_DESIGNER.format(language=ui_language_name()),
+        prompt=VALIDATION_STRATEGY_PROMPT.format(
+            baseline=json.dumps(dependency_baseline, ensure_ascii=False),
+            scope=json.dumps(task_scope, ensure_ascii=False),
+        ),
+        schema=ValidationStrategyRecommendation,
+    )
+    return result
 
 
 async def assess_command_risks(
     db: Session,
     project: Project,
     commands: list[str],
+    *,
+    dependency_baseline: dict[str, Any] | None = None,
 ) -> list[CommandRiskDecision]:
     if not commands:
         return []
     hard_decisions: dict[str, CommandRiskDecision] = {}
     assessable: list[str] = []
     for command in commands:
-        risk, reason = classify_command(command)
+        risk, reason = classify_command(command, dependency_baseline=dependency_baseline)
         if risk == "forbidden":
             hard_decisions[command] = CommandRiskDecision(
                 command=command,
@@ -1562,7 +2403,7 @@ async def assess_command_risks(
             model_decisions = {item.command: item for item in assessment.decisions}
         except Exception:
             for command in assessable:
-                risk, reason = classify_command(command)
+                risk, reason = classify_command(command, dependency_baseline=dependency_baseline)
                 model_decisions[command] = CommandRiskDecision(
                     command=command,
                     risk=risk if risk != "forbidden" else "approval_required",
@@ -1910,6 +2751,7 @@ async def generate_valid_repair_plan(
                 db,
                 project,
                 [item.command for item in repair.commands],
+                dependency_baseline=build_dependency_baseline(repository_root),
             )
             forbidden = [item for item in decisions if item.risk == "forbidden"]
             if forbidden:
@@ -2067,6 +2909,38 @@ def fallback_boundary_solution_options(
     failure: dict[str, Any],
 ) -> ImplementationSolutionOptions:
     detail = str(failure.get("output") or failure.get("message") or "当前计划需要跨越组件边界")
+    if failure.get("boundary_kind") == "dependency":
+        return ImplementationSolutionOptions(
+            summary=(
+                "当前计划需要安装依赖或改动项目全局环境，应交由全局环境准备任务"
+                "统一、串行处理，避免各组件各自改动全局环境。"
+            ),
+            options=[
+                {
+                    "id": "provision_environment",
+                    "title": "交由全局环境准备任务处理",
+                    "description": (
+                        "创建独立的全局环境准备任务，统一、串行地安装依赖并维护项目全局环境。"
+                    ),
+                    "rationale": detail,
+                    "tradeoffs": ["依赖安装在项目级串行执行，当前组件会等待其完成后继续"],
+                    "action": "provision_environment",
+                    "instruction": (
+                        "统一安装并锁定当前设计所需依赖，维护项目全局环境，"
+                        "完成后原组件任务继续在干净环境中实现。"
+                    ),
+                },
+                {
+                    "id": "retry_scoped",
+                    "title": "在当前组件边界内重试",
+                    "description": "放弃依赖/全局环境改动，基于当前 HEAD 重新生成受限计划。",
+                    "rationale": detail,
+                    "tradeoffs": ["若组件确实需要新依赖，可能无法完成实现"],
+                    "action": "retry_scoped",
+                    "instruction": "仅使用项目已有依赖，不安装新依赖、不修改依赖清单或锁文件。",
+                },
+            ],
+        )
     return ImplementationSolutionOptions(
         summary="当前修复超出了组件任务边界，请选择升级方式或重新生成受限计划。",
         options=[
@@ -2349,7 +3223,10 @@ async def prepare_plan_command_approvals(
         ).all()
     )
     commands = [item.command for item in plan.validation.commands]
-    decisions = await assess_command_risks(db, project, commands)
+    decisions = await assess_command_risks(
+        db, project, commands,
+        dependency_baseline=build_dependency_baseline(Path(project.path)),
+    )
     for decision in decisions:
         command = decision.command
         if decision.risk == "forbidden":
@@ -2499,18 +3376,21 @@ def ensure_workspace_ready(
     job: Job,
 ) -> None:
     remove_transient_system_files(root)
+    ensure_default_gitignore(root)
     status = git_status(root)
     if status["is_repository"] and status["dirty"]:
-        changes = str(status.get("changes") or "")
-        job.result = {
-            "run_id": run.id,
-            "scope_id": scope.id,
-            "failed_command": "git status --porcelain",
-            "exit_code": 1,
-            "command_output": changes,
-            "preflight": "dirty_worktree",
-        }
-        raise ValueError("实现前必须保持项目 Git 工作区干净")
+        configure_git_identity(root)
+        run_git(root, "add", "--all")
+        run_git(root, "commit", "-m", "chore: auto-commit pending changes before implementation")
+        status = git_status(root)
+        if status["dirty"]:
+            changes = str(status.get("changes") or "")
+            job.result = {
+                "run_id": run.id,
+                "scope_id": scope.id,
+                "preflight": "dirty_worktree_auto_committed",
+                "remaining_changes": changes,
+            }
 
 
 def is_last_batch_run(db: Session, run: ImplementationRun) -> bool:
@@ -2540,16 +3420,18 @@ async def _execute(
     db.commit()
     transaction = GitWorktreeTransaction(root, project.slug, f"implement-{run.id}")
     try:
+        transaction.provider_config = active_provider(db)
+    except Exception:
+        pass
+    try:
         worktree = transaction.prepare()
         project.git_branch = transaction.branch
         executed_safe_commands: set[str] = set()
         while True:
             plan = ImplementationPlan.model_validate(run.plan)
             validate_plan_contract_boundaries(db, project, scope, plan)
-            for operation in plan.files:
-                target = ensure_within(worktree, worktree / operation["path"])
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(operation["content"])
+            editor = FileEditor(root, worktree)
+            editor.apply(plan.files)
             rebuild_interface_document(
                 db,
                 project,
@@ -2579,6 +3461,7 @@ async def _execute(
                         "项目级模块、共享类型、接口或本地引用契约不一致；"
                         "必须先完成契约修复，不能通过新增依赖绕过"
                     ),
+                    "contract_problems": contract_problems,
                 }
             try:
                 if not repair_command_failure:
@@ -2624,6 +3507,44 @@ async def _execute(
                 and failure_signature(run.last_failure) == failure_signature(failure)
             )
             run.last_failure = failure
+
+            # ── ContractViolation 自愈 ──
+            if (
+                failure
+                and failure.get("exception_type") == "ContractViolation"
+                and run.repair_attempts < run.max_repairs
+            ):
+                contract_issues = failure.get("contract_problems") or []
+                if contract_issues:
+                    try:
+                        client = OpenAICompatibleClient(active_provider(db))
+                        repair_files = await repair_contract_violations(
+                            db, project, worktree, contract_issues, client
+                        )
+                        if repair_files:
+                            # 写入当前 worktree 并追加到 plan.files 以便新 worktree 也能写入
+                            editor = FileEditor(Path(project.path), worktree)
+                            editor.apply(repair_files)
+                            for rf in repair_files:
+                                if not any(
+                                    str(f.get("path") or "") == rf["path"]
+                                    for f in plan.files
+                                ):
+                                    plan.files.append(rf)
+                            remaining = revalidate_contracts(
+                                worktree,
+                                changed_paths,
+                                "project_maintenance",
+                            )
+                            if not remaining:
+                                failure = {}
+                                run.repair_attempts += 1
+                                continue
+                            failure["output"] = "\n".join(remaining)
+                            failure["contract_problems"] = remaining
+                    except Exception:
+                        pass
+
             job.result = failure | {"run_id": run.id, "scope_id": scope.id}
             if run.repair_attempts >= run.max_repairs:
                 await require_user_solution(
@@ -2657,6 +3578,55 @@ async def _execute(
                         ),
                     ),
                 )
+                # LLM 驱动的循环检测：捕获 fingerprint 无法检测的语义等价循环
+                cycle_detection: dict[str, Any] = {
+                    "is_futile_cycle": False,
+                    "cycle_type": "none",
+                    "cycle_description": "",
+                    "suggested_exit_action": "continue_repair",
+                    "confidence": "low",
+                }
+                if len(history) >= 2:
+                    try:
+                        dep_baseline = build_dependency_baseline(worktree)
+                        repair_history_for_cycle = []
+                        for item in history[-5:]:
+                            round_plan = item.get("plan") or {}
+                            repair_history_for_cycle.append({
+                                "round": item.get("round"),
+                                "fingerprint": failure_signature(item.get("failure")),
+                                "diagnosis": item.get("diagnosis"),
+                                "files": round_plan.get("files", []),
+                                "failure": item.get("failure", {}),
+                            })
+                        provider = active_provider(db)
+                        cycle_client = OpenAICompatibleClient(provider)
+                        cycle_detection = await detect_repair_cycle(
+                            repair_history=repair_history_for_cycle,
+                            dependency_baseline=dep_baseline,
+                            client=cycle_client,
+                        )
+                    except Exception:
+                        pass
+                evidence["cycle_detection"] = cycle_detection
+                # 如果检测到无效循环且 failure 重复，停止自动修复
+                if cycle_detection["is_futile_cycle"] and repeated_failure:
+                    failure = failure | {
+                        "cycle_detection": cycle_detection,
+                        "message": (
+                            f"{failure.get('message') or '实现验证失败'}；"
+                            f"检测到修复陷入无效循环：{cycle_detection['cycle_description']}"
+                        ),
+                    }
+                    await require_user_solution(
+                        db,
+                        project,
+                        scope,
+                        run,
+                        job,
+                        failure,
+                        worktree,
+                    )
                 diagnostic_kind = (
                     evidence.get("diagnostics", [{}])[0].get("kind") or "compile_error"
                 )
@@ -2748,7 +3718,7 @@ async def _execute(
                 persist_revision=False,
             )
             db.flush()
-            sha, branch = transaction.commit_and_integrate(f"feat: implement {scope.name}")
+            sha, branch = await transaction.commit_and_integrate(f"feat: implement {scope.name}")
         except RuntimeError as exc:
             db.rollback()
             if str(exc).startswith("integration_dirty_worktree"):
@@ -2788,10 +3758,17 @@ async def _execute(
         ).all()
     )
     for resource in resources:
-        providers = set((resource.instructions or {}).get("extras", {}).get("providers", []))
-        if resource.provider != scope.name and scope.name not in providers:
-            continue
+        # Prefer explicit bound_scope_id over provider-name matching
+        matched = resource.bound_scope_id == scope.id
+        if not matched:
+            providers = set((resource.instructions or {}).get("extras", {}).get("providers", []))
+            if resource.provider != scope.name and scope.name not in providers:
+                continue
         resource.implementation_status = "implemented"
+        if is_external_category(resource.category):
+            resource.availability_status = "unknown"
+        else:
+            resource.availability_status = "available"
         implemented_keys.add(resource.stable_key)
     reconcile_capabilities_from_repository(
         db,
@@ -2799,6 +3776,13 @@ async def _execute(
         Path(project.path),
         implemented_keys,
     )
+    # Sync instructions for bound capabilities after reconciliation
+    for resource in resources:
+        if resource.bound_scope_id == scope.id and resource.stable_key in implemented_keys:
+            instructions = dict(resource.instructions or {})
+            if not instructions.get("location"):
+                instructions["location"] = resource.provider
+            resource.instructions = instructions
     consolidate_project_capabilities(db, project.id)
     rebuild_interface_document(db, project)
     refresh_batch_status(db, run)

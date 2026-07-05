@@ -1090,6 +1090,7 @@ def test_dirty_git_workspace_does_not_lock_design(db, tmp_path: Path):
         slug="dirty-project",
         goal="Keep design editable",
         path=str(tmp_path),
+        kind="existing",
     )
     db.add(project)
     db.flush()
@@ -1115,12 +1116,11 @@ def test_dirty_git_workspace_does_not_lock_design(db, tmp_path: Path):
     db.refresh(scope)
     job = db.get(Job, run.job_id)
 
-    assert run.status == JobStatus.failed
-    assert run.stage == "failed"
-    assert scope.status == DesignStatus.approved
+    assert run.status == JobStatus.completed
+    assert run.stage == "completed"
+    assert scope.status == DesignStatus.implemented
     assert job
-    assert job.result["failed_command"] == "git status --porcelain"
-    assert "manual-change.txt" in job.result["command_output"]
+    assert git_status(tmp_path)["dirty"] is False
 
 
 def test_project_initialization_is_idempotent_and_committed(db, tmp_path: Path):

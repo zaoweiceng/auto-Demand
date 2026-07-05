@@ -87,6 +87,7 @@ class Project(TimestampMixin, Base):
     share_repository_context: Mapped[bool] = mapped_column(Boolean, default=False)
     git_branch: Mapped[str | None] = mapped_column(String(300))
     scan_summary: Mapped[Any | None] = mapped_column(JSON)
+    dependency_baseline: Mapped[Any] = mapped_column(JSON, default=dict)
     current_change_set_id: Mapped[str | None] = mapped_column(
         ForeignKey("project_change_sets.id", ondelete="SET NULL", use_alter=True),
     )
@@ -126,6 +127,10 @@ class SharedCapability(TimestampMixin, Base):
     source: Mapped[str] = mapped_column(String(50), default="manual")
     status: Mapped[str] = mapped_column(String(30), default="ready")
     implementation_status: Mapped[str] = mapped_column(String(30), default="planned")
+    availability_status: Mapped[str] = mapped_column(String(30), default="unknown")
+    bound_scope_id: Mapped[str | None] = mapped_column(
+        ForeignKey("design_scopes.id", ondelete="SET NULL"), nullable=True
+    )
     instructions: Mapped[Any] = mapped_column(JSON, default=dict)
 
 
@@ -700,3 +705,31 @@ class ContextSummaryCache(TimestampMixin, Base):
     source_refs: Mapped[Any] = mapped_column(JSON, default=list)
     summary: Mapped[str] = mapped_column(Text)
     token_estimate: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class CapabilityTest(TimestampMixin, Base):
+    __tablename__ = "capability_tests"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    capability_id: Mapped[str] = mapped_column(
+        ForeignKey("shared_capabilities.id", ondelete="CASCADE")
+    )
+    test_type: Mapped[str] = mapped_column(String(30))
+    test_content: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text, default="")
+
+
+class CapabilityTestRun(TimestampMixin, Base):
+    __tablename__ = "capability_test_runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=new_id)
+    test_id: Mapped[str] = mapped_column(
+        ForeignKey("capability_tests.id", ondelete="CASCADE")
+    )
+    capability_id: Mapped[str] = mapped_column(
+        ForeignKey("shared_capabilities.id", ondelete="CASCADE")
+    )
+    status: Mapped[str] = mapped_column(String(30))
+    output: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)

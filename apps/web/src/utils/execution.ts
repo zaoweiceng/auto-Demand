@@ -4,7 +4,7 @@ import type {
 } from "../types";
 
 export function isActiveExecutionStatus(status: string): boolean {
-  return !["completed", "cancelled"].includes(status);
+  return ["queued", "running", "interrupted"].includes(status);
 }
 
 export type VisibleImplementationStage = Exclude<ImplementationStage, "failed">;

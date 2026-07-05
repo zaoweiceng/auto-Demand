@@ -14,10 +14,12 @@ class SettingsRead(BaseModel):
     default_projects_root: str
     data_dir: str
     keyring_available: bool
+    command_auto_review_default: bool = False
 
 
 class SettingsUpdate(BaseModel):
     default_projects_root: str
+    command_auto_review_default: bool | None = None
 
 
 class ProviderWrite(BaseModel):
@@ -125,6 +127,8 @@ class SharedCapabilityWrite(BaseModel):
     source: str = "manual"
     status: Literal["ready", "needs_review"] = "ready"
     implementation_status: Literal["planned", "implemented"] = "planned"
+    availability_status: Literal["unknown", "available", "unavailable"] = "unknown"
+    bound_scope_id: str | None = None
     instructions: CapabilityInstructions = Field(default_factory=CapabilityInstructions)
 
     @field_validator("category", mode="before")
@@ -477,6 +481,35 @@ class InterfaceContractRef(BaseModel):
     consumers: list[str] = Field(default_factory=list)
 
 
+class TaskBoundaryDecision(BaseModel):
+    candidate_id: str
+    path: str
+    problem: str
+    allow: bool
+    classification: Literal[
+        "task_area",
+        "project_context",
+        "shared_contract",
+        "cross_scope_required",
+        "other_module",
+        "unsafe",
+    ] = "project_context"
+    reason: str
+    owner_scope_id: str | None = None
+    boundary: str | None = None
+
+
+class TaskBoundaryAssessment(BaseModel):
+    decisions: list[TaskBoundaryDecision]
+
+
+class DependencyBoundaryAssessment(BaseModel):
+    crosses_boundary: bool
+    boundary_files: list[str] = Field(default_factory=list)
+    reason: str
+    recommendation: Literal["upgrade_to_dependency_audit", "safe"] = "safe"
+
+
 class ImplementationPlan(BaseModel):
     title: str = Field(default="", max_length=200)
     summary: str
@@ -489,6 +522,7 @@ class ImplementationPlan(BaseModel):
     provides: list[InterfaceContractRef] = Field(default_factory=list)
     requires: list[InterfaceContractRef] = Field(default_factory=list)
     capability_refs: list[str] = Field(default_factory=list)
+    boundary_decisions: list[TaskBoundaryDecision] = Field(default_factory=list)
 
 
 class RepairCommand(BaseModel):
@@ -525,6 +559,17 @@ class ValidationContextPathAssessment(BaseModel):
     decisions: list[ValidationContextPathDecision]
 
 
+class ValidationStrategyCommand(BaseModel):
+    command: str
+    purpose: str
+
+
+class ValidationStrategyRecommendation(BaseModel):
+    recommended_commands: list[ValidationStrategyCommand] = Field(default_factory=list)
+    avoid_commands: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
 class ImplementationRepairPlan(BaseModel):
     diagnosis: str
     files: list[dict[str, Any]]
@@ -544,6 +589,7 @@ class ImplementationSolutionOption(BaseModel):
         "retry_scoped",
         "upgrade_project",
         "upgrade_contract",
+        "provision_environment",
     ] = "directed_repair"
     instruction: str = ""
 
@@ -608,7 +654,7 @@ class CapabilityChange(BaseModel):
     action: Literal["create", "update", "delete"]
     stable_key: str | None = None
     capability: SharedCapabilityWrite | None = None
-    reason: str
+    reason: str = ""
     affected_consumers: list[str] = Field(default_factory=list)
     before_fingerprint: str | None = None
 
@@ -827,6 +873,9 @@ class ImplementationTaskRead(BaseModel):
     commands: list[dict[str, Any]]
     repairs: list[ImplementationRepairRoundRead]
     approvals: list[ImplementationCommandApprovalRead]
+    readiness: str | None = None
+    block_reason: str | None = None
+    next_action: str | None = None
 
 
 class ImplementationBatchRead(ORMModel):
@@ -860,6 +909,8 @@ class SharedCapabilityRead(ORMModel):
     source: str
     status: str
     implementation_status: str
+    availability_status: str
+    bound_scope_id: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -1028,3 +1079,184 @@ class DirectoryEntry(BaseModel):
     name: str
     path: str
     is_git_repository: bool
+
+
+# ── Capability Test Schemas ──
+
+
+class CapabilityTestCreate(BaseModel):
+    test_type: Literal["http", "grpc", "custom"]
+    test_content: str = Field(min_length=1)
+    description: str = ""
+
+
+class CapabilityTestRead(ORMModel):
+    id: str
+    capability_id: str
+    test_type: str
+    test_content: str
+    description: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class CapabilityTestRunRead(ORMModel):
+    id: str
+    test_id: str
+    capability_id: str
+    status: str
+    output: str | None = None
+    error: str | None = None
+    duration_ms: int | None = None
+    created_at: datetime
+
+
+class CapabilityBindRequest(BaseModel):
+    scope_id: str = Field(min_length=1)
+
+
+# ── Journey / Readiness / User Decisions / Execution Graph ──
+
+
+ProjectReadiness = Literal[
+    "bootstrapping",
+    "context_ready",
+    "design_active",
+    "planning_ready",
+    "execution_active",
+]
+DesignReadiness = Literal[
+    "exploring",
+    "structurally_stable",
+    "implementation_ready",
+]
+ImplementationReadiness = Literal[
+    "not_ready",
+    "draft_ready",
+    "ready",
+]
+ExecutionAutonomy = Literal[
+    "safe_auto",
+    "conservative",
+    "strict",
+]
+JourneyStage = Literal["project", "design", "planning", "execution"]
+JourneyStatus = Literal[
+    "auto_advancing",
+    "waiting_review",
+    "waiting_approval",
+    "blocked",
+    "error",
+    "idle",
+]
+DecisionType = Literal[
+    "design_review",
+    "batch_review",
+    "command_approval",
+    "project_action_approval",
+    "solution_selection",
+    "blocking",
+]
+DecisionSeverity = Literal["info", "warning", "critical"]
+
+
+class ReadinessSummary(BaseModel):
+    project_readiness: ProjectReadiness
+    design_readiness: DesignReadiness
+    implementation_readiness: ImplementationReadiness
+    execution_autonomy: ExecutionAutonomy
+
+
+class JourneyBlockingReason(BaseModel):
+    code: str
+    title: str
+    detail: str = ""
+    auto_actions: list[str] = Field(default_factory=list)
+    requires_user_input: bool = False
+    dismissible: bool = False
+
+
+class JourneyRecommendedAction(BaseModel):
+    title: str
+    description: str = ""
+    action_kind: str
+
+
+class UserDecision(BaseModel):
+    id: str
+    decision_type: DecisionType
+    title: str
+    summary: str = ""
+    severity: DecisionSeverity = "info"
+    source_kind: str
+    source_id: str
+    recommended_action: str = ""
+    available_actions: list[dict[str, Any]] = Field(default_factory=list)
+    requires_user_input: bool = True
+    detail_ref: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectJourney(BaseModel):
+    project_id: str
+    stage: JourneyStage
+    status: JourneyStatus
+    readiness: ReadinessSummary
+    blocking_reasons: list[JourneyBlockingReason] = Field(default_factory=list)
+    recommended_actions: list[JourneyRecommendedAction] = Field(default_factory=list)
+    pending_decisions: list[UserDecision] = Field(default_factory=list)
+    mode_hints: dict[str, Any] = Field(default_factory=dict)
+
+
+ExecutionNodeKind = Literal[
+    "implementation",
+    "project_action",
+    "decision",
+    "system_activity",
+]
+ExecutionNodeStatus = Literal[
+    "queued",
+    "running",
+    "auto_recovering",
+    "needs_review",
+    "needs_approval",
+    "blocked",
+    "completed",
+    "failed_terminal",
+]
+ExecutionEdgeKind = Literal[
+    "depends_on",
+    "upgraded_to",
+    "blocked_by_decision",
+    "spawned_by_system",
+]
+
+
+class ExecutionGraphNode(BaseModel):
+    id: str
+    kind: ExecutionNodeKind
+    title: str
+    summary: str = ""
+    status: ExecutionNodeStatus
+    stage: str = ""
+    severity: DecisionSeverity = "info"
+    scope_id: str | None = None
+    run_id: str | None = None
+    action_id: str | None = None
+    decision_id: str | None = None
+    readiness: str | None = None
+    block_reason: str | None = None
+    progress: int | None = None
+    detail_ref: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExecutionGraphEdge(BaseModel):
+    source: str
+    target: str
+    kind: ExecutionEdgeKind
+
+
+class ExecutionGraph(BaseModel):
+    nodes: list[ExecutionGraphNode] = Field(default_factory=list)
+    edges: list[ExecutionGraphEdge] = Field(default_factory=list)
+    focus_node_id: str | None = None
+    summary: dict[str, int] = Field(default_factory=dict)

@@ -19,6 +19,7 @@ export interface AppSettings {
   default_projects_root: string;
   data_dir: string;
   keyring_available: boolean;
+  command_auto_review_default: boolean;
 }
 
 export interface Provider {
@@ -387,7 +388,8 @@ export interface ImplementationSolutionOption {
     | "directed_repair"
     | "retry_scoped"
     | "upgrade_project"
-    | "upgrade_contract";
+    | "upgrade_contract"
+    | "provision_environment";
   instruction?: string;
 }
 
@@ -779,4 +781,144 @@ export interface RuntimeSession {
   log_text: string;
   created_at: string;
   updated_at: string;
+}
+
+// ── Journey / Readiness / User Decisions / Execution Graph ──
+
+export type UiDetailMode = "novice" | "standard" | "advanced";
+
+export type ProjectReadiness =
+  | "bootstrapping"
+  | "context_ready"
+  | "design_active"
+  | "planning_ready"
+  | "execution_active";
+
+export type DesignReadiness =
+  | "exploring"
+  | "structurally_stable"
+  | "implementation_ready";
+
+export type ImplementationReadiness = "not_ready" | "draft_ready" | "ready";
+
+export type ExecutionAutonomy = "safe_auto" | "conservative" | "strict";
+
+export type JourneyStage = "project" | "design" | "planning" | "execution";
+
+export type JourneyStatus =
+  | "auto_advancing"
+  | "waiting_review"
+  | "waiting_approval"
+  | "blocked"
+  | "error"
+  | "idle";
+
+export type DecisionType =
+  | "design_review"
+  | "batch_review"
+  | "command_approval"
+  | "project_action_approval"
+  | "solution_selection"
+  | "blocking";
+
+export type DecisionSeverity = "info" | "warning" | "critical";
+
+export interface ReadinessSummary {
+  project_readiness: ProjectReadiness;
+  design_readiness: DesignReadiness;
+  implementation_readiness: ImplementationReadiness;
+  execution_autonomy: ExecutionAutonomy;
+}
+
+export interface JourneyBlockingReason {
+  code: string;
+  title: string;
+  detail: string;
+  auto_actions: string[];
+  requires_user_input: boolean;
+  dismissible?: boolean;
+}
+
+export interface JourneyRecommendedAction {
+  title: string;
+  description: string;
+  action_kind: string;
+}
+
+export interface UserDecision {
+  id: string;
+  decision_type: DecisionType;
+  title: string;
+  summary: string;
+  severity: DecisionSeverity;
+  source_kind: string;
+  source_id: string;
+  recommended_action: string;
+  available_actions: Array<{ action: string; label: string } & Record<string, unknown>>;
+  requires_user_input: boolean;
+  detail_ref: Record<string, unknown>;
+}
+
+export interface ProjectJourney {
+  project_id: string;
+  stage: JourneyStage;
+  status: JourneyStatus;
+  readiness: ReadinessSummary;
+  blocking_reasons: JourneyBlockingReason[];
+  recommended_actions: JourneyRecommendedAction[];
+  pending_decisions: UserDecision[];
+  mode_hints: Record<string, unknown>;
+}
+
+export type ExecutionNodeKind =
+  | "implementation"
+  | "project_action"
+  | "decision"
+  | "system_activity";
+
+export type ExecutionNodeStatus =
+  | "queued"
+  | "running"
+  | "auto_recovering"
+  | "needs_review"
+  | "needs_approval"
+  | "blocked"
+  | "completed"
+  | "failed_terminal";
+
+export type ExecutionEdgeKind =
+  | "depends_on"
+  | "upgraded_to"
+  | "blocked_by_decision"
+  | "spawned_by_system";
+
+export interface ExecutionGraphNode {
+  id: string;
+  kind: ExecutionNodeKind;
+  title: string;
+  summary: string;
+  status: ExecutionNodeStatus;
+  stage: string;
+  severity: DecisionSeverity;
+  scope_id?: string | null;
+  run_id?: string | null;
+  action_id?: string | null;
+  decision_id?: string | null;
+  readiness?: string | null;
+  block_reason?: string | null;
+  progress?: number | null;
+  detail_ref: Record<string, unknown>;
+}
+
+export interface ExecutionGraphEdge {
+  source: string;
+  target: string;
+  kind: ExecutionEdgeKind;
+}
+
+export interface ExecutionGraph {
+  nodes: ExecutionGraphNode[];
+  edges: ExecutionGraphEdge[];
+  focus_node_id?: string | null;
+  summary: Record<string, number>;
 }
