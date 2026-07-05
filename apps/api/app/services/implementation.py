@@ -3948,6 +3948,9 @@ async def run_command(
         for key, value in os.environ.items()
         if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR"}
     }
+    node24_bin = Path("/opt/homebrew/opt/node@24/bin")
+    if node24_bin.is_dir():
+        safe_env["PATH"] = f"{node24_bin}{os.pathsep}{safe_env.get('PATH', '')}"
     safe_env.update(
         {
             "GIT_TERMINAL_PROMPT": "0",

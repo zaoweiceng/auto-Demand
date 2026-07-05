@@ -2170,7 +2170,8 @@ async def apply_repair_solution(
         else:
             raise ValueError("；".join(errors))
     except Exception as exc:
-        raise HTTPException(409, f"无法生成所选方案的修复计划：{exc}") from exc
+        detail = str(exc) or repr(exc) or type(exc).__name__
+        raise HTTPException(409, f"无法生成所选方案的修复计划：{detail}") from exc
     run.selected_solution = solution
     _, requires_approval = create_repair_round(
         db,

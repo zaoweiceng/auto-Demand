@@ -989,6 +989,11 @@ export default function App() {
         task.run.job_id && cancelQueueMutation.mutate(task.run.job_id)
       }
       onRetryProjectAction={(run) => retryProjectActionMutation.mutate(run.id)}
+      retryingProjectActionId={
+        retryProjectActionMutation.isPending
+          ? retryProjectActionMutation.variables
+          : undefined
+      }
       onCancelProjectAction={(run) =>
         run.job_id && cancelQueueMutation.mutate(run.job_id)
       }

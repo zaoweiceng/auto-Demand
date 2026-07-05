@@ -79,6 +79,7 @@ interface Props {
     run: ProjectActionRun,
     payload: { option_id?: string; custom_solution?: string },
   ) => void;
+  retryingProjectActionId?: string;
   updatingProjectAutoReviewId?: string;
   selectingProjectSolutionId?: string;
   selectingProjectSolutionOptionId?: string;
@@ -135,6 +136,7 @@ export function ExecutionPanel({
   onRejectProjectCommand,
   onToggleProjectAutoReview,
   onSelectProjectSolution,
+  retryingProjectActionId,
   updatingProjectAutoReviewId,
   selectingProjectSolutionId,
   selectingProjectSolutionOptionId,
@@ -543,7 +545,12 @@ export function ExecutionPanel({
               </div>
             )}
             {(action.status === "failed" || action.status === "interrupted") && (
-              <Button onClick={() => onRetryProjectAction?.(action)}>
+              <Button
+                data-testid={`retry-project-action-${action.id}`}
+                type="primary"
+                loading={retryingProjectActionId === action.id}
+                onClick={() => onRetryProjectAction?.(action)}
+              >
                 重试项目任务
               </Button>
             )}

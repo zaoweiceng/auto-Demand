@@ -547,7 +547,8 @@ async def apply_project_action_solution(
             revised_instruction,
         )
     except Exception as exc:
-        raise HTTPException(409, f"无法生成所选项目方案：{exc}") from exc
+        detail = str(exc) or repr(exc) or type(exc).__name__
+        raise HTTPException(409, f"无法生成所选项目方案：{detail}") from exc
     run.instruction = revised_instruction
     run.plan = plan.model_dump()
     run.impact_analysis = plan.impact_analysis
